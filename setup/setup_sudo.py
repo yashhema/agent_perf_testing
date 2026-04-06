@@ -103,7 +103,8 @@ def run_remote(hostname, ip, sudo_username, ssh_user, ssh_pass):
             f"{S} setfacl -R -d -m u:{sudo_username}:rwx /data 2>&1",
         ]
         for cmd in commands:
-            c.exec_command(cmd)
+            stdin, stdout, stderr = c.exec_command(cmd)
+            stdout.channel.recv_exit_status()  # wait for command to finish
         c.close()
         print(f"  {hostname} ({ip}): OK")
     except Exception as e:
@@ -135,6 +136,8 @@ def main():
         if not ssh_user:
             print(f"  {s['hostname']}: SKIP — no credentials in credentials.json")
             continue
+        masked_pass = ssh_pass[:2] + "*" * (len(ssh_pass) - 2) if len(ssh_pass) > 2 else "**"
+        print(f"  Using: {ssh_user} / {masked_pass} for {s['hostname']}")
         run_remote(s["hostname"], s["ip_address"], sudo_username, ssh_user, ssh_pass)
 
     print(f"\n  Done. {len(servers)} servers configured.")
