@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}Server Health - Orchestrator{% endblock %}
+{% block page_header %}<strong>Server Health Dashboard</strong>{% endblock %}
+
+{% block content %}
+<div class="alert alert-light border mb-4" style="font-size:.9rem">
+  <i class="bi bi-info-circle me-1 text-primary"></i>
+  <strong>Server Health</strong> shows the latest agent impact results per server.
+  Each server lists its agent sets with the most recent comparison verdict, CPU and memory deltas.
+  Click <strong>Re-run</strong> to create a new test with the same configuration.
+</div>
+
+<div class="row g-3 mb-3">
+  <div class="col-md-4">
+    <label class="form-label">Server</label>
+    <select class="form-select" id="server-select" onchange="loadHealth()">
+      <option value="">-- Select a Server --</option>
+    </select>
+  </div>
+</div>
+
+<div id="health-container" class="d-none">
+  <div class="card shadow-sm mb-3">
+    <div class="card-header">
+      <h6 class="mb-0" id="server-title"></h6>
+    </div>
+    <div class="card-body">
+      <p class="mb-2" id="baseline-info" style="font-size:.9rem"></p>
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+          <thead class="table-light">
+            <tr>
+              <th>Agent Set</th>
+              <th>Last Run</th>
+              <th>CPU Delta (d)</th>
+              <th>Mem Delta (d)</th>
+              <th>Verdict</th>
+              <th>Re-run</th>
+            </tr>
+          </thead>
+          <tbody id="health-body"></tbody>
+        </table>
+      </div>
+      <div id="no-agent-sets" class="text-muted text-center py-3 d-none">
+        No agent sets configured for this server.
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="no-server" class="text-center text-muted py-5">
+  Select a server to view its health summary.
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const token = localStorage.getItem('auth_token');
+const headers = { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+async function init() {
+  const res = await fetch('/api/admin/servers', { headers });
+  const servers = await res.json();
+  const sel = document.getElementById('server-select');
+  servers.filter(s => s.role === 'target').forEach(s => {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    const os = [s.os_vendor_family, s.os_family].filter(Boolean).join(' ');
+    opt.textContent = `${s.hostname} (${os || 'unknown OS'})`;
+    sel.appendChild(opt);
+  });
+}
+
+async function loadHealth() {
+  const serverId = document.getElementById('server-select').value;
+  if (!serverId) {
+    document.getElementById('health-container').classList.add('d-none');
+    document.getElementById('no-server').classList.remove('d-none');
+    return;
+  }
+  document.getElementById('no-server').classList.add('d-none');
+  document.getElementById('health-container').classList.remove('d-none');
+
+  const res = await fetch(`/api/servers/${serverId}/health-summary`, { headers });
+  const data = await res.json();
+
+  document.getElementById('server-title').textContent =
+    `${data.hostname} - Agent Impact Summary`;
+
+  if (data.latest_baseline_test) {
+    const bt = data.latest_baseline_test;
+    const date = bt.completed_at ? new Date(bt.completed_at).toLocaleDateString() : '?';
+    document.getElementById('baseline-info').innerHTML =
+      `<i class="bi bi-check-circle text-success me-1"></i>` +
+      `Last BaseOS: <strong>Test #${bt.id}</strong> ${bt.name || ''} (${date})`;
+  } else {
+    document.getElementById('baseline-info').innerHTML =
+      `<i class="bi bi-exclamation-triangle text-warning me-1"></i>` +
+      `No completed baseline test found.`;
+  }
+
+  const body = document.getElementById('health-body');
+  body.innerHTML = '';
+  const noSets = document.getElementById('no-agent-sets');
+
+  if (!data.agent_sets || data.agent_sets.length === 0) {
+    noSets.classList.remove('d-none');
+    return;
+  }
+  noSets.classList.add('d-none');
+
+  data.agent_sets.forEach(as => {
+    const tr = document.createElement('tr');
+    const lt = as.latest_test;
+    const name = as.subgroup_def_name || as.name;
+    const lastRun = lt ? `<a href="/baseline-tests/${lt.id}">#${lt.id}</a> ${lt.completed_at ? new Date(lt.completed_at).toLocaleDateString() : ''}` : '<span class="text-muted">--</span>';
+    const cpuD = lt && lt.cpu_cohens_d != null ? lt.cpu_cohens_d.toFixed(3) : '--';
+    const memD = lt && lt.mem_cohens_d != null ? lt.mem_cohens_d.toFixed(3) : '--';
+    const verdict = lt ? verdictBadge(lt.verdict) : '<span class="badge bg-secondary">pending</span>';
+    const rerun = lt
+      ? `<button class="btn btn-sm btn-outline-primary" onclick="rerun(${lt.id})" title="Re-run with same config"><i class="bi bi-play-fill"></i></button>`
+      : `<button class="btn btn-sm btn-outline-secondary" disabled><i class="bi bi-play-fill"></i></button>`;
+
+    tr.innerHTML = `<td>${name}</td><td>${lastRun}</td><td>${cpuD}</td><td>${memD}</td><td>${verdict}</td><td>${rerun}</td>`;
+    body.appendChild(tr);
+  });
+}
+
+function verdictBadge(v) {
+  const cls = {passed: 'bg-success', failed: 'bg-danger', warning: 'bg-warning text-dark', pending: 'bg-secondary'};
+  return `<span class="badge ${cls[v] || 'bg-secondary'}">${v || 'pending'}</span>`;
+}
+
+async function rerun(testId) {
+  if (!confirm('Create a new test run with the same configuration as Test #' + testId + '?')) return;
+
+  // Fetch the original test to get config
+  const res = await fetch(`/api/baseline-tests/${testId}`, { headers });
+  const orig = await res.json();
+
+  // Build V2 create payload reusing config
+  const payload = {
+    name: `Re-run of #${orig.id} (${new Date().toISOString().split('T')[0]})`,
+    template_type: 'server-steady',
+    test_type: orig.test_type,
+    parent_run_id: orig.parent_run_id || (orig.test_type === 'new_baseline' ? null : orig.id),
+    targets: orig.targets.map(t => ({
+      server_id: t.target_id,
+      test_snapshot_id: t.test_snapshot_id,
+      compare_snapshot_id: t.compare_snapshot_id,
+      prev_run_snapshot_id: t.prev_run_snapshot_id,
+      tested_agent_id: t.tested_agent_id,
+      loadgenerator_id: t.loadgenerator_id,
+    })),
+    load_profiles: orig.load_profiles.map(lp => ({
+      load_profile_id: lp.load_profile_id,
+      duration_sec: lp.duration_sec,
+      ramp_up_sec: lp.ramp_up_sec,
+    })),
+    cycle_count: orig.cycle_count,
+  };
+
+  const createRes = await fetch('/api/baseline-tests/v2', {
+    method: 'POST', headers, body: JSON.stringify(payload),
+  });
+  if (createRes.ok) {
+    const newTest = await createRes.json();
+    alert(`Test #${newTest.id} created. Navigate to Tests page to start it.`);
+    loadHealth();
+  } else {
+    const err = await createRes.json();
+    alert('Failed: ' + (err.detail || JSON.stringify(err)));
+  }
+}
+
+init();
+</script>
+{% endblock %}

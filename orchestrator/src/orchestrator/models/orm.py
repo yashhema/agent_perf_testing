@@ -433,8 +433,8 @@ class ComparisonResultORM(Base):
     __tablename__ = "comparison_results"
     __table_args__ = (
         UniqueConstraint(
-            "baseline_test_run_id", "target_id", "load_profile_id", "cycle",
-            name="uq_baseline_comparison_cycle",
+            "baseline_test_run_id", "target_id", "load_profile_id", "cycle", "comparison_type",
+            name="uq_baseline_comparison_cycle_type",
         ),
     )
 
@@ -631,6 +631,7 @@ class SnapshotORM(Base):
     provider_snapshot_id = Column(String(100), nullable=False)
     provider_ref = Column(JSON, nullable=False)
     snapshot_tree = Column(JSON, nullable=True)
+    agent_metadata = Column(JSON, nullable=True)  # [{agent_id, name, detected, service_status, version}]
     is_baseline = Column(Boolean, nullable=False, default=False)
     is_archived = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
@@ -738,6 +739,8 @@ class BaselineTestRunTargetORM(Base):
     partner_id = Column(Integer, ForeignKey("servers.id"), nullable=True)
     test_snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=False)
     compare_snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)
+    prev_run_snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)  # for delta comparison vs previous agent run
+    tested_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)  # which agent was updated (multi-agent subgroups)
     service_monitor_patterns = Column(JSON, nullable=True)
     output_folders = Column(String(2000), nullable=True)  # comma-separated folder paths for emulator file output
 
@@ -761,6 +764,8 @@ class BaselineTestRunTargetORM(Base):
     partner = relationship("ServerORM", foreign_keys=[partner_id])
     test_snapshot = relationship("SnapshotORM", foreign_keys=[test_snapshot_id])
     compare_snapshot = relationship("SnapshotORM", foreign_keys=[compare_snapshot_id])
+    prev_run_snapshot = relationship("SnapshotORM", foreign_keys=[prev_run_snapshot_id])
+    tested_agent = relationship("AgentORM", foreign_keys=[tested_agent_id])
     current_load_profile = relationship("LoadProfileORM", foreign_keys=[current_load_profile_id])
 
 
@@ -864,3 +869,21 @@ class SubgroupAgentORM(Base):
     # Relationships
     subgroup_definition = relationship("SubgroupDefinitionORM", back_populates="agents")
     agent = relationship("AgentORM")
+
+
+# ---------------------------------------------------------------------------
+# TestDraftORM — Wizard auto-save (resume across browser sessions)
+# ---------------------------------------------------------------------------
+class TestDraftORM(Base):
+    __tablename__ = "test_drafts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(255), nullable=True)
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=True)
+    current_step = Column(Integer, nullable=False, default=1)  # 1-5
+    draft_data = Column(JSON, nullable=False, default=dict)    # full wizard state
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    lab = relationship("LabORM")

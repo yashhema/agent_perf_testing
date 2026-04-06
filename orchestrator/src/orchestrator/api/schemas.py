@@ -861,6 +861,14 @@ class HypervisorSnapshotListItem(HypervisorSnapshotSchema):
 
 # ---- Snapshot ----
 
+class AgentVerificationResult(BaseModel):
+    agent_id: int
+    name: str
+    detected: bool
+    service_status: Optional[str] = None  # "running", "stopped", "not_found"
+    version: Optional[str] = None
+
+
 class SnapshotResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -872,6 +880,7 @@ class SnapshotResponse(BaseModel):
     provider_snapshot_id: str
     provider_ref: Dict[str, Any]
     snapshot_tree: Optional[List[HypervisorSnapshotSchema]]
+    agent_metadata: Optional[List[Dict[str, Any]]] = None
     is_baseline: bool
     is_archived: bool
     created_at: datetime
@@ -909,6 +918,7 @@ class TakeSnapshotRequest(BaseModel):
     name: str = Field(max_length=200)
     description: Optional[str] = None
     group_id: Optional[int] = None
+    verify_agents: bool = Field(default=False, description="Run agent verification via SSH before taking snapshot")
 
 
 class DeleteSnapshotRequest(BaseModel):
@@ -928,6 +938,8 @@ class BaselineTestRunTargetEntry(BaseModel):
     server_id: int
     test_snapshot_id: int
     compare_snapshot_id: Optional[int] = None
+    prev_run_snapshot_id: Optional[int] = None  # for delta comparison vs previous agent run
+    tested_agent_id: Optional[int] = None       # which agent was updated (multi-agent subgroups)
     # Optional per-target overrides (defaults taken from ServerORM)
     loadgenerator_id: Optional[int] = None
     partner_id: Optional[int] = None
@@ -951,6 +963,8 @@ class BaselineTestRunTargetResponse(BaseModel):
     partner_id: Optional[int]
     test_snapshot_id: int
     compare_snapshot_id: Optional[int]
+    prev_run_snapshot_id: Optional[int] = None
+    tested_agent_id: Optional[int] = None
     service_monitor_patterns: Optional[List[str]]
     state: BaselineTargetState = BaselineTargetState.pending
     error_message: Optional[str] = None
@@ -1007,6 +1021,8 @@ class BaselineTestRunTargetEntryV2(BaseModel):
     server_id: int
     test_snapshot_id: int
     compare_snapshot_id: Optional[int] = None
+    prev_run_snapshot_id: Optional[int] = None
+    tested_agent_id: Optional[int] = None
     loadgenerator_id: Optional[int] = None
     service_monitor_patterns: Optional[List[str]] = None
 
@@ -1029,3 +1045,30 @@ class BaselineTestRunUpdate(BaseModel):
     """Update request — only name/description editable, only when state=created."""
     name: Optional[str] = Field(default=None, max_length=255)
     description: Optional[str] = None
+
+
+# ---- Test Draft (wizard auto-save) ----
+
+class TestDraftCreate(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=255)
+    lab_id: Optional[int] = None
+    current_step: int = Field(default=1, ge=1, le=5)
+    draft_data: Dict[str, Any] = {}
+
+
+class TestDraftUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=255)
+    lab_id: Optional[int] = None
+    current_step: Optional[int] = Field(default=None, ge=1, le=5)
+    draft_data: Optional[Dict[str, Any]] = None
+
+
+class TestDraftResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: Optional[str] = None
+    lab_id: Optional[int] = None
+    current_step: int
+    draft_data: Dict[str, Any]
+    created_at: datetime
+    updated_at: datetime

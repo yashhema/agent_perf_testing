@@ -2296,12 +2296,41 @@ class BaselineOrchestrator:
                         comparison_mode=comparison_mode,
                         results_dir=results_dir,
                         cycle=cycle,
+                        comparison_type="vs_baseline",
                     )
 
                     if verdict == Verdict.failed:
                         overall_verdict = Verdict.failed
                     elif verdict == Verdict.warning and overall_verdict != Verdict.failed:
                         overall_verdict = Verdict.warning
+
+                    # Dual comparison: vs previous agent run (if configured)
+                    if target_orm.prev_run_snapshot_id:
+                        prev_data = session.query(SnapshotProfileDataORM).filter(
+                            SnapshotProfileDataORM.snapshot_id == target_orm.prev_run_snapshot_id,
+                            SnapshotProfileDataORM.load_profile_id == lp.id,
+                        ).first()
+                        if prev_data:
+                            prev_results_dir = str(
+                                Path(self._config.results_dir) / str(test_run.id)
+                                / f"server_{server.id}" / "comparison_vs_previous"
+                            )
+                            Path(prev_results_dir).mkdir(parents=True, exist_ok=True)
+
+                            comparison_engine.run_baseline_comparison(
+                                session=session,
+                                baseline_test=test_run,
+                                server_id=server.id,
+                                load_profile_id=lp.id,
+                                test_stats_path=exec_result.stats_path,
+                                test_jtl_path=exec_result.jtl_path,
+                                baseline_stats_path=prev_data.stats_data,
+                                baseline_jtl_path=prev_data.jtl_data,
+                                comparison_mode=comparison_mode,
+                                results_dir=prev_results_dir,
+                                cycle=cycle,
+                                comparison_type="vs_previous",
+                            )
 
         test_run.verdict = overall_verdict
         session.commit()

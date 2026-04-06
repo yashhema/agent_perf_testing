@@ -7,7 +7,7 @@ Also provides snapshot management endpoints for servers.
 import threading
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from orchestrator.api.schemas import (
@@ -31,6 +31,8 @@ from orchestrator.api.schemas import (
 from orchestrator.models.database import SessionLocal, get_session
 from orchestrator.models.enums import BaselineTestState, BaselineTestType, ExecutionMode
 from orchestrator.models.orm import (
+    AgentDetectionRuleORM,
+    AgentORM,
     BaselineExecutionResultORM,
     BaselineTestRunLoadProfileORM,
     BaselineTestRunORM,
@@ -45,6 +47,7 @@ from orchestrator.models.orm import (
     SnapshotGroupORM,
     SnapshotORM,
     SnapshotProfileDataORM,
+    SubgroupDefinitionORM,
     UserORM,
 )
 from orchestrator.services.auth import get_current_user
@@ -121,6 +124,8 @@ def create_baseline_test_run(
             partner_id=partner_id,
             test_snapshot_id=entry.test_snapshot_id,
             compare_snapshot_id=entry.compare_snapshot_id,
+            prev_run_snapshot_id=getattr(entry, "prev_run_snapshot_id", None),
+            tested_agent_id=getattr(entry, "tested_agent_id", None),
             service_monitor_patterns=monitor_patterns,
         ))
 
@@ -465,6 +470,8 @@ def create_baseline_test_run_v2(
             partner_id=partner_id,
             test_snapshot_id=entry.test_snapshot_id,
             compare_snapshot_id=entry.compare_snapshot_id,
+            prev_run_snapshot_id=getattr(entry, "prev_run_snapshot_id", None),
+            tested_agent_id=getattr(entry, "tested_agent_id", None),
             service_monitor_patterns=monitor_patterns,
         ))
 
@@ -765,6 +772,16 @@ def take_snapshot(
                 detail="Snapshot group does not belong to this server",
             )
 
+    # Run agent verification before taking snapshot if requested
+    agent_metadata = None
+    if data.verify_agents and data.group_id is not None:
+        group = session.get(SnapshotGroupORM, data.group_id) if data.group_id else None
+        if group and group.subgroup_def_id:
+            subgroup_def = session.get(SubgroupDefinitionORM, group.subgroup_def_id)
+            if subgroup_def:
+                agent_ids = [sa.agent_id for sa in subgroup_def.agents]
+                agent_metadata = _verify_agents_on_server(server, agent_ids, session)
+
     from orchestrator.app import credentials
     from orchestrator.services.snapshot_manager import SnapshotManager
 
@@ -778,6 +795,10 @@ def take_snapshot(
     # Set group_id if provided
     if data.group_id is not None:
         snap.group_id = data.group_id
+
+    # Store agent verification results
+    if agent_metadata is not None:
+        snap.agent_metadata = agent_metadata
 
     # Capture snapshot tree at time of creation
     provider = mgr._get_provider(lab)
@@ -842,6 +863,133 @@ def revert_to_snapshot(
         session.commit()
 
     return {"message": f"VM reverted to snapshot '{snapshot.name}'"}
+
+
+@snapshot_router.post("/{server_id}/verify-agents")
+def verify_agents(
+    server_id: int,
+    agent_ids: List[int] = Body(default=[]),
+    session: Session = Depends(get_session),
+):
+    """SSH into server, check agents via detection rules, return verification results.
+
+    If agent_ids is empty, verifies all agents that have detection rules matching
+    the server's OS family.
+    """
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    results = _verify_agents_on_server(server, agent_ids, session)
+    return {"server_id": server_id, "results": results}
+
+
+@snapshot_router.get("/{server_id}/health-summary")
+def get_server_health_summary(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Per-server agent impact summary: latest results per agent set.
+
+    Returns the server's snapshot groups (agent sets), and for each one,
+    the latest completed compare test with CPU/mem deltas and verdict.
+    """
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    # Get all snapshot baselines (groups) for this server
+    baselines = session.query(SnapshotBaselineORM).filter(
+        SnapshotBaselineORM.server_id == server_id,
+    ).all()
+
+    # Find latest completed new_baseline test for this server
+    latest_baseline_test = session.query(BaselineTestRunORM).join(
+        BaselineTestRunTargetORM,
+    ).filter(
+        BaselineTestRunTargetORM.target_id == server_id,
+        BaselineTestRunORM.test_type == BaselineTestType.new_baseline,
+        BaselineTestRunORM.state == BaselineTestState.completed,
+    ).order_by(BaselineTestRunORM.completed_at.desc()).first()
+
+    result = {
+        "server_id": server_id,
+        "hostname": server.hostname,
+        "os_info": f"{server.os_vendor_family or ''} {server.os_family.value if server.os_family else ''}".strip(),
+        "latest_baseline_test": None,
+        "agent_sets": [],
+    }
+
+    if latest_baseline_test:
+        result["latest_baseline_test"] = {
+            "id": latest_baseline_test.id,
+            "name": latest_baseline_test.name,
+            "completed_at": latest_baseline_test.completed_at.isoformat() if latest_baseline_test.completed_at else None,
+        }
+
+    for bl in baselines:
+        for sg in bl.groups:
+            subgroup_info = {
+                "group_id": sg.id,
+                "name": sg.name,
+                "subgroup_def_id": sg.subgroup_def_id,
+                "subgroup_def_name": sg.subgroup_definition.name if sg.subgroup_definition else None,
+                "latest_test": None,
+            }
+
+            # Find latest completed compare test using this subgroup's snapshot
+            snapshot_ids = [s.id for s in sg.snapshots if not s.is_archived]
+            if snapshot_ids:
+                latest_compare = session.query(BaselineTestRunORM).join(
+                    BaselineTestRunTargetORM,
+                ).filter(
+                    BaselineTestRunTargetORM.target_id == server_id,
+                    BaselineTestRunTargetORM.test_snapshot_id.in_(snapshot_ids),
+                    BaselineTestRunORM.test_type.in_([
+                        BaselineTestType.compare,
+                        BaselineTestType.compare_with_new_calibration,
+                    ]),
+                    BaselineTestRunORM.state == BaselineTestState.completed,
+                ).order_by(BaselineTestRunORM.completed_at.desc()).first()
+
+                if latest_compare:
+                    # Get comparison results for this test + server
+                    comparisons = session.query(ComparisonResultORM).filter(
+                        ComparisonResultORM.baseline_test_run_id == latest_compare.id,
+                        ComparisonResultORM.target_id == server_id,
+                        ComparisonResultORM.comparison_type.like("vs_baseline%"),
+                    ).all()
+
+                    # Aggregate CPU/mem deltas from result_data
+                    cpu_delta = None
+                    mem_delta = None
+                    for comp in comparisons:
+                        if comp.result_data and "system_cohens_d" in comp.result_data:
+                            for cd in comp.result_data["system_cohens_d"]:
+                                if cd["metric"] == "cpu_percent":
+                                    cpu_delta = cd.get("cohens_d")
+                                elif cd["metric"] == "memory_used_mb":
+                                    mem_delta = cd.get("cohens_d")
+
+                    # Get target's tested_agent info
+                    target_orm = session.query(BaselineTestRunTargetORM).filter(
+                        BaselineTestRunTargetORM.baseline_test_run_id == latest_compare.id,
+                        BaselineTestRunTargetORM.target_id == server_id,
+                    ).first()
+
+                    subgroup_info["latest_test"] = {
+                        "id": latest_compare.id,
+                        "name": latest_compare.name,
+                        "completed_at": latest_compare.completed_at.isoformat() if latest_compare.completed_at else None,
+                        "verdict": latest_compare.verdict.value if latest_compare.verdict else "pending",
+                        "cpu_cohens_d": cpu_delta,
+                        "mem_cohens_d": mem_delta,
+                        "tested_agent_id": target_orm.tested_agent_id if target_orm else None,
+                    }
+
+            result["agent_sets"].append(subgroup_info)
+
+    return result
 
 
 @snapshot_router.post("/{server_id}/snapshots/{snapshot_id}/retake")
@@ -1423,3 +1571,110 @@ def link_snapshot_to_subgroup(
     snapshot.group_id = group_id
     session.commit()
     return {"message": f"Snapshot #{snapshot_id} linked to subgroup '{group.name}'"}
+
+
+# ===========================================================================
+# Agent Verification Helper
+# ===========================================================================
+
+def _verify_agents_on_server(
+    server: ServerORM,
+    agent_ids: list,
+    session: Session,
+) -> list:
+    """SSH into server and verify agents via detection rules.
+
+    Returns list of dicts: [{agent_id, name, detected, service_status, version}]
+    """
+    import logging
+    import re
+
+    logger = logging.getLogger(__name__)
+
+    from orchestrator.app import credentials
+    from orchestrator.infra.remote_executor import SSHExecutor
+
+    os_family = server.os_family.value if server.os_family else "linux"
+    os_vendor = server.os_vendor_family or ""
+
+    # Get detection rules matching this server's OS
+    rules_query = session.query(AgentDetectionRuleORM)
+    if agent_ids:
+        rules_query = rules_query.filter(AgentDetectionRuleORM.agent_id.in_(agent_ids))
+    all_rules = rules_query.all()
+
+    # Filter rules by OS regex match
+    os_string = f"{os_vendor} {os_family}".strip().lower()
+    matching_rules = []
+    for rule in all_rules:
+        if re.search(rule.os_regex, os_string, re.IGNORECASE):
+            matching_rules.append(rule)
+
+    if not matching_rules:
+        return []
+
+    results = []
+    try:
+        creds = credentials.get("default", {})
+        executor = SSHExecutor(
+            hostname=server.ip_address,
+            username=creds.get("username", "root"),
+            password=creds.get("password"),
+            key_path=creds.get("key_path"),
+        )
+        executor.connect()
+
+        for rule in matching_rules:
+            agent = session.get(AgentORM, rule.agent_id)
+            agent_name = agent.name if agent else f"Agent#{rule.agent_id}"
+            result = {
+                "agent_id": rule.agent_id,
+                "name": agent_name,
+                "detected": False,
+                "service_status": "not_found",
+                "version": None,
+            }
+
+            # Check service via regex pattern
+            try:
+                if rule.cmd_type == "bash":
+                    check_cmd = f"systemctl list-units --type=service --all --no-pager 2>/dev/null | grep -iE '{rule.service_regex}' || true"
+                else:
+                    check_cmd = f"Get-Service | Where-Object {{$_.Name -match '{rule.service_regex}'}} | Format-Table -AutoSize"
+
+                svc_output = executor.run(check_cmd, timeout=15)
+                if svc_output and svc_output.strip():
+                    result["detected"] = True
+                    if "running" in svc_output.lower() or "active" in svc_output.lower():
+                        result["service_status"] = "running"
+                    else:
+                        result["service_status"] = "stopped"
+            except Exception as e:
+                logger.warning(f"Service check failed for {agent_name}: {e}")
+
+            # Get version if detection rule has version_cmd
+            if result["detected"] and rule.version_cmd:
+                try:
+                    ver_output = executor.run(rule.version_cmd, timeout=15)
+                    if ver_output and ver_output.strip():
+                        result["version"] = ver_output.strip()
+                except Exception as e:
+                    logger.warning(f"Version check failed for {agent_name}: {e}")
+
+            results.append(result)
+
+        executor.close()
+    except Exception as e:
+        logger.error(f"SSH connection failed for agent verification on {server.hostname}: {e}")
+        # Return partial results with error indication
+        for rule in matching_rules:
+            agent = session.get(AgentORM, rule.agent_id)
+            results.append({
+                "agent_id": rule.agent_id,
+                "name": agent.name if agent else f"Agent#{rule.agent_id}",
+                "detected": False,
+                "service_status": "ssh_error",
+                "version": None,
+            })
+
+    return results

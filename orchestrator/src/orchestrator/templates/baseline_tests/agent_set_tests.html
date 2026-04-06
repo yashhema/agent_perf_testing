@@ -50,7 +50,16 @@
             </div>
             <div class="col-md-6">
               <label class="form-label">Agent Set *</label>
-              <select class="form-select" id="agent-set-sel">
+              <select class="form-select" id="agent-set-sel" onchange="onAgentSetChange()">
+                <option value="">-- Select --</option>
+              </select>
+            </div>
+          </div>
+          <!-- Tested Agent (shown when agent set has >1 agent) -->
+          <div class="row g-3 mb-3" id="tested-agent-row" style="display:none">
+            <div class="col-md-6">
+              <label class="form-label">Tested Agent <small class="text-muted">(which agent was updated?)</small></label>
+              <select class="form-select" id="tested-agent-sel">
                 <option value="">-- Select --</option>
               </select>
             </div>
@@ -191,12 +200,35 @@ function renderAgentTests() {
 // Create Agent Set Test
 // ===========================================================================
 
+function onAgentSetChange() {
+  const asId = parseInt(document.getElementById('agent-set-sel').value);
+  const agentSet = _agentSets.find(d => d.id === asId);
+  const row = document.getElementById('tested-agent-row');
+  const sel = document.getElementById('tested-agent-sel');
+
+  if (agentSet && agentSet.agents.length > 1) {
+    sel.innerHTML = '<option value="">-- Select --</option>' +
+      agentSet.agents.map(a =>
+        `<option value="${a.agent_id}">${escHtml(a.agent_name || 'Agent #' + a.agent_id)}</option>`
+      ).join('');
+    row.style.display = '';
+  } else {
+    row.style.display = 'none';
+    sel.innerHTML = '<option value="">-- Select --</option>';
+  }
+
+  // Load previous runs for comparison when agent set changes
+  if (_parentTest) loadPreviousRuns();
+}
+
 function showCreateAgentTest(preselectedParentId) {
   // Reset
   document.getElementById('agent-test-name').value = '';
   document.getElementById('agent-step-2').style.display = 'none';
   document.getElementById('inherited-config').style.display = 'none';
   document.getElementById('agent-server-cards').innerHTML = '';
+  document.getElementById('tested-agent-row').style.display = 'none';
+  document.getElementById('tested-agent-sel').innerHTML = '<option value="">-- Select --</option>';
 
   // Populate parent dropdown (only completed new_baseline tests)
   const parentSel = document.getElementById('agent-parent');
@@ -278,15 +310,45 @@ function renderServerCards() {
             </select>
           </div>
         </div>
+        <div class="mt-2">
+          <label class="form-label mb-1 small text-muted">Compare against previous agent run <small>(optional)</small></label>
+          <select class="form-select form-select-sm" id="srv-prev-run-${tgt.target_id}">
+            <option value="">None — only compare vs baseline</option>
+          </select>
+        </div>
       </div>
     </div>`;
   });
 
   container.innerHTML = cards.join('');
 
-  // Populate snapshot dropdowns per server
+  // Populate snapshot dropdowns per server + previous runs
   for (const tgt of _parentTest.targets || []) {
     loadServerSnapshots(tgt.target_id);
+  }
+  loadPreviousRuns();
+}
+
+async function loadPreviousRuns() {
+  if (!_parentTest) return;
+  const parentId = parseInt(document.getElementById('agent-parent').value);
+  // Find completed compare tests under the same parent
+  const prevTests = _allTests.filter(t =>
+    t.parent_run_id === parentId &&
+    t.test_type !== 'new_baseline' &&
+    t.state === 'completed'
+  );
+  for (const tgt of _parentTest.targets || []) {
+    const sel = document.getElementById('srv-prev-run-' + tgt.target_id);
+    if (!sel) continue;
+    const opts = [];
+    for (const pt of prevTests) {
+      const ptTarget = (pt.targets || []).find(x => x.target_id === tgt.target_id);
+      if (ptTarget && ptTarget.test_snapshot_id) {
+        opts.push(`<option value="${ptTarget.test_snapshot_id}">${escHtml(pt.name || 'Test #' + pt.id)} (${fmtDate(pt.created_at)})</option>`);
+      }
+    }
+    sel.innerHTML = '<option value="">None — only compare vs baseline</option>' + opts.join('');
   }
 }
 
@@ -382,7 +444,43 @@ async function doTakeSnap() {
       description: 'Agent set test snapshot',
     });
     showToast('Snapshot taken: ' + snap.name);
-    bootstrap.Modal.getInstance(document.getElementById('snap-modal')).hide();
+
+    // Run agent verification
+    const asId = parseInt(document.getElementById('agent-set-sel').value);
+    const agentSet = _agentSets.find(d => d.id === asId);
+    if (agentSet && agentSet.agents.length > 0) {
+      body.innerHTML = '<div class="text-center py-3"><div class="spinner-border text-info"></div><p>Verifying agents...</p></div>';
+      try {
+        const agentIds = agentSet.agents.map(a => a.agent_id);
+        const vResult = await API.post(`/api/servers/${_snapServerId}/verify-agents`, agentIds);
+        const results = vResult.results || [];
+        const allDetected = results.every(r => r.detected);
+        let verifyHtml = `<div class="alert ${allDetected ? 'alert-success' : 'alert-warning'} py-2 mb-2">
+          <i class="bi ${allDetected ? 'bi-check-circle' : 'bi-exclamation-triangle'} me-1"></i>
+          ${allDetected ? 'All agents verified' : 'Some agents not detected — you can still proceed'}
+        </div>`;
+        verifyHtml += '<table class="table table-sm mb-0"><thead><tr><th>Agent</th><th>Status</th><th>Service</th><th>Version</th></tr></thead><tbody>';
+        for (const r of results) {
+          const icon = r.detected ? '<i class="bi bi-check-circle-fill text-success"></i>' : '<i class="bi bi-x-circle-fill text-danger"></i>';
+          verifyHtml += `<tr>
+            <td>${escHtml(r.name)}</td>
+            <td>${icon} ${r.detected ? 'Detected' : 'Not found'}</td>
+            <td><span class="badge bg-${r.service_status === 'running' ? 'success' : r.service_status === 'stopped' ? 'warning' : 'secondary'}">${escHtml(r.service_status || 'n/a')}</span></td>
+            <td><code>${escHtml(r.version || 'n/a')}</code></td>
+          </tr>`;
+        }
+        verifyHtml += '</tbody></table>';
+        body.innerHTML = verifyHtml;
+        document.getElementById('snap-modal-footer').innerHTML = '<button class="btn btn-primary" data-bs-dismiss="modal">OK</button>';
+      } catch (ve) {
+        body.innerHTML = `
+          <div class="alert alert-success py-2"><i class="bi bi-check-circle me-1"></i>Snapshot taken.</div>
+          <div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle me-1"></i>Agent verification failed: ${escHtml(ve.message)}</div>`;
+        document.getElementById('snap-modal-footer').innerHTML = '<button class="btn btn-primary" data-bs-dismiss="modal">OK</button>';
+      }
+    } else {
+      bootstrap.Modal.getInstance(document.getElementById('snap-modal')).hide();
+    }
 
     // Update the dropdown for this server
     await loadServerSnapshots(_snapServerId);
@@ -407,6 +505,16 @@ async function createAgentTest() {
 
   if (!_parentTest) { showToast('Parent test not loaded', 'warning'); return; }
 
+  // Resolve tested agent
+  const agentSet = _agentSets.find(d => d.id === agentSetId);
+  let testedAgentId = null;
+  if (agentSet && agentSet.agents.length > 1) {
+    testedAgentId = parseInt(document.getElementById('tested-agent-sel').value) || null;
+    if (!testedAgentId) { showToast('Select which agent was updated', 'warning'); return; }
+  } else if (agentSet && agentSet.agents.length === 1) {
+    testedAgentId = agentSet.agents[0].agent_id;
+  }
+
   // Check all servers have snapshots selected
   const targets = [];
   for (const tgt of _parentTest.targets || []) {
@@ -417,15 +525,17 @@ async function createAgentTest() {
       showToast(`Select a snapshot for ${srv ? srv.hostname : 'server #' + tgt.target_id}`, 'warning');
       return;
     }
+    const prevRunSnapId = parseInt(document.getElementById('srv-prev-run-' + tgt.target_id)?.value) || null;
     targets.push({
       server_id: tgt.target_id,
       loadgenerator_id: tgt.loadgenerator_id,
       test_snapshot_id: snapId,
       compare_snapshot_id: tgt.test_snapshot_id,  // parent's snapshot = baseline to compare against
+      prev_run_snapshot_id: prevRunSnapId,
+      tested_agent_id: testedAgentId,
     });
   }
 
-  const agentSet = _agentSets.find(d => d.id === agentSetId);
   const testName = document.getElementById('agent-test-name').value.trim()
     || `${agentSet ? agentSet.name : 'Agent Set'} — ${_parentTest.name || 'Test #' + _parentTest.id}`;
 

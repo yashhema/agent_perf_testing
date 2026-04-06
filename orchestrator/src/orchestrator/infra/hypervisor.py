@@ -690,11 +690,87 @@ class VultrProvider(HypervisorProvider):
         self._request("DELETE", f"/snapshots/{snapshot_id}")
 
 
+class MockProvider(HypervisorProvider):
+    """Mock hypervisor provider for local testing without real infrastructure.
+
+    Simulates all snapshot operations in-memory. No external connections needed.
+    server_ref format:  {"vm_name": "srv-rocky1"} (any dict works)
+    snapshot_ref format: {"snapshot_name": "snap1", "snapshot_id": "mock-1"}
+    """
+
+    _next_id = 1000
+    _snapshots: Dict[str, List[HypervisorSnapshot]] = {}  # keyed by vm_name
+
+    def _vm_key(self, server_ref: dict) -> str:
+        return server_ref.get("vm_name", str(server_ref))
+
+    def restore_snapshot(self, server_ref: dict, snapshot_ref: dict) -> Optional[str]:
+        vm = self._vm_key(server_ref)
+        snap_name = snapshot_ref.get("snapshot_name", "unknown")
+        logger.info("[MOCK] Restoring VM '%s' to snapshot '%s'", vm, snap_name)
+        return None  # IP doesn't change
+
+    def get_vm_status(self, server_ref: dict) -> VMStatus:
+        return VMStatus(name=self._vm_key(server_ref), status="running", uptime_sec=3600)
+
+    def create_snapshot(self, server_ref: dict, snapshot_name: str, description: str = "") -> dict:
+        MockProvider._next_id += 1
+        snap_id = f"mock-{MockProvider._next_id}"
+        vm = self._vm_key(server_ref)
+        logger.info("[MOCK] Creating snapshot '%s' (id=%s) on VM '%s'", snapshot_name, snap_id, vm)
+
+        # Track in memory
+        if vm not in MockProvider._snapshots:
+            MockProvider._snapshots[vm] = []
+
+        # Find parent (last snapshot in list, if any)
+        parent_id = MockProvider._snapshots[vm][-1].id if MockProvider._snapshots[vm] else None
+
+        snap = HypervisorSnapshot(
+            name=snapshot_name,
+            description=description,
+            id=snap_id,
+            parent=parent_id,
+            created=int(time.time()),
+        )
+        MockProvider._snapshots[vm].append(snap)
+
+        return {"snapshot_name": snapshot_name, "snapshot_id": snap_id}
+
+    def snapshot_exists(self, server_ref: dict, snapshot_ref: dict) -> bool:
+        vm = self._vm_key(server_ref)
+        target_id = snapshot_ref.get("snapshot_id", "")
+        for s in MockProvider._snapshots.get(vm, []):
+            if s.id == target_id:
+                return True
+        return True  # default to True for mock
+
+    def list_snapshots(self, server_ref: dict) -> List[HypervisorSnapshot]:
+        vm = self._vm_key(server_ref)
+        return MockProvider._snapshots.get(vm, [])
+
+    def delete_snapshot(self, server_ref: dict, snapshot_ref: dict) -> None:
+        vm = self._vm_key(server_ref)
+        target_id = snapshot_ref.get("snapshot_id", "")
+        logger.info("[MOCK] Deleting snapshot '%s' from VM '%s'", target_id, vm)
+        MockProvider._snapshots[vm] = [
+            s for s in MockProvider._snapshots.get(vm, []) if s.id != target_id
+        ]
+
+    def get_current_snapshot_id(self, server_ref: dict) -> Optional[str]:
+        vm = self._vm_key(server_ref)
+        snaps = MockProvider._snapshots.get(vm, [])
+        return snaps[-1].id if snaps else None
+
+    def power_on(self, server_ref: dict) -> None:
+        logger.info("[MOCK] Power on VM '%s'", self._vm_key(server_ref))
+
+
 def create_hypervisor_provider(
     hypervisor_type: str,
     url: str,
     port: int,
-    credential,  # ProxmoxCredential, VSphereCredential, or VultrCredential
+    credential,  # ProxmoxCredential, VSphereCredential, VultrCredential, or None (mock)
 ) -> HypervisorProvider:
     """Factory: create HypervisorProvider from type and credentials."""
     if hypervisor_type == "proxmox":
@@ -714,5 +790,7 @@ def create_hypervisor_provider(
         )
     elif hypervisor_type == "vultr":
         return VultrProvider(api_key=credential.api_key)
+    elif hypervisor_type == "mock":
+        return MockProvider()
     else:
         raise ValueError(f"Unsupported hypervisor_type: {hypervisor_type}")

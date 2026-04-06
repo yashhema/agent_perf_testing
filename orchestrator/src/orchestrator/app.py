@@ -103,7 +103,7 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
     global app_config, credentials
 
-    config_path = "config/orchestrator.yaml"
+    config_path = os.environ.get("ORCH_CONFIG", "config/orchestrator.yaml")
     logger.info("Loading configuration from %s", config_path)
     app_config = load_config(config_path)
 

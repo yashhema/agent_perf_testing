@@ -785,3 +785,165 @@ All changes to src/ code are documented here with date, file, and summary.
   orchestrator/src/orchestrator/templates/base.html
   - Added Subgroup Definitions link in sidebar
 
+--- Wizard auto-save + agent verification + dual comparison + health dashboard (2026-04-03) ---
+
+2026-04-03  orchestrator/src/orchestrator/models/orm.py
+  - Added TestDraftORM: wizard auto-save table (name, lab_id, current_step 1-5, draft_data JSON, timestamps)
+
+2026-04-03  orchestrator/src/orchestrator/api/schemas.py
+  - Added TestDraftCreate, TestDraftUpdate, TestDraftResponse schemas
+
+2026-04-03  orchestrator/src/orchestrator/api/admin.py
+  - Added CRUD endpoints for test drafts: POST/GET/PUT/DELETE /api/admin/test-drafts
+
+2026-04-03  orchestrator/migrations/add_test_drafts.sql
+  - New migration: test_drafts table (PostgreSQL + SQL Server variants)
+
+2026-04-03  orchestrator/src/orchestrator/models/orm.py
+  - Added agent_metadata JSON column to SnapshotORM (stores verification results)
+
+2026-04-03  orchestrator/src/orchestrator/api/schemas.py
+  - Added AgentVerificationResult schema
+  - Added agent_metadata to SnapshotResponse
+  - Added verify_agents flag to TakeSnapshotRequest
+
+2026-04-03  orchestrator/src/orchestrator/api/baseline_test_runs.py
+  - Added POST /api/servers/{server_id}/verify-agents endpoint
+  - Added _verify_agents_on_server() helper: SSH + detection rules check
+  - Updated take_snapshot to optionally run agent verification and store metadata
+  - Imports: AgentDetectionRuleORM, AgentORM, SubgroupDefinitionORM
+
+2026-04-03  orchestrator/migrations/add_snapshot_agent_metadata.sql
+  - New migration: agent_metadata JSONB column on snapshots
+
+2026-04-03  orchestrator/src/orchestrator/models/orm.py
+  - Added prev_run_snapshot_id and tested_agent_id columns to BaselineTestRunTargetORM
+  - Added prev_run_snapshot and tested_agent relationships
+  - Updated ComparisonResultORM unique constraint to include comparison_type
+    (allows vs_baseline + vs_previous records for same cycle)
+
+2026-04-03  orchestrator/src/orchestrator/api/schemas.py
+  - Added prev_run_snapshot_id + tested_agent_id to BaselineTestRunTargetEntry,
+    BaselineTestRunTargetEntryV2, BaselineTestRunTargetResponse
+
+2026-04-03  orchestrator/src/orchestrator/api/baseline_test_runs.py
+  - Updated create endpoints to pass prev_run_snapshot_id + tested_agent_id to ORM
+
+2026-04-03  orchestrator/src/orchestrator/core/baseline_orchestrator.py
+  - Updated _do_comparison(): runs dual comparison when prev_run_snapshot_id is set
+  - First pass: vs_baseline (always), second pass: vs_previous (when configured)
+
+2026-04-03  orchestrator/src/orchestrator/services/comparison.py
+  - Added comparison_type parameter to run_baseline_comparison()
+  - Uses comparison_type for ComparisonResultORM.comparison_type when provided
+
+2026-04-03  orchestrator/migrations/add_dual_comparison.sql
+  - New migration: prev_run_snapshot_id + tested_agent_id on baseline_test_run_targets,
+    updated unique constraint on comparison_results
+
+2026-04-03  orchestrator/src/orchestrator/api/baseline_test_runs.py
+  - Added GET /api/servers/{server_id}/health-summary endpoint
+  - Returns per-server agent impact summary: latest baseline, agent sets with latest compare
+    test results (verdict, CPU/mem Cohen's d)
+
+2026-04-03  orchestrator/src/orchestrator/web/views.py
+  - Added /server-health route
+
+2026-04-03  orchestrator/src/orchestrator/templates/server_health/dashboard.html
+  - New page: Server Health Dashboard with server selector, agent set table,
+    verdict badges, Cohen's d deltas, one-click re-run button
+
+2026-04-03  orchestrator/src/orchestrator/templates/base.html
+  - Added Server Health link in sidebar under Analytics
+
+2026-04-03  setup/take_screenshots.py
+  - BUG FIX: localStorage key was 'token', should be 'auth_token' (matching login.html + app.js)
+  - This was the root cause of screenshots always showing login page instead of actual content
+  - Simplified auth flow: inject token into localStorage, navigate directly (no form submission)
+  - Added Server Health Dashboard to screenshot list
+  - Renamed modal screenshot from 10 to 11 (10 now used by server-health)
+
+2026-04-03  setup/run_test.py
+  - Reverted DryRunAPIClient approach (mock should be server-side, not client-side)
+
+2026-04-03  orchestrator/src/orchestrator/models/enums.py
+  - Added HypervisorType.mock and ServerInfraType.mock_vm enum values
+
+2026-04-03  orchestrator/src/orchestrator/infra/hypervisor.py
+  - Added MockProvider class: in-memory hypervisor provider for local testing
+  - Implements all HypervisorProvider methods (restore, create, delete, list snapshots, power_on)
+  - Tracks snapshots in-memory per VM, auto-generates mock-XXXX provider IDs
+  - Updated create_hypervisor_provider factory to handle "mock" type
+
+2026-04-03  orchestrator/src/orchestrator/config/credentials.py
+  - Updated get_hypervisor_credential to return None for "mock" type (no creds needed)
+
+2026-04-03  orchestrator/src/orchestrator/app.py
+  - Config path now reads from ORCH_CONFIG env var (falls back to config/orchestrator.yaml)
+
+2026-04-03  orchestrator/src/orchestrator/web/views.py
+  - Added "mock" and "mock_vm" to _ENUM_OPTIONS for admin UI dropdowns
+
+2026-04-03  setup/seed_dummy_data.py
+  - Changed lab to Lab-Mock-Local with hypervisor_type=mock, server_infra_type=mock_vm
+  - Config path now reads from ORCH_CONFIG env var
+  - Added: root snapshots for all target servers (sets root_snapshot_id, is_ready=True)
+  - Added: snapshot baselines + CrowdStrike Only subgroup instances per target
+  - Added: seed scenario, completed baseline test run with 2 targets, 3 LPs, 2 cycles
+  - Added: execution results, calibration results, snapshot profile data
+  - Extended clean block to delete baseline test data before re-seeding
+
+--- Agent Set Test wizard enhancements (2026-04-04) ---
+
+2026-04-04  orchestrator/src/orchestrator/templates/baseline_tests/os_level_tests.html
+  - Added "Tested Agent" dropdown: shown when selected agent set has >1 agent,
+    auto-set to single agent when set has exactly 1. Maps to tested_agent_id.
+  - Added onAgentSetChange() handler for conditional tested agent display
+  - Added per-server "Compare against previous agent run" dropdown: shows completed
+    compare tests under same parent, maps to prev_run_snapshot_id on target payload
+  - Added loadPreviousRuns() helper: populates per-server previous run dropdowns
+  - Updated doTakeSnap(): after snapshot take, calls POST /api/servers/{id}/verify-agents
+    with agent IDs from selected agent set. Shows table with detected/not-found status,
+    service status badge, version. Allows proceeding even when agents not detected.
+  - Updated createAgentTest(): includes tested_agent_id and prev_run_snapshot_id
+    in each target entry of the V2 create payload
+
+2026-04-04  orchestrator/src/orchestrator/templates/baseline_tests/agent_set_tests.html
+  - Same enhancements as os_level_tests.html (mirrored):
+    tested agent dropdown, agent verification after snapshot, previous run dropdown,
+    updated create payload with tested_agent_id + prev_run_snapshot_id
+
+2026-04-04  setup/run_test.py
+  - Updated run_agent_set_test(): added tested_agent_id and prev_run params
+  - tested_agent_id is included in each target entry when provided
+  - prev_run enables delta comparison: uses prev test's per-server test_snapshot_id
+    as prev_run_snapshot_id on each target
+  - Updated all project function call sites to pass tested_agent_id:
+    CrowdStrike→cs_agent, Tanium Only→tan_agent, CS+Tanium→tan_agent,
+    CS+Tanium+PkWare→pk_agent, CS+Tanium+Thales→th_agent
+
+2026-04-04  orchestrator/src/orchestrator/api/baseline_test_runs.py
+  - BUG FIX: verify_agents() endpoint had agent_ids as bare List[int] param — FastAPI
+    treated it as query params, but frontend sends JSON body. Agent IDs were silently
+    ignored (fell back to empty list = verify all).
+  - Fix: added Body() annotation so agent_ids is read from request body
+  - Added Body import to fastapi imports
+
+2026-04-04  setup/run_test.py
+  - FIX: get_monitoring_patterns() now takes full server dict instead of os_vendor_family string
+  - Matches os_regex against "{os_vendor_family} {os_family}" — aligned with backend
+    _verify_agents_on_server() which uses the same format
+  - Updated all 5 call sites to pass srv instead of srv.get("os_vendor_family", "rhel")
+
+2026-04-06  setup/run_test.py
+  - Added verify_agents() method to APIClient — calls POST /api/servers/{id}/verify-agents
+  - Updated setup_snapshot() to accept agent_ids param and call verify-agents after user
+    presses Enter (before taking snapshot). Displays table: Agent | Status | Version.
+    If agents not detected, warns and asks user to confirm before proceeding.
+  - Updated all 5 callers to pass agent_ids:
+    - project_crowdstrike: [cs_agent["id"]]
+    - project_tanium (Tanium-only): [tan_agent["id"]]
+    - project_tanium (CS+Tanium): [cs_agent["id"], tan_agent["id"]]
+    - project_pkware: [cs_agent["id"], tan_agent["id"], pk_agent["id"]]
+    - project_thales: [cs_agent["id"], tan_agent["id"], th_agent["id"]]
+

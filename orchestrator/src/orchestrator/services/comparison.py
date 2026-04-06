@@ -101,6 +101,7 @@ class ComparisonEngine:
         comparison_mode: str,
         results_dir: str,
         cycle: int = 1,
+        comparison_type: Optional[str] = None,
     ) -> Verdict:
         """Run Cohen's d comparison for baseline_compare mode.
 
@@ -234,7 +235,7 @@ class ComparisonEngine:
             target_id=server_id,
             load_profile_id=load_profile_id,
             cycle=cycle,
-            comparison_type=f"baseline_{comparison_mode}",
+            comparison_type=comparison_type or f"baseline_{comparison_mode}",
             result_file_path=result_file,
             result_data={
                 "system_cohens_d": [

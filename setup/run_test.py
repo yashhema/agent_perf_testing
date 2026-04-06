@@ -177,6 +177,11 @@ class APIClient:
     def get_prepare_status(self, server_id):
         return self._get(f"/api/admin/servers/{server_id}/prepare-status")
 
+    def verify_agents(self, server_id, agent_ids=None):
+        return self._post(f"/api/servers/{server_id}/verify-agents",
+                          json_data=agent_ids or [])
+
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -350,14 +355,22 @@ def ensure_detection_rules(api, agent):
     return api.list_detection_rules(agent_id)
 
 
-def get_monitoring_patterns(api, agent_ids, server_os):
-    """Derive service_monitor_patterns from agents' detection rules matching server OS."""
+def get_monitoring_patterns(api, agent_ids, server):
+    """Derive service_monitor_patterns from agents' detection rules matching server OS.
+
+    server: server dict from API (has os_vendor_family, os_family fields)
+    Matches os_regex against "{os_vendor_family} {os_family}" — same logic as
+    _verify_agents_on_server() in the backend.
+    """
+    import re
+    os_vendor = server.get("os_vendor_family") or ""
+    os_family = server.get("os_family") or "linux"
+    os_string = f"{os_vendor} {os_family}".strip().lower()
     patterns = []
     for aid in agent_ids:
         rules = api.list_detection_rules(aid)
         for r in rules:
-            import re
-            if re.search(r["os_regex"], server_os, re.IGNORECASE):
+            if re.search(r["os_regex"], os_string, re.IGNORECASE):
                 patterns.append(r["service_regex"])
     return patterns
 
@@ -387,7 +400,7 @@ def find_snapshot_by_name(api, server_id, name_contains):
     return None
 
 
-def setup_snapshot(api, servers, snapshot_name, revert_to_snapshot_name=None):
+def setup_snapshot(api, servers, snapshot_name, revert_to_snapshot_name=None, agent_ids=None):
     """Interactive snapshot setup for servers.
 
     Reverts each server (to OS Level or named snapshot), waits for user
@@ -443,6 +456,35 @@ def setup_snapshot(api, servers, snapshot_name, revert_to_snapshot_name=None):
         print(f"      ssh user@{srv['ip_address']}")
         input(f"\n  Press ENTER when agents are installed and ready to take snapshot...")
 
+        # Verify agents if agent_ids provided
+        if agent_ids:
+            print(f"\n  Verifying agents on {hostname}...")
+            try:
+                vr = api.verify_agents(sid, agent_ids)
+                results_list = vr.get("results", [])
+                if results_list:
+                    print(f"  {'Agent':<20} {'Status':<12} {'Version'}")
+                    print(f"  {'-'*55}")
+                    all_ok = True
+                    for r in results_list:
+                        status = r.get("service_status", "unknown")
+                        version = r.get("version") or "-"
+                        detected = r.get("detected", False)
+                        if not detected:
+                            all_ok = False
+                        print(f"  {r['name']:<20} {status:<12} {version}")
+                    if all_ok:
+                        print(f"  All agents detected and verified.")
+                    else:
+                        print(f"  WARNING: Some agents not detected.")
+                        if not prompt_yn("Continue with snapshot anyway?"):
+                            continue
+                else:
+                    print(f"  No matching detection rules found for this server's OS.")
+            except Exception as e:
+                print(f"  WARNING: Agent verification failed: {e}")
+                print(f"  Continuing with snapshot (verification is optional).")
+
         # Take snapshot
         actual_name = prompt("Snapshot name", snapshot_name)
         try:
@@ -462,8 +504,9 @@ def create_and_run_test(api, name, test_type, targets, duration_minutes,
                         parent_run_id=None, template="server-steady"):
     """Create a test and start it.
 
-    targets: list of dicts with server_id, loadgen_id, test_snapshot_id,
-             compare_snapshot_id (optional), service_monitor_patterns (optional)
+    targets: list of dicts with server_id, loadgenerator_id, test_snapshot_id,
+             compare_snapshot_id, prev_run_snapshot_id, tested_agent_id,
+             service_monitor_patterns (all optional except server_id + test_snapshot_id)
     """
     load_profiles = api.list_load_profiles()
     if not load_profiles:
@@ -494,6 +537,13 @@ def create_and_run_test(api, name, test_type, targets, duration_minutes,
     print(f"    Duration: {duration_minutes} min per profile, 2 cycles")
     print(f"    Profiles: {', '.join(lp['name'] for lp in load_profiles)}")
     print(f"    Servers: {len(targets)}")
+    # Show new comparison fields if present
+    for t in targets:
+        if t.get("tested_agent_id"):
+            print(f"    Tested agent ID: {t['tested_agent_id']}")
+            break
+    if any(t.get("prev_run_snapshot_id") for t in targets):
+        print(f"    Delta comparison: vs previous agent run")
 
     test = api.create_test(payload)
     run_id = test["id"]
@@ -538,19 +588,32 @@ def run_baseline(api, targets_info, duration_minutes):
     )
 
 
-def run_agent_set_test(api, parent_run, agent_set_name, targets_with_snaps, duration_minutes):
-    """Create and run Agent Set Test."""
+def run_agent_set_test(api, parent_run, agent_set_name, targets_with_snaps,
+                       duration_minutes, tested_agent_id=None, prev_run=None):
+    """Create and run Agent Set Test.
+
+    tested_agent_id: which agent was installed/updated (for multi-agent sets)
+    prev_run: previous completed test run dict (for delta comparison); its
+              per-server test_snapshot_id is used as prev_run_snapshot_id
+    """
     parent_targets = {t["target_id"]: t for t in parent_run.get("targets", [])}
+    prev_targets = {t["target_id"]: t for t in prev_run.get("targets", [])} if prev_run else {}
     targets = []
     for srv_id, snap in targets_with_snaps.items():
         pt = parent_targets.get(srv_id, {})
-        targets.append({
+        entry = {
             "server_id": srv_id,
             "loadgenerator_id": pt.get("loadgenerator_id"),
             "test_snapshot_id": snap["id"],
             "compare_snapshot_id": pt.get("test_snapshot_id"),
             "service_monitor_patterns": snap.get("_monitor_patterns"),
-        })
+        }
+        if tested_agent_id:
+            entry["tested_agent_id"] = tested_agent_id
+        prev_target = prev_targets.get(srv_id)
+        if prev_target:
+            entry["prev_run_snapshot_id"] = prev_target.get("test_snapshot_id")
+        targets.append(entry)
     return create_and_run_test(
         api, f"{agent_set_name} — {datetime.now().strftime('%Y-%m-%d')}",
         "compare", targets, duration_minutes,
@@ -573,24 +636,26 @@ def project_crowdstrike(api, targets_info, baseline_run):
 
     # Step 3: Snapshot — CrowdStrike only
     servers = [srv for srv, _ in targets_info]
-    cs_snaps = setup_snapshot(api, servers, "CrowdStrike-only")
+    cs_snaps = setup_snapshot(api, servers, "CrowdStrike-only", agent_ids=[cs_agent["id"]])
 
     # Add monitoring patterns
     for sid, snap in cs_snaps.items():
         srv = next(s for s, _ in targets_info if s["id"] == sid)
-        patterns = get_monitoring_patterns(api, [cs_agent["id"]], srv.get("os_vendor_family", "rhel"))
+        patterns = get_monitoring_patterns(api, [cs_agent["id"]], srv)
         snap["_monitor_patterns"] = patterns
         print(f"  {srv['hostname']} monitoring: {patterns}")
 
     # Step 4: Test — CrowdStrike Only 15 min
     print(f"\n--- CrowdStrike Only — 15 minute test ---")
     if prompt_yn("Run 15-minute test?"):
-        run_agent_set_test(api, baseline_run, "CrowdStrike Only (15min)", cs_snaps, 15)
+        run_agent_set_test(api, baseline_run, "CrowdStrike Only (15min)", cs_snaps, 15,
+                           tested_agent_id=cs_agent["id"])
 
     # Step 5: Test — CrowdStrike Only 90 min
     print(f"\n--- CrowdStrike Only — 90 minute test ---")
     if prompt_yn("Run 90-minute test?"):
-        run_agent_set_test(api, baseline_run, "CrowdStrike Only (90min)", cs_snaps, 90)
+        run_agent_set_test(api, baseline_run, "CrowdStrike Only (90min)", cs_snaps, 90,
+                           tested_agent_id=cs_agent["id"])
 
     return cs_agent, cs_snaps
 
@@ -612,35 +677,40 @@ def project_tanium(api, targets_info, baseline_run, cs_agent):
     servers = [srv for srv, _ in targets_info]
 
     # Step 3: Snapshot — Tanium only
-    tan_snaps = setup_snapshot(api, servers, "Tanium-only")
+    tan_snaps = setup_snapshot(api, servers, "Tanium-only", agent_ids=[tan_agent["id"]])
     for sid, snap in tan_snaps.items():
         srv = next(s for s, _ in targets_info if s["id"] == sid)
-        snap["_monitor_patterns"] = get_monitoring_patterns(api, [tan_agent["id"]], srv.get("os_vendor_family", "rhel"))
+        snap["_monitor_patterns"] = get_monitoring_patterns(api, [tan_agent["id"]], srv)
 
     # Step 4: Snapshot — CS+Tanium (revert to CrowdStrike-only, add Tanium)
     print(f"\n  For CS+Tanium snapshot: will revert to 'CrowdStrike-only' and install Tanium on top.")
-    cstan_snaps = setup_snapshot(api, servers, "CS+Tanium", revert_to_snapshot_name="CrowdStrike-only")
+    cstan_snaps = setup_snapshot(api, servers, "CS+Tanium", revert_to_snapshot_name="CrowdStrike-only",
+                                    agent_ids=[cs_agent["id"], tan_agent["id"]])
     for sid, snap in cstan_snaps.items():
         srv = next(s for s, _ in targets_info if s["id"] == sid)
-        snap["_monitor_patterns"] = get_monitoring_patterns(api, [cs_agent["id"], tan_agent["id"]], srv.get("os_vendor_family", "rhel"))
+        snap["_monitor_patterns"] = get_monitoring_patterns(api, [cs_agent["id"], tan_agent["id"]], srv)
 
     # Step 5: Test — Tanium Only 15 + 90 min
     print(f"\n--- Tanium Only — 15 minute test ---")
     if prompt_yn("Run 15-minute test?"):
-        run_agent_set_test(api, baseline_run, "Tanium Only (15min)", tan_snaps, 15)
+        run_agent_set_test(api, baseline_run, "Tanium Only (15min)", tan_snaps, 15,
+                           tested_agent_id=tan_agent["id"])
 
     print(f"\n--- Tanium Only — 90 minute test ---")
     if prompt_yn("Run 90-minute test?"):
-        run_agent_set_test(api, baseline_run, "Tanium Only (90min)", tan_snaps, 90)
+        run_agent_set_test(api, baseline_run, "Tanium Only (90min)", tan_snaps, 90,
+                           tested_agent_id=tan_agent["id"])
 
     # Step 6: Test — CS+Tanium 15 + 90 min
     print(f"\n--- CrowdStrike + Tanium — 15 minute test ---")
     if prompt_yn("Run 15-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium (15min)", cstan_snaps, 15)
+        run_agent_set_test(api, baseline_run, "CS+Tanium (15min)", cstan_snaps, 15,
+                           tested_agent_id=tan_agent["id"])
 
     print(f"\n--- CrowdStrike + Tanium — 90 minute test ---")
     if prompt_yn("Run 90-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium (90min)", cstan_snaps, 90)
+        run_agent_set_test(api, baseline_run, "CS+Tanium (90min)", cstan_snaps, 90,
+                           tested_agent_id=tan_agent["id"])
 
     return tan_agent, cstan_snaps
 
@@ -660,19 +730,22 @@ def project_pkware(api, targets_info, baseline_run, cs_agent, tan_agent):
 
     # Snapshot: revert to CS+Tanium, install PkWare
     print(f"\n  For CS+Tanium+PkWare snapshot: will revert to 'CS+Tanium' and install PkWare on top.")
-    snaps = setup_snapshot(api, servers, "CS+Tanium+PkWare", revert_to_snapshot_name="CS+Tanium")
+    snaps = setup_snapshot(api, servers, "CS+Tanium+PkWare", revert_to_snapshot_name="CS+Tanium",
+                               agent_ids=[cs_agent["id"], tan_agent["id"], pk_agent["id"]])
     for sid, snap in snaps.items():
         srv = next(s for s, _ in targets_info if s["id"] == sid)
         snap["_monitor_patterns"] = get_monitoring_patterns(
-            api, [cs_agent["id"], tan_agent["id"], pk_agent["id"]], srv.get("os_vendor_family", "rhel"))
+            api, [cs_agent["id"], tan_agent["id"], pk_agent["id"]], srv)
 
     print(f"\n--- CS + Tanium + PkWare — 15 minute test ---")
     if prompt_yn("Run 15-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium+PkWare (15min)", snaps, 15)
+        run_agent_set_test(api, baseline_run, "CS+Tanium+PkWare (15min)", snaps, 15,
+                           tested_agent_id=pk_agent["id"])
 
     print(f"\n--- CS + Tanium + PkWare — 90 minute test ---")
     if prompt_yn("Run 90-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium+PkWare (90min)", snaps, 90)
+        run_agent_set_test(api, baseline_run, "CS+Tanium+PkWare (90min)", snaps, 90,
+                           tested_agent_id=pk_agent["id"])
 
 
 def project_thales(api, targets_info, baseline_run, cs_agent, tan_agent):
@@ -689,19 +762,22 @@ def project_thales(api, targets_info, baseline_run, cs_agent, tan_agent):
     servers = [srv for srv, _ in targets_info]
 
     print(f"\n  For CS+Tanium+Thales snapshot: will revert to 'CS+Tanium' and install Thales on top.")
-    snaps = setup_snapshot(api, servers, "CS+Tanium+ThalesCTE", revert_to_snapshot_name="CS+Tanium")
+    snaps = setup_snapshot(api, servers, "CS+Tanium+ThalesCTE", revert_to_snapshot_name="CS+Tanium",
+                               agent_ids=[cs_agent["id"], tan_agent["id"], th_agent["id"]])
     for sid, snap in snaps.items():
         srv = next(s for s, _ in targets_info if s["id"] == sid)
         snap["_monitor_patterns"] = get_monitoring_patterns(
-            api, [cs_agent["id"], tan_agent["id"], th_agent["id"]], srv.get("os_vendor_family", "rhel"))
+            api, [cs_agent["id"], tan_agent["id"], th_agent["id"]], srv)
 
     print(f"\n--- CS + Tanium + Thales CTE — 15 minute test ---")
     if prompt_yn("Run 15-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium+ThalesCTE (15min)", snaps, 15)
+        run_agent_set_test(api, baseline_run, "CS+Tanium+ThalesCTE (15min)", snaps, 15,
+                           tested_agent_id=th_agent["id"])
 
     print(f"\n--- CS + Tanium + Thales CTE — 90 minute test ---")
     if prompt_yn("Run 90-minute test?"):
-        run_agent_set_test(api, baseline_run, "CS+Tanium+ThalesCTE (90min)", snaps, 90)
+        run_agent_set_test(api, baseline_run, "CS+Tanium+ThalesCTE (90min)", snaps, 90,
+                           tested_agent_id=th_agent["id"])
 
 
 # ---------------------------------------------------------------------------

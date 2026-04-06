@@ -100,13 +100,15 @@ class CredentialsStore:
         return VultrCredential(api_key=entry["api_key"])
 
     def get_hypervisor_credential(self, hypervisor_type: str):
-        """Get hypervisor credential by type string ('proxmox', 'vsphere', or 'vultr')."""
+        """Get hypervisor credential by type string ('proxmox', 'vsphere', 'vultr', or 'mock')."""
         if hypervisor_type == "proxmox":
             return self.get_proxmox_credential()
         elif hypervisor_type == "vsphere":
             return self.get_vsphere_credential()
         elif hypervisor_type == "vultr":
             return self.get_vultr_credential()
+        elif hypervisor_type == "mock":
+            return None  # MockProvider needs no credentials
         return None
 
     @property

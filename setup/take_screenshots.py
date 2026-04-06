@@ -47,6 +47,7 @@ def take_all(url, user, password):
         ("07_snapshots", "/snapshots", "Snapshot Manager"),
         ("08_tests", "/os-level-tests", "Tests — OS Level & Agent Set"),
         ("09_all_tests", "/baseline-tests", "All Baseline Tests"),
+        ("10_server_health", "/server-health", "Server Health Dashboard"),
     ]
 
     with sync_playwright() as p:
@@ -62,37 +63,25 @@ def take_all(url, user, password):
         page.screenshot(path=str(SCREENSHOT_DIR / "01_login.png"), full_page=True)
         print(f"  Saved: 01_login.png")
 
-        # Now inject token and navigate to authenticated pages
-        # The app stores token in localStorage as 'token'
+        # Inject token into localStorage (key must be 'auth_token' to match app.js)
         page.goto(f"{url}/login", wait_until="networkidle")
-        page.evaluate(f"localStorage.setItem('token', '{token}')")
+        page.evaluate(f"localStorage.setItem('auth_token', '{token}')")
+        print("  Token injected into localStorage as 'auth_token'")
 
-        # Click login to trigger redirect
-        page.fill("#username", user)
-        page.fill("#password", password)
-        page.click("#btn-login")
-        time.sleep(3)
-        page.wait_for_load_state("networkidle")
+        # Navigate directly to dashboard — app.js will find the token and stay
+        page.goto(f"{url}/admin/dashboard", wait_until="networkidle")
         time.sleep(2)
 
-        current_url = page.url
-        print(f"  After login: {current_url}")
-
-        if "/login" in current_url:
-            print("  WARNING: Still on login page. Trying direct navigation with token...")
-            # Force navigate with token already in localStorage
-            page.goto(f"{url}/admin/dashboard", wait_until="networkidle")
-            time.sleep(2)
-            if "/login" in page.url:
-                print("  ERROR: Cannot authenticate. Check token storage mechanism.")
-                # Let's try a different approach — set cookie or header
-                print("  Trying with cookie approach...")
-                context.close()
-                context = browser.new_context(
-                    viewport={"width": 1400, "height": 900},
-                    extra_http_headers={"Authorization": f"Bearer {token}"},
-                )
-                page = context.new_page()
+        if "/login" in page.url:
+            print("  WARNING: Still on login page after token injection. Trying extra_http_headers fallback...")
+            context.close()
+            context = browser.new_context(
+                viewport={"width": 1400, "height": 900},
+                extra_http_headers={"Authorization": f"Bearer {token}"},
+            )
+            page = context.new_page()
+        else:
+            print(f"  Authenticated OK: {page.url}")
 
         # Take screenshots of all pages
         for filename, path, title in pages[1:]:  # skip login, already done
@@ -104,7 +93,7 @@ def take_all(url, user, password):
                 # Check if redirected to login
                 if "/login" in page.url:
                     # Inject token again
-                    page.evaluate(f"localStorage.setItem('token', '{token}')")
+                    page.evaluate(f"localStorage.setItem('auth_token', '{token}')")
                     page.goto(f"{url}{path}", wait_until="networkidle")
                     time.sleep(2)
 
@@ -130,15 +119,15 @@ def take_all(url, user, password):
 
         # Try to open create OS test modal
         try:
-            print(f"\n[10] Create OS Level Test modal...")
+            print(f"\n[11] Create OS Level Test modal...")
             page.goto(f"{url}/os-level-tests", wait_until="networkidle")
             time.sleep(2)
             btn = page.query_selector("button:has-text('New OS Level Test')")
             if btn:
                 btn.click()
                 time.sleep(1)
-                page.screenshot(path=str(SCREENSHOT_DIR / "10_create_os_modal.png"), full_page=True)
-                print(f"  Saved: 10_create_os_modal.png")
+                page.screenshot(path=str(SCREENSHOT_DIR / "11_create_os_modal.png"), full_page=True)
+                print(f"  Saved: 11_create_os_modal.png")
         except Exception as e:
             print(f"  Could not open modal: {e}")
 

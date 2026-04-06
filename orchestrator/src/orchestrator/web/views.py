@@ -39,9 +39,9 @@ async def admin_dashboard(request: Request):
 # Each passes a config dict to the generic crud.html template
 
 _ENUM_OPTIONS = {
-    "hypervisor_type": ["proxmox", "vsphere", "vultr"],
+    "hypervisor_type": ["proxmox", "vsphere", "vultr", "mock"],
     "os_family": ["linux", "windows"],
-    "server_infra_type": ["proxmox_vm", "vsphere_vm", "vultr_instance"],
+    "server_infra_type": ["proxmox_vm", "vsphere_vm", "vultr_instance", "mock_vm"],
     "server_role": ["target", "loadgen"],
     "baseline_type": ["proxmox", "vsphere", "vultr"],
     "db_type": ["mssql", "postgresql"],
@@ -383,3 +383,10 @@ async def snapshot_manager(request: Request):
 @router.get("/trending", response_class=HTMLResponse)
 async def trending_page(request: Request):
     return templates.TemplateResponse("trending/index.html", {"request": request})
+
+
+# ---- Server Health Dashboard ----
+
+@router.get("/server-health", response_class=HTMLResponse)
+async def server_health_dashboard(request: Request):
+    return templates.TemplateResponse("server_health/dashboard.html", {"request": request})

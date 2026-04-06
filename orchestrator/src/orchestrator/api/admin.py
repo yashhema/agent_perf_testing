@@ -35,6 +35,7 @@ from orchestrator.api.schemas import (
     ServerCreate, ServerResponse, ServerUpdate,
     AgentDetectionRuleCreate, AgentDetectionRuleResponse, AgentDetectionRuleUpdate,
     SubgroupDefinitionCreate, SubgroupDefinitionResponse, SubgroupDefinitionUpdate,
+    TestDraftCreate, TestDraftResponse, TestDraftUpdate,
     UserCreate, UserResponse, UserUpdate,
 )
 from orchestrator.models.database import SessionLocal, get_session
@@ -45,7 +46,7 @@ from orchestrator.models.orm import (
     AgentDetectionRuleORM,
     ScenarioAgentORM, ScenarioORM, ServerORM,
     SnapshotBaselineORM, SnapshotGroupORM, SnapshotORM,
-    SubgroupAgentORM, SubgroupDefinitionORM, UserORM,
+    SubgroupAgentORM, SubgroupDefinitionORM, TestDraftORM, UserORM,
 )
 from orchestrator.models.enums import ServerRole
 
@@ -1448,4 +1449,62 @@ def delete_subgroup_definition(sg_id: int, session: Session = Depends(get_sessio
     if not sg_def:
         raise HTTPException(status_code=404, detail="Subgroup definition not found")
     session.delete(sg_def)
+    session.commit()
+
+
+# ===========================================================================
+# Test Drafts (wizard auto-save / resume)
+# ===========================================================================
+
+@router.post("/test-drafts", response_model=TestDraftResponse, status_code=status.HTTP_201_CREATED)
+def create_test_draft(data: TestDraftCreate, session: Session = Depends(get_session)):
+    draft = TestDraftORM(
+        name=data.name,
+        lab_id=data.lab_id,
+        current_step=data.current_step,
+        draft_data=data.draft_data,
+    )
+    session.add(draft)
+    session.commit()
+    session.refresh(draft)
+    return draft
+
+
+@router.get("/test-drafts", response_model=List[TestDraftResponse])
+def list_test_drafts(session: Session = Depends(get_session)):
+    return session.query(TestDraftORM).order_by(TestDraftORM.updated_at.desc()).all()
+
+
+@router.get("/test-drafts/{draft_id}", response_model=TestDraftResponse)
+def get_test_draft(draft_id: int, session: Session = Depends(get_session)):
+    draft = session.get(TestDraftORM, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Test draft not found")
+    return draft
+
+
+@router.put("/test-drafts/{draft_id}", response_model=TestDraftResponse)
+def update_test_draft(draft_id: int, data: TestDraftUpdate, session: Session = Depends(get_session)):
+    draft = session.get(TestDraftORM, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Test draft not found")
+    if data.name is not None:
+        draft.name = data.name
+    if data.lab_id is not None:
+        draft.lab_id = data.lab_id
+    if data.current_step is not None:
+        draft.current_step = data.current_step
+    if data.draft_data is not None:
+        draft.draft_data = data.draft_data
+    session.commit()
+    session.refresh(draft)
+    return draft
+
+
+@router.delete("/test-drafts/{draft_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
+    draft = session.get(TestDraftORM, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Test draft not found")
+    session.delete(draft)
     session.commit()

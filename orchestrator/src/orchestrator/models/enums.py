@@ -16,12 +16,14 @@ class HypervisorType(str, Enum):
     proxmox = "proxmox"
     vsphere = "vsphere"
     vultr = "vultr"
+    mock = "mock"
 
 
 class ServerInfraType(str, Enum):
     proxmox_vm = "proxmox_vm"
     vsphere_vm = "vsphere_vm"
     vultr_instance = "vultr_instance"
+    mock_vm = "mock_vm"
 
 
 class ServerRole(str, Enum):
