@@ -1,30 +1,68 @@
 #!/usr/bin/env python3
 """Setup passwordless sudo + /data rwx for a user on orchestrator and all servers.
 
+Reads SSH credentials from orchestrator/config/credentials.json automatically.
+
 Run from the orchestrator machine:
     python3 setup_sudo.py USERNAME
     python3 setup_sudo.py DOMAIN\\user
 """
 
-import getpass
+import json
 import re
 import subprocess
 import sys
-
-try:
-    import requests
-except ImportError:
-    print("Install requests: pip install requests")
-    sys.exit(1)
+from pathlib import Path
 
 try:
     import paramiko
 except ImportError:
     paramiko = None
 
+CREDS_PATH = Path(__file__).parent.parent / "orchestrator" / "config" / "credentials.json"
+
 
 def safe_name(username):
     return re.sub(r'[\\@\s]', '_', username)
+
+
+def load_credentials():
+    """Load credentials.json and return the raw dict."""
+    if not CREDS_PATH.exists():
+        print(f"  ERROR: {CREDS_PATH} not found")
+        sys.exit(1)
+    with open(CREDS_PATH) as f:
+        return json.load(f)
+
+
+def get_ssh_creds(creds, server_id, os_family="linux"):
+    """Get SSH username/password for a server from credentials.json."""
+    servers = creds.get("servers", {})
+    # Try by_server_id first
+    entry = servers.get("by_server_id", {}).get(str(server_id))
+    if entry:
+        return entry["username"], entry["password"]
+    # Fall back to by_os_type
+    entry = servers.get("by_os_type", {}).get(os_family)
+    if entry:
+        return entry["username"], entry["password"]
+    return None, None
+
+
+def get_servers():
+    """Login to local orchestrator and fetch all servers."""
+    try:
+        import requests
+    except ImportError:
+        print("  Install requests: pip install requests")
+        sys.exit(1)
+    s = requests.Session()
+    r = s.post("http://localhost:8000/api/auth/login", data={"username": "admin", "password": "admin"})
+    if r.status_code != 200:
+        print("  Orchestrator login failed. Is it running on localhost:8000?")
+        return []
+    s.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
+    return s.get("http://localhost:8000/api/admin/servers").json()
 
 
 def run_local(sudo_username):
@@ -72,17 +110,6 @@ def run_remote(hostname, ip, sudo_username, ssh_user, ssh_pass):
         print(f"  {hostname} ({ip}): FAILED — {e}")
 
 
-def get_servers():
-    """Login to local orchestrator and fetch all servers."""
-    s = requests.Session()
-    r = s.post("http://localhost:8000/api/auth/login", data={"username": "admin", "password": "admin"})
-    if r.status_code != 200:
-        print(f"  Orchestrator login failed. Is it running on localhost:8000?")
-        return []
-    s.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
-    return s.get("http://localhost:8000/api/admin/servers").json()
-
-
 def main():
     if len(sys.argv) < 2:
         print("Usage: python3 setup_sudo.py USERNAME")
@@ -90,6 +117,9 @@ def main():
 
     sudo_username = sys.argv[1]
     print(f"\n  Setting up sudo + /data rwx for: {sudo_username}\n")
+
+    # Load SSH creds from credentials.json
+    creds = load_credentials()
 
     # Local machine
     run_local(sudo_username)
@@ -99,11 +129,12 @@ def main():
     if not servers:
         return
 
-    # SSH creds — asked once
-    ssh_user = input("  SSH service account username: ").strip()
-    ssh_pass = getpass.getpass("  SSH password: ")
-
     for s in servers:
+        os_family = (s.get("os_family") or "linux").lower()
+        ssh_user, ssh_pass = get_ssh_creds(creds, s["id"], os_family)
+        if not ssh_user:
+            print(f"  {s['hostname']}: SKIP — no credentials in credentials.json")
+            continue
         run_remote(s["hostname"], s["ip_address"], sudo_username, ssh_user, ssh_pass)
 
     print(f"\n  Done. {len(servers)} servers configured.")
