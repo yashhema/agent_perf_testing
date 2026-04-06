@@ -63,6 +63,9 @@ emulator/stats/
 emulator_java/target/
 emulator_java/stats/
 
+# Docs (kept local only)
+docs/
+
 # Logs
 logs/
 *.log
