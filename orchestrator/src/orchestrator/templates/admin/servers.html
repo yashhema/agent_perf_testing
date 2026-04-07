@@ -591,28 +591,19 @@ async function startPrepareExec() {
 async function takeRootSnapshot(serverId) {
   const s = _servers.find(x => x.id === serverId);
   if (!s) return;
-  if (!confirm(`Take root snapshot for ${s.hostname}?\n\nMake sure you have already cleaned and installed all required prerequisites.`)) return;
+  if (!confirm(`Prepare & take root snapshot for ${s.hostname}?\n\nThis will verify sudo, firewall, Java, /data disk, cleanup, then take snapshot.\n(No revert — uses current VM state.)`)) return;
 
   const panel = document.getElementById('prepare-panel');
   panel.style.display = '';
-  document.getElementById('prepare-panel-title').textContent = `Snapshot: ${s.hostname}`;
-  document.getElementById('prepare-panel-step').textContent = 'Taking...';
-  document.getElementById('prepare-panel-step').className = 'badge bg-primary';
-  document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-primary me-2"></div>Taking snapshot...</div>';
+  document.getElementById('prepare-panel-title').textContent = `Prepare & Snapshot: ${s.hostname}`;
+  _prepareServerId = serverId;
 
   try {
-    const snap = await API.post(`/api/servers/${serverId}/snapshots/take`, {
-      name: `root-${s.hostname}-${new Date().toISOString().slice(0,10)}`,
-      description: 'Root OS snapshot',
+    await API.post(`/api/admin/servers/${serverId}/prepare-snapshot`, {
+      delete_all_snapshots: false,
+      take_snapshot: true,
     });
-
-    // Set as root snapshot on the server
-    await API.put(`/api/admin/servers/${serverId}`, { root_snapshot_id: snap.id });
-
-    document.getElementById('prepare-panel-step').textContent = 'Done';
-    document.getElementById('prepare-panel-step').className = 'badge bg-success';
-    document.getElementById('prepare-panel-body').innerHTML = `<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">Root snapshot taken: ${escHtml(snap.name)}</p></div>`;
-    await loadServers();
+    showPrepareProgress();
   } catch (e) {
     document.getElementById('prepare-panel-step').textContent = 'Failed';
     document.getElementById('prepare-panel-step').className = 'badge bg-danger';
