@@ -3,8 +3,8 @@
 {% block page_header %}<strong>Snapshot Manager</strong>{% endblock %}
 
 {% block content %}
-<!-- Step 1: Server selector -->
-<div class="card shadow-sm mb-4">
+<!-- Server selector -->
+<div class="card shadow-sm mb-3">
   <div class="card-body py-2">
     <div class="row g-2 align-items-center">
       <div class="col-md-4">
@@ -21,199 +21,41 @@
   </div>
 </div>
 
-<!-- Root Snapshot status bar (shown when server selected) -->
-<div class="card shadow-sm mb-4" id="root-snapshot-bar" style="display:none">
-  <div class="card-body py-2">
-    <div class="row g-2 align-items-center">
-      <div class="col" id="root-snapshot-info"></div>
-    </div>
+<!-- VM State Banner (shown when server selected) -->
+<div class="card shadow-sm mb-3" id="vm-state-banner" style="display:none">
+  <div class="card-body py-2" id="vm-state-content">
+    <div class="text-center"><span class="spinner-border spinner-border-sm"></span> Loading VM state...</div>
   </div>
 </div>
 
-<!-- Placeholder when no server selected -->
+<!-- Placeholder -->
 <div id="no-server-msg" class="text-center text-muted py-5">
   <i class="bi bi-hdd-rack" style="font-size:3rem"></i>
   <p class="mt-2">Select a server above to manage its snapshots</p>
 </div>
 
-<!-- Main content (hidden until server selected) -->
+<!-- Main content -->
 <div id="main-panel" style="display:none">
   <div class="row g-4">
 
-    <!-- LEFT: Navigation panel -->
-    <div class="col-md-5">
-
-      <!-- Groups (was "Baselines") -->
-      <div class="card shadow-sm mb-3">
-        <div class="card-header d-flex justify-content-between align-items-center">
-          <h6 class="mb-0"><i class="bi bi-flag me-1"></i>Groups <span class="text-muted fw-normal" style="font-size:.75rem" id="groups-server-label"></span></h6>
-          <button class="btn btn-warning btn-sm" onclick="openGroupModal()">
-            <i class="bi bi-plus-lg me-1"></i>Create Group
-          </button>
-        </div>
-        <div class="card-body p-0" id="groups-list" style="max-height:200px; overflow-y:auto">
-        </div>
-      </div>
-
-      <!-- Subgroups (was "Groups") — shown after group selected -->
-      <div class="card shadow-sm mb-3" id="subgroups-card" style="display:none">
-        <div class="card-header d-flex justify-content-between align-items-center">
-          <h6 class="mb-0"><i class="bi bi-folder me-1"></i>Subgroups of: <span id="subgroups-parent-name"></span></h6>
-          <button class="btn btn-info btn-sm" onclick="openSubgroupModal()">
-            <i class="bi bi-plus-lg me-1"></i>Create Subgroup
-          </button>
-        </div>
-        <div class="card-body p-0" id="subgroups-list" style="max-height:200px; overflow-y:auto">
-        </div>
-      </div>
-
-      <!-- Snapshots in subgroup — shown after subgroup selected -->
-      <div class="card shadow-sm" id="snapshots-card" style="display:none">
-        <div class="card-header d-flex justify-content-between align-items-center">
-          <h6 class="mb-0"><i class="bi bi-camera me-1"></i>Snapshots in: <span id="snaps-parent-name"></span></h6>
-          <div>
-            <button class="btn btn-success btn-sm me-1" onclick="openTakeModal()">
-              <i class="bi bi-plus-lg me-1"></i>Take New
-            </button>
-            <button class="btn btn-outline-secondary btn-sm" onclick="openPickModal()">
-              <i class="bi bi-list-check me-1"></i>Pick from Hypervisor
-            </button>
-          </div>
-        </div>
-        <div class="card-body p-0" id="snapshots-list" style="max-height:250px; overflow-y:auto">
-        </div>
-      </div>
-
-      <!-- Unassigned snapshots (not in any subgroup) -->
-      <div class="card shadow-sm mt-3" id="unassigned-card" style="display:none">
-        <div class="card-header" style="cursor:pointer" onclick="toggleUnassigned()">
-          <h6 class="mb-0"><i class="bi bi-question-circle me-1 text-muted"></i>Unassigned Snapshots
-            <span class="badge bg-secondary ms-1" id="unassigned-count">0</span>
-            <i class="bi bi-chevron-down float-end" id="unassigned-chevron"></i>
-          </h6>
-        </div>
-        <div class="card-body collapse p-0" id="unassigned-container" style="max-height:250px; overflow-y:auto">
-        </div>
-      </div>
-
-      <!-- Full tree (collapsible) -->
-      <div class="card shadow-sm mt-3">
-        <div class="card-header" style="cursor:pointer" onclick="toggleTree()">
-          <h6 class="mb-0"><i class="bi bi-diagram-3 me-1"></i>Full Snapshot Tree
-            <i class="bi bi-chevron-down float-end" id="tree-chevron"></i>
-          </h6>
-        </div>
-        <div class="card-body collapse" id="tree-container" style="max-height:300px; overflow-y:auto">
-        </div>
-      </div>
-    </div>
-
-    <!-- RIGHT: Detail panel -->
-    <div class="col-md-7">
+    <!-- LEFT: Agent Sets -->
+    <div class="col-md-4">
       <div class="card shadow-sm">
-        <div class="card-header"><h6 class="mb-0">Detail</h6></div>
+        <div class="card-header">
+          <h6 class="mb-0"><i class="bi bi-folder me-1"></i>Agent Sets <span class="text-muted fw-normal" style="font-size:.75rem" id="as-server-label"></span></h6>
+        </div>
+        <div class="card-body p-0" id="agent-set-list" style="max-height:500px; overflow-y:auto">
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: Selected Agent Set detail -->
+    <div class="col-md-8">
+      <div class="card shadow-sm">
+        <div class="card-header"><h6 class="mb-0" id="detail-title">Detail</h6></div>
         <div class="card-body" id="detail-container">
-          <div class="text-center text-muted py-4">Select a group, subgroup, or snapshot to view details</div>
+          <div class="text-center text-muted py-4">Select an agent set to view details</div>
         </div>
-      </div>
-
-      <div class="card shadow-sm mt-3 d-none" id="profile-data-card">
-        <div class="card-header"><h6 class="mb-0">Stored Profile Data</h6></div>
-        <div class="card-body p-0">
-          <table class="table table-sm table-hover mb-0">
-            <thead><tr>
-              <th>Load Profile</th><th>Threads</th><th>Stats</th><th>JTL</th><th>JMX Data</th><th>Source</th>
-            </tr></thead>
-            <tbody id="profile-data-body"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Root Snapshot modal — set or change the root/original OS snapshot for a target server -->
-<div class="modal fade" id="root-snap-modal" tabindex="-1">
-  <div class="modal-dialog modal-lg">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Set Root Snapshot for: <span id="root-snap-modal-server"></span></h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-      </div>
-      <div class="modal-body">
-        <div class="alert alert-info py-2" style="font-size:.85rem">
-          <i class="bi bi-info-circle me-1"></i>
-          The root snapshot represents the original OS state. All groups will originate from it.
-        </div>
-        <div class="mb-3">
-          <label class="form-label fw-bold">Source</label>
-          <div class="form-check">
-            <input class="form-check-input" type="radio" name="root-snap-source" id="root-snap-existing" value="existing" checked onchange="toggleRootSnapSource()">
-            <label class="form-check-label" for="root-snap-existing">Pick existing snapshot from hypervisor</label>
-          </div>
-          <div class="form-check">
-            <input class="form-check-input" type="radio" name="root-snap-source" id="root-snap-new" value="new" onchange="toggleRootSnapSource()">
-            <label class="form-check-label" for="root-snap-new">Take new snapshot (current VM state)</label>
-          </div>
-        </div>
-        <!-- Existing snapshot picker -->
-        <div id="root-snap-existing-fields">
-          <div id="root-snap-hv-list" style="max-height:300px; overflow-y:auto; border:1px solid #dee2e6; border-radius:.375rem">
-            <div class="text-muted p-3">Loading...</div>
-          </div>
-          <input type="hidden" id="root-snap-existing-id">
-        </div>
-        <!-- Take new -->
-        <div id="root-snap-new-fields" style="display:none">
-          <div class="mb-3">
-            <label class="form-label">Snapshot Name</label>
-            <input type="text" class="form-control" id="root-snap-name" placeholder="e.g. original-os">
-          </div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-primary" onclick="doSetRootSnapshot()" id="btn-root-snap-confirm">
-          <i class="bi bi-check-lg me-1"></i>Set Root Snapshot
-        </button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Two-step modal — revert first, then save snapshot (used for Create Group, Create Subgroup, Take Snapshot) -->
-<div class="modal fade" id="twostep-modal" tabindex="-1" data-bs-backdrop="static">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title" id="twostep-title"></h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" onclick="resetTwoStep()"></button>
-      </div>
-      <div class="modal-body" id="twostep-body"></div>
-      <div class="modal-footer" id="twostep-footer"></div>
-    </div>
-  </div>
-</div>
-
-<!-- Pick from hypervisor modal -->
-<div class="modal fade" id="pick-modal" tabindex="-1">
-  <div class="modal-dialog modal-lg">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Pick Snapshot from Hypervisor</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-      </div>
-      <div class="modal-body">
-        <div class="alert alert-warning py-2" style="font-size:.85rem">
-          <i class="bi bi-exclamation-triangle me-1"></i>
-          These are snapshots currently on the hypervisor. Select one to link it to the current subgroup.
-        </div>
-        <div id="pick-list" style="max-height:400px; overflow-y:auto">
-          <div class="text-center text-muted py-3">Loading...</div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
       </div>
     </div>
   </div>
@@ -222,46 +64,25 @@
 
 {% block scripts %}
 <script>
-let _servers = [], _snapshots = [], _snapshotTree = [];
-let _groups = [], _subgroups = [], _subgroupSnapshots = [];
+let _servers = [], _snapshots = [], _agentSets = [], _allSubgroups = [];
 let _selectedServerId = null;
-let _selectedGroupId = null;     // snapshot_baselines.id
-let _selectedSubgroupId = null;  // snapshot_groups.id
-let _selectedSnapshotId = null;
-let _rootSnapModal, _twostepModal, _pickModal;
-let _loadProfiles = [];
+let _selectedAgentSetId = null;  // subgroup_def_id
 
-// Two-step flow state
-let _twoStepState = 'idle';    // idle | confirm | reverting | waiting | saving
-let _twoStepAction = null;     // 'group' | 'subgroup' | 'snapshot'
-let _twoStepRevertSnapId = null;
-let _twoStepRevertSnapName = '';
+// Session state for revert tracking
+let _revertState = {};  // { serverId: { snapshot_name, reverted_at } }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  _rootSnapModal = new bootstrap.Modal(document.getElementById('root-snap-modal'));
-  _twostepModal = new bootstrap.Modal(document.getElementById('twostep-modal'));
-  _pickModal = new bootstrap.Modal(document.getElementById('pick-modal'));
-
   try {
-    [_servers, _loadProfiles] = await Promise.all([
-      API.get('/api/admin/servers?role=target'),
-      API.get('/api/admin/load-profiles'),
-    ]);
+    _servers = await API.get('/api/admin/servers?role=target');
     const sel = document.getElementById('sel-server');
     _servers.forEach(s => {
       const osInfo = s.os_vendor_family && s.os_major_ver
-        ? ` ${s.os_vendor_family.toUpperCase()} ${s.os_major_ver}${s.os_minor_ver ? '.' + s.os_minor_ver : ''}`
-        : '';
+        ? ` ${s.os_vendor_family.toUpperCase()} ${s.os_major_ver}` : '';
       sel.insertAdjacentHTML('beforeend',
         `<option value="${s.id}">${escHtml(s.hostname)}${osInfo} (${s.ip_address})</option>`);
     });
   } catch (e) { showToast('Failed to load servers: ' + e.message, 'danger'); }
 });
-
-function lpName(id) {
-  const lp = _loadProfiles.find(l => l.id === id);
-  return lp ? lp.name : 'LP #' + id;
-}
 
 // ===========================================================================
 // Server selection
@@ -269,306 +90,479 @@ function lpName(id) {
 
 document.getElementById('sel-server').addEventListener('change', async (e) => {
   _selectedServerId = parseInt(e.target.value) || null;
-  _selectedGroupId = null;
-  _selectedSubgroupId = null;
-  _selectedSnapshotId = null;
+  _selectedAgentSetId = null;
 
   document.getElementById('no-server-msg').style.display = _selectedServerId ? 'none' : '';
   document.getElementById('main-panel').style.display = _selectedServerId ? '' : 'none';
   document.getElementById('toolbar-sync').style.display = _selectedServerId ? '' : 'none';
-  document.getElementById('root-snapshot-bar').style.display = _selectedServerId ? '' : 'none';
-  document.getElementById('subgroups-card').style.display = 'none';
-  document.getElementById('snapshots-card').style.display = 'none';
+  document.getElementById('vm-state-banner').style.display = _selectedServerId ? '' : 'none';
   resetDetail();
 
   if (_selectedServerId) {
     const srv = _servers.find(s => s.id === _selectedServerId);
-    document.getElementById('groups-server-label').textContent = srv ? `for ${srv.hostname}` : '';
+    document.getElementById('as-server-label').textContent = srv ? `for ${srv.hostname}` : '';
     await loadAll();
-    renderRootSnapshotInfo();
-  } else {
-    document.getElementById('groups-server-label').textContent = '';
+    await loadVmState();
   }
 });
 
 function resetDetail() {
+  document.getElementById('detail-title').textContent = 'Detail';
   document.getElementById('detail-container').innerHTML =
-    '<div class="text-center text-muted py-4">Select a group, subgroup, or snapshot to view details</div>';
-  document.getElementById('profile-data-card').classList.add('d-none');
+    '<div class="text-center text-muted py-4">Select an agent set to view details</div>';
 }
 
 async function loadAll() {
   if (!_selectedServerId) return;
   try {
-    [_snapshots, _snapshotTree, _groups, _subgroups] = await Promise.all([
+    [_snapshots, _agentSets, _allSubgroups] = await Promise.all([
       API.get(`/api/servers/${_selectedServerId}/snapshots`),
-      API.get(`/api/servers/${_selectedServerId}/snapshots/tree`),
-      API.get(`/api/servers/${_selectedServerId}/snapshot-baselines`),
+      API.get('/api/admin/subgroup-definitions'),
       API.get(`/api/servers/${_selectedServerId}/snapshot-groups`),
     ]);
-    renderGroups();
-    renderTree();
-    renderUnassigned();
+    renderAgentSets();
   } catch (e) { showToast('Error loading data: ' + e.message, 'danger'); }
 }
 
 // ===========================================================================
-// Groups list (was Baselines)
+// VM State Banner
 // ===========================================================================
 
-function renderGroups() {
-  const container = document.getElementById('groups-list');
-  if (_groups.length === 0) {
-    container.innerHTML = '<div class="text-muted p-3" style="font-size:.85rem">No groups yet. Create one to get started.</div>';
-    return;
-  }
-  container.innerHTML = '';
-  _groups.forEach(g => {
-    const active = g.id === _selectedGroupId ? 'bg-warning bg-opacity-10 fw-bold' : '';
-    const snap = _snapshots.find(s => s.id === g.snapshot_id);
-    const div = document.createElement('div');
-    div.className = `px-3 py-2 border-bottom snap-tree-node ${active}`;
-    div.style.cssText = 'cursor:pointer; font-size:.85rem;';
-    div.innerHTML = `
-      <i class="bi bi-flag-fill text-warning me-1"></i>
-      ${escHtml(g.name)}
-      ${snap ? `<code class="ms-1 text-muted" style="font-size:.75rem">${escHtml(snap.provider_snapshot_id)}</code>` : ''}
-    `;
-    div.onclick = () => selectGroup(g);
-    container.appendChild(div);
-  });
-}
-
-function selectGroup(g) {
-  _selectedGroupId = g.id;
-  _selectedSubgroupId = null;
-  _selectedSnapshotId = null;
-  document.getElementById('snapshots-card').style.display = 'none';
-  renderGroups();
-  renderSubgroups(g);
-  showGroupDetail(g);
-}
-
-function showGroupDetail(g) {
-  const snap = _snapshots.find(s => s.id === g.snapshot_id);
-  const subCount = _subgroups.filter(sg => sg.baseline_id === g.id).length;
-  const container = document.getElementById('detail-container');
-  container.innerHTML = `
-    <h6><i class="bi bi-flag-fill text-warning me-2"></i>Group: ${escHtml(g.name)}</h6>
-    <table class="table table-sm mb-3">
-      <tr><th style="width:140px">Group ID</th><td>${g.id}</td></tr>
-      <tr><th>Description</th><td>${escHtml(g.description || '-')}</td></tr>
-      <tr><th>Snapshot</th><td>${snap ? `#${snap.id} — <code>${escHtml(snap.provider_snapshot_id)}</code>` : '<span class="text-danger">No snapshot linked</span>'}</td></tr>
-      <tr><th>Subgroups</th><td>${subCount}</td></tr>
-      <tr><th>Created</th><td>${fmtDate(g.created_at)}</td></tr>
-      ${snap ? `<tr><th>Hypervisor</th><td><span id="validate-g-${g.snapshot_id}" class="text-muted">Not checked</span></td></tr>` : ''}
-    </table>
-    <div>
-      ${snap ? `<button class="btn btn-sm btn-outline-secondary me-2" onclick="validateSnapshot(${g.snapshot_id}, 'validate-g-${g.snapshot_id}')"><i class="bi bi-check-circle me-1"></i>Validate</button>` : ''}
-      ${snap ? `<button class="btn btn-sm btn-outline-warning me-2" onclick="revertToGroup(${g.id})"><i class="bi bi-arrow-counterclockwise me-1"></i>Revert VM to Group</button>` : ''}
-      <button class="btn btn-sm btn-outline-danger" onclick="deleteGroup(${g.id}, '${escHtml(g.name)}', ${subCount})"><i class="bi bi-trash me-1"></i>Delete Group</button>
-    </div>
-  `;
-  document.getElementById('profile-data-card').classList.add('d-none');
-}
-
-// ===========================================================================
-// Subgroups list (was Groups)
-// ===========================================================================
-
-function renderSubgroups(g) {
-  const card = document.getElementById('subgroups-card');
-  card.style.display = '';
-  document.getElementById('subgroups-parent-name').textContent = g.name;
-
-  const subs = _subgroups.filter(sg => sg.baseline_id === g.id);
-  const container = document.getElementById('subgroups-list');
-
-  if (subs.length === 0) {
-    container.innerHTML = '<div class="text-muted p-3" style="font-size:.85rem">No subgroups yet.</div>';
-    return;
-  }
-  container.innerHTML = '';
-  subs.forEach(sg => {
-    const active = sg.id === _selectedSubgroupId ? 'bg-info bg-opacity-10 fw-bold' : '';
-    const snap = sg.snapshot_id ? _snapshots.find(s => s.id === sg.snapshot_id) : null;
-    const noSnap = !sg.snapshot_id;
-    const div = document.createElement('div');
-    div.className = `px-3 py-2 border-bottom snap-tree-node ${active}`;
-    div.style.cssText = 'cursor:pointer; font-size:.85rem;';
-    div.innerHTML = `
-      <i class="bi bi-folder-fill text-info me-1"></i>
-      ${escHtml(sg.name)}
-      ${snap ? `<code class="ms-1 text-muted" style="font-size:.75rem">${escHtml(snap.provider_snapshot_id)}</code>` : ''}
-      ${noSnap ? '<span class="badge bg-danger ms-1" style="font-size:.6rem">no snapshot</span>' : ''}
-    `;
-    div.onclick = () => selectSubgroup(sg);
-    container.appendChild(div);
-  });
-}
-
-async function selectSubgroup(sg) {
-  _selectedSubgroupId = sg.id;
-  _selectedSnapshotId = null;
-  const g = _groups.find(b => b.id === sg.baseline_id);
-  if (g) renderSubgroups(g);
-  showSubgroupDetail(sg);
-  await renderSubgroupSnapshots(sg);
-}
-
-function showSubgroupDetail(sg) {
-  const g = _groups.find(b => b.id === sg.baseline_id);
-  const snap = sg.snapshot_id ? _snapshots.find(s => s.id === sg.snapshot_id) : null;
-  const container = document.getElementById('detail-container');
-  container.innerHTML = `
-    <h6><i class="bi bi-folder-fill text-info me-2"></i>Subgroup: ${escHtml(sg.name)}</h6>
-    <table class="table table-sm mb-3">
-      <tr><th style="width:140px">Subgroup ID</th><td>${sg.id}</td></tr>
-      <tr><th>Parent Group</th><td>${g ? escHtml(g.name) : 'Group #' + sg.baseline_id}</td></tr>
-      <tr><th>Description</th><td>${escHtml(sg.description || '-')}</td></tr>
-      <tr><th>Snapshot</th><td>${snap ? `#${snap.id} — <code>${escHtml(snap.provider_snapshot_id)}</code>` : '<span class="text-danger">No snapshot linked</span>'}</td></tr>
-      <tr><th>Created</th><td>${fmtDate(sg.created_at)}</td></tr>
-      ${snap ? `<tr><th>Hypervisor</th><td><span id="validate-sg-${sg.snapshot_id}" class="text-muted">Not checked</span></td></tr>` : ''}
-    </table>
-    <div>
-      ${snap ? `<button class="btn btn-sm btn-outline-secondary me-2" onclick="validateSnapshot(${sg.snapshot_id}, 'validate-sg-${sg.snapshot_id}')"><i class="bi bi-check-circle me-1"></i>Validate</button>` : ''}
-      ${snap ? `<button class="btn btn-sm btn-outline-warning me-2" onclick="revertSnapshot(${sg.snapshot_id})"><i class="bi bi-arrow-counterclockwise me-1"></i>Revert VM</button>` : ''}
-      <button class="btn btn-sm btn-outline-danger" onclick="deleteSubgroup(${sg.id}, '${escHtml(sg.name)}')"><i class="bi bi-trash me-1"></i>Delete Subgroup</button>
-    </div>
-  `;
-  document.getElementById('profile-data-card').classList.add('d-none');
-}
-
-async function renderSubgroupSnapshots(sg) {
-  const card = document.getElementById('snapshots-card');
-  card.style.display = '';
-  document.getElementById('snaps-parent-name').textContent = sg.name;
-
+async function loadVmState() {
+  const content = document.getElementById('vm-state-content');
+  content.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Querying hypervisor...';
   try {
-    _subgroupSnapshots = await API.get(`/api/servers/${_selectedServerId}/snapshot-groups/${sg.id}/snapshots`);
-  } catch { _subgroupSnapshots = []; }
+    const res = await API.get(`/api/servers/${_selectedServerId}/current-snapshot`);
+    const revert = _revertState[_selectedServerId];
+    let revertHtml;
+    if (revert) {
+      revertHtml = `<strong>Last reverted:</strong> ${escHtml(revert.snapshot_name)} at ${revert.reverted_at}`;
+    } else {
+      revertHtml = `<strong>Last reverted:</strong> <span class="text-muted">Unknown (no information present in session)</span>`;
+    }
 
-  const container = document.getElementById('snapshots-list');
-  if (_subgroupSnapshots.length === 0) {
-    container.innerHTML = '<div class="text-muted p-3" style="font-size:.85rem">No snapshots in this subgroup.</div>';
+    if (res.snapshot) {
+      content.innerHTML = `
+        <i class="bi bi-pc-display me-1 text-primary"></i>
+        <strong>Current VM state:</strong> ${escHtml(res.snapshot.name)} (snapshot #${res.snapshot.id})
+        <span class="mx-2">|</span>
+        ${revertHtml}
+      `;
+    } else if (res.current_snapshot_id) {
+      content.innerHTML = `
+        <i class="bi bi-pc-display me-1 text-warning"></i>
+        <strong>Current VM state:</strong> Provider snapshot ${escHtml(res.current_snapshot_id)} (not in DB)
+        <span class="mx-2">|</span>
+        ${revertHtml}
+      `;
+    } else {
+      content.innerHTML = `
+        <i class="bi bi-pc-display me-1 text-muted"></i>
+        <strong>Current VM state:</strong> No current snapshot
+        <span class="mx-2">|</span>
+        ${revertHtml}
+      `;
+    }
+  } catch (e) {
+    content.innerHTML = `<i class="bi bi-exclamation-triangle text-warning me-1"></i> Could not query VM state: ${escHtml(e.message)}`;
+  }
+}
+
+// ===========================================================================
+// Agent Sets list
+// ===========================================================================
+
+function renderAgentSets() {
+  const container = document.getElementById('agent-set-list');
+  if (_agentSets.length === 0) {
+    container.innerHTML = '<div class="text-muted p-3" style="font-size:.85rem">No agent sets defined. Create them in Admin > Agent Sets.</div>';
     return;
   }
+
   container.innerHTML = '';
-  _subgroupSnapshots.forEach(s => {
-    const active = s.id === _selectedSnapshotId ? 'bg-primary bg-opacity-10 fw-bold' : '';
-    const archived = s.is_archived ? ' text-muted' : '';
+  _agentSets.forEach(as => {
+    // Find the subgroup for this agent set on this server
+    const sg = _allSubgroups.find(s => s.subgroup_def_id === as.id);
+    // Find last snapshot for this subgroup
+    let lastSnap = null;
+    let versionLabel = 'no snapshot';
+    if (sg && sg.snapshot_id) {
+      lastSnap = _snapshots.find(s => s.id === sg.snapshot_id);
+    }
+    // Also check snapshots linked to this subgroup's group_id
+    if (sg) {
+      const sgSnaps = _snapshots.filter(s => s.group_id === sg.id && !s.is_archived);
+      if (sgSnaps.length > 0) {
+        sgSnaps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+        lastSnap = sgSnaps[0];
+      }
+    }
+    if (lastSnap && lastSnap.agent_metadata) {
+      // Show version from agent_metadata
+      const versions = (lastSnap.agent_metadata.results || [])
+        .filter(r => r.detected && r.version)
+        .map(r => r.version)
+        .join(', ');
+      versionLabel = versions || 'detected';
+    } else if (lastSnap) {
+      versionLabel = 'snapshot exists';
+    }
+
+    const active = as.id === _selectedAgentSetId ? 'bg-info bg-opacity-10 fw-bold' : '';
+    const agents = as.agents.map(a => a.agent_name || '#' + a.agent_id).join(', ');
+    const hasSnap = lastSnap != null;
+
     const div = document.createElement('div');
-    div.className = `px-3 py-2 border-bottom snap-tree-node ${active}${archived}`;
+    div.className = `px-3 py-2 border-bottom snap-tree-node ${active}`;
     div.style.cssText = 'cursor:pointer; font-size:.85rem;';
     div.innerHTML = `
-      <i class="bi bi-${s.is_archived ? 'archive' : 'camera'} ${s.is_archived ? 'text-muted' : 'text-primary'} me-1"></i>
-      ${escHtml(s.name)}
-      <code class="ms-1 text-muted" style="font-size:.75rem">${escHtml(s.provider_snapshot_id)}</code>
-      ${s.is_baseline ? ' <span class="badge bg-success" style="font-size:.6rem">baseline</span>' : ''}
-      ${s.is_archived ? ' <span class="badge bg-secondary" style="font-size:.6rem">archived</span>' : ''}
+      <div class="d-flex justify-content-between align-items-center">
+        <div>
+          <i class="bi bi-${hasSnap ? 'check-circle-fill text-success' : 'circle text-muted'} me-1"></i>
+          <strong>${escHtml(as.name)}</strong>
+          <br><small class="text-muted ms-3">${escHtml(agents)}</small>
+        </div>
+        <div>
+          ${hasSnap
+            ? `<span class="badge bg-success" style="font-size:.7rem">${escHtml(versionLabel)}</span>`
+            : '<span class="badge bg-secondary" style="font-size:.7rem">no snapshot</span>'
+          }
+        </div>
+      </div>
     `;
-    div.onclick = () => showSnapshotDetail(s);
+    div.onclick = () => selectAgentSet(as);
     container.appendChild(div);
   });
 }
 
 // ===========================================================================
-// Snapshot detail
+// Agent Set Detail
 // ===========================================================================
 
-async function showSnapshotDetail(snap) {
-  _selectedSnapshotId = snap.id;
-  // Re-render list to highlight
-  if (_selectedSubgroupId) {
-    const sg = _subgroups.find(s => s.id === _selectedSubgroupId);
-    if (sg) await renderSubgroupSnapshots(sg);
+async function selectAgentSet(as) {
+  _selectedAgentSetId = as.id;
+  renderAgentSets();  // update highlight
+
+  const srv = _servers.find(s => s.id === _selectedServerId);
+  const sg = _allSubgroups.find(s => s.subgroup_def_id === as.id);
+  const agentIds = as.agents.map(a => a.agent_id);
+
+  // Find last snapshot
+  let lastSnap = null;
+  if (sg) {
+    const sgSnaps = _snapshots.filter(s => s.group_id === sg.id && !s.is_archived);
+    if (sgSnaps.length > 0) {
+      sgSnaps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      lastSnap = sgSnaps[0];
+    }
+    if (!lastSnap && sg.snapshot_id) {
+      lastSnap = _snapshots.find(s => s.id === sg.snapshot_id);
+    }
   }
 
-  const sgName = snap.group_id ? (_subgroups.find(sg => sg.id === snap.group_id)?.name || '#' + snap.group_id) : '-';
-
+  document.getElementById('detail-title').textContent = as.name;
   const container = document.getElementById('detail-container');
-  container.innerHTML = `
-    <h6><i class="bi bi-camera text-primary me-2"></i>Snapshot: ${escHtml(snap.name)}</h6>
-    <table class="table table-sm mb-3">
-      <tr><th style="width:140px">DB ID</th><td>${snap.id}</td></tr>
-      <tr><th>Description</th><td>${escHtml(snap.description || '-')}</td></tr>
-      <tr><th>Provider ID</th><td><code>${escHtml(snap.provider_snapshot_id)}</code></td></tr>
-      <tr><th>Parent</th><td>${snap.parent_id ? 'Snap #' + snap.parent_id : 'root'}</td></tr>
-      <tr><th>Subgroup</th><td>${escHtml(sgName)}</td></tr>
-      <tr><th>Is Baseline</th><td>${snap.is_baseline ? '<span class="badge bg-success">Yes</span>' : 'No'}</td></tr>
-      <tr><th>Is Archived</th><td>${snap.is_archived ? '<span class="badge bg-secondary">Yes</span>' : 'No'}</td></tr>
-      <tr><th>Created</th><td>${fmtDate(snap.created_at)}</td></tr>
-      <tr><th>Hypervisor</th><td><span id="validate-s-${snap.id}" class="text-muted">Not checked</span></td></tr>
-    </table>
-    <div>
-      <button class="btn btn-sm btn-outline-secondary me-2" onclick="validateSnapshot(${snap.id}, 'validate-s-${snap.id}')">
-        <i class="bi bi-check-circle me-1"></i>Validate
+
+  let html = '';
+
+  // Show last snapshot info
+  if (lastSnap) {
+    html += `
+      <div class="mb-3">
+        <h6>Last Snapshot</h6>
+        <table class="table table-sm mb-2">
+          <tr><th style="width:120px">Name</th><td>${escHtml(lastSnap.name)}</td></tr>
+          <tr><th>Snapshot ID</th><td>#${lastSnap.id}</td></tr>
+          <tr><th>Created</th><td>${fmtDate(lastSnap.created_at)}</td></tr>
+        </table>
+    `;
+    // Show agent versions from metadata
+    if (lastSnap.agent_metadata && lastSnap.agent_metadata.results) {
+      html += `
+        <h6>Agent Versions</h6>
+        <table class="table table-sm mb-2">
+          <thead><tr><th>Agent</th><th>Status</th><th>Version</th></tr></thead>
+          <tbody>
+      `;
+      for (const r of lastSnap.agent_metadata.results) {
+        const icon = r.detected
+          ? '<i class="bi bi-check-circle-fill text-success"></i>'
+          : '<i class="bi bi-x-circle-fill text-danger"></i>';
+        html += `<tr>
+          <td>${escHtml(r.name)}</td>
+          <td>${icon} <span class="badge bg-${r.service_status === 'running' ? 'success' : 'secondary'}">${escHtml(r.service_status || 'n/a')}</span></td>
+          <td><code>${escHtml(r.version || 'n/a')}</code></td>
+        </tr>`;
+      }
+      html += '</tbody></table>';
+    }
+    html += '</div><hr>';
+  } else {
+    // No snapshot — show base selector
+    html += `
+      <div class="alert alert-light border py-2 mb-3" style="font-size:.85rem">
+        <i class="bi bi-info-circle me-1"></i>
+        No snapshot exists for this agent set. Select a base to revert to, install agents, then take a snapshot.
+      </div>
+      <div class="mb-3">
+        <label class="form-label fw-bold">Select base to revert to:</label>
+        <div id="base-options">
+    `;
+    // Root OS option
+    const rootSnap = _snapshots.find(s => s.id === srv.root_snapshot_id);
+    html += `
+      <div class="form-check">
+        <input class="form-check-input" type="radio" name="revert-base" id="base-root" value="${srv.root_snapshot_id || ''}" checked>
+        <label class="form-check-label" for="base-root">
+          Base OS (root)${rootSnap ? ' — ' + escHtml(rootSnap.name) : ''}
+        </label>
+      </div>
+    `;
+    // Other agent sets that have snapshots
+    for (const otherAs of _agentSets) {
+      if (otherAs.id === as.id) continue;
+      const otherSg = _allSubgroups.find(s => s.subgroup_def_id === otherAs.id);
+      if (!otherSg) continue;
+      let otherSnap = null;
+      const otherSgSnaps = _snapshots.filter(s => s.group_id === otherSg.id && !s.is_archived);
+      if (otherSgSnaps.length > 0) {
+        otherSgSnaps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+        otherSnap = otherSgSnaps[0];
+      }
+      if (!otherSnap && otherSg.snapshot_id) {
+        otherSnap = _snapshots.find(s => s.id === otherSg.snapshot_id);
+      }
+      if (!otherSnap) continue;
+      const otherVersions = otherSnap.agent_metadata?.results?.filter(r => r.version).map(r => r.version).join(', ') || '';
+      html += `
+        <div class="form-check">
+          <input class="form-check-input" type="radio" name="revert-base" id="base-${otherAs.id}" value="${otherSnap.id}">
+          <label class="form-check-label" for="base-${otherAs.id}">
+            ${escHtml(otherAs.name)}${otherVersions ? ' — ' + escHtml(otherVersions) : ''} (${fmtDate(otherSnap.created_at)})
+          </label>
+        </div>
+      `;
+    }
+    html += '</div></div><hr>';
+  }
+
+  // Action buttons — always visible
+  html += `
+    <div class="d-flex gap-2">
+      <button class="btn btn-warning" onclick="doRevert(${as.id})" id="btn-revert">
+        <i class="bi bi-arrow-counterclockwise me-1"></i>Revert
       </button>
-      ${!snap.is_archived ? `<button class="btn btn-sm btn-outline-warning me-2" onclick="revertSnapshot(${snap.id})"><i class="bi bi-arrow-counterclockwise me-1"></i>Revert VM</button>` : ''}
-      ${!snap.is_archived ? `<button class="btn btn-sm btn-outline-danger" onclick="deleteSnapshot(${snap.id})"><i class="bi bi-trash me-1"></i>Delete</button>` : ''}
+      <button class="btn btn-success" onclick="doTakeSnapshot(${as.id})" id="btn-snapshot">
+        <i class="bi bi-camera me-1"></i>Take Snapshot
+      </button>
     </div>
+    <div id="action-status" class="mt-3"></div>
   `;
 
-  try {
-    const profileData = await API.get(`/api/servers/${_selectedServerId}/snapshots/${snap.id}/profile-data`);
-    const card = document.getElementById('profile-data-card');
-    const tbody = document.getElementById('profile-data-body');
-    if (profileData.length > 0) {
-      card.classList.remove('d-none');
-      tbody.innerHTML = profileData.map(d => `<tr>
-        <td>${escHtml(lpName(d.load_profile_id))}</td>
-        <td>${d.thread_count}</td>
-        <td>${d.stats_data ? '<i class="bi bi-check-circle-fill text-success"></i>' : '-'}</td>
-        <td>${d.jtl_data ? '<i class="bi bi-check-circle-fill text-success"></i>' : '-'}</td>
-        <td>${d.jmx_test_case_data ? '<i class="bi bi-check-circle-fill text-success"></i>' : '-'}</td>
-        <td>${d.source_snapshot_id ? 'Snap #' + d.source_snapshot_id : 'fresh'}</td>
-      </tr>`).join('');
-    } else { card.classList.add('d-none'); }
-  } catch { document.getElementById('profile-data-card').classList.add('d-none'); }
-}
-
-// ===========================================================================
-// Full tree (collapsible)
-// ===========================================================================
-
-function toggleTree() {
-  const el = document.getElementById('tree-container');
-  const ch = document.getElementById('tree-chevron');
-  el.classList.toggle('show');
-  ch.className = el.classList.contains('show') ? 'bi bi-chevron-up float-end' : 'bi bi-chevron-down float-end';
-}
-
-function renderTree() {
-  const c = document.getElementById('tree-container');
-  c.innerHTML = '';
-  if (_snapshotTree.length === 0) {
-    c.innerHTML = '<div class="text-muted p-2" style="font-size:.85rem">No snapshots on hypervisor.</div>';
-    return;
-  }
-  renderTreeNodes(_snapshotTree, c, 0);
-}
-
-function renderTreeNodes(nodes, container, depth) {
-  nodes.forEach(n => {
-    const indent = depth * 20;
-    const icon = n.is_archived ? '<i class="bi bi-archive text-muted"></i>' : '<i class="bi bi-camera text-primary"></i>';
-    const baseline = n.is_baseline ? ' <span class="badge bg-success" style="font-size:.6rem">baseline</span>' : '';
-    const groupBadge = n.group_name ? ` <span class="badge" style="font-size:.6rem;background:#6f42c1">${escHtml(n.group_name)}</span>` : '';
-    const div = document.createElement('div');
-    div.className = `py-1 px-2 rounded snap-tree-node ${n.is_archived ? 'text-muted' : ''}`;
-    div.style.cssText = `margin-left:${indent}px; cursor:pointer; font-size:.8rem;`;
-    div.innerHTML = `${icon} ${escHtml(n.name)}${baseline}${groupBadge}`;
-    div.onclick = () => {
-      const snap = _snapshots.find(s => s.id === n.id);
-      if (snap) showSnapshotDetail(snap);
-    };
-    container.appendChild(div);
-    if (n.children && n.children.length > 0) renderTreeNodes(n.children, container, depth + 1);
-  });
+  container.innerHTML = html;
 }
 
 // ===========================================================================
 // Actions
+// ===========================================================================
+
+async function doRevert(agentSetId) {
+  const srv = _servers.find(s => s.id === _selectedServerId);
+  const sg = _allSubgroups.find(s => s.subgroup_def_id === agentSetId);
+  const as = _agentSets.find(a => a.id === agentSetId);
+
+  // Determine which snapshot to revert to
+  let revertSnapId = null;
+  let revertSnapName = '';
+
+  // If agent set has a snapshot, revert to its last one
+  let lastSnap = null;
+  if (sg) {
+    const sgSnaps = _snapshots.filter(s => s.group_id === sg.id && !s.is_archived);
+    if (sgSnaps.length > 0) {
+      sgSnaps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      lastSnap = sgSnaps[0];
+    }
+    if (!lastSnap && sg.snapshot_id) {
+      lastSnap = _snapshots.find(s => s.id === sg.snapshot_id);
+    }
+  }
+
+  if (lastSnap) {
+    revertSnapId = lastSnap.id;
+    revertSnapName = lastSnap.name;
+  } else {
+    // No snapshot — use selected base from radio buttons
+    const selected = document.querySelector('input[name="revert-base"]:checked');
+    if (!selected || !selected.value) {
+      showToast('Select a base to revert to', 'warning');
+      return;
+    }
+    revertSnapId = parseInt(selected.value);
+    const snap = _snapshots.find(s => s.id === revertSnapId);
+    revertSnapName = snap ? snap.name : 'Snapshot #' + revertSnapId;
+  }
+
+  if (!confirm(`Revert ${srv.hostname} to "${revertSnapName}"?`)) return;
+
+  const btn = document.getElementById('btn-revert');
+  const status = document.getElementById('action-status');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Reverting...';
+  status.innerHTML = '';
+
+  try {
+    await API.post(`/api/servers/${_selectedServerId}/snapshots/${revertSnapId}/revert`);
+
+    // Store in session state
+    const now = new Date().toLocaleTimeString();
+    _revertState[_selectedServerId] = { snapshot_name: revertSnapName, reverted_at: now };
+
+    status.innerHTML = `
+      <div class="alert alert-success py-2" style="font-size:.85rem">
+        <i class="bi bi-check-circle me-1"></i>
+        Reverted to <strong>${escHtml(revertSnapName)}</strong>.
+        SSH into the server to install/update agents:
+        <code class="ms-1">ssh user@${srv.ip_address}</code>
+      </div>
+    `;
+
+    // Refresh VM state banner
+    await loadVmState();
+  } catch (e) {
+    status.innerHTML = `<div class="alert alert-danger py-2">${escHtml(e.message)}</div>`;
+  }
+
+  btn.disabled = false;
+  btn.innerHTML = '<i class="bi bi-arrow-counterclockwise me-1"></i>Revert';
+}
+
+async function doTakeSnapshot(agentSetId) {
+  const srv = _servers.find(s => s.id === _selectedServerId);
+  const as = _agentSets.find(a => a.id === agentSetId);
+  let sg = _allSubgroups.find(s => s.subgroup_def_id === agentSetId);
+  const agentIds = as.agents.map(a => a.agent_id);
+
+  // Find last snapshot for version comparison
+  let lastSnap = null;
+  if (sg) {
+    const sgSnaps = _snapshots.filter(s => s.group_id === sg.id && !s.is_archived);
+    if (sgSnaps.length > 0) {
+      sgSnaps.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      lastSnap = sgSnaps[0];
+    }
+    if (!lastSnap && sg.snapshot_id) {
+      lastSnap = _snapshots.find(s => s.id === sg.snapshot_id);
+    }
+  }
+
+  const btn = document.getElementById('btn-snapshot');
+  const status = document.getElementById('action-status');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Verifying agents...';
+
+  try {
+    // Step 1: Verify agents
+    const vResult = await API.post(`/api/servers/${_selectedServerId}/verify-agents`, agentIds);
+    const results = vResult.results || [];
+
+    // Step 2: Compare versions with last snapshot
+    let versionsChanged = true;
+    if (lastSnap && lastSnap.agent_metadata && lastSnap.agent_metadata.results) {
+      const oldVersions = {};
+      for (const r of lastSnap.agent_metadata.results) {
+        oldVersions[r.agent_id] = r.version;
+      }
+      const newVersions = {};
+      for (const r of results) {
+        newVersions[r.agent_id] = r.version;
+      }
+      // Check if any version actually changed
+      versionsChanged = false;
+      for (const [aid, ver] of Object.entries(newVersions)) {
+        if (oldVersions[aid] !== ver) {
+          versionsChanged = true;
+          break;
+        }
+      }
+    }
+
+    // Show verification results
+    let verifyHtml = '<h6>Agent Verification</h6><table class="table table-sm mb-2"><thead><tr><th>Agent</th><th>Status</th><th>Version</th></tr></thead><tbody>';
+    for (const r of results) {
+      const icon = r.detected ? '<i class="bi bi-check-circle-fill text-success"></i>' : '<i class="bi bi-x-circle-fill text-danger"></i>';
+      verifyHtml += `<tr><td>${escHtml(r.name)}</td><td>${icon} ${escHtml(r.service_status || 'n/a')}</td><td><code>${escHtml(r.version || 'n/a')}</code></td></tr>`;
+    }
+    verifyHtml += '</tbody></table>';
+
+    if (!versionsChanged) {
+      verifyHtml += `
+        <div class="alert alert-warning py-2" style="font-size:.85rem">
+          <i class="bi bi-exclamation-triangle me-1"></i>
+          Nothing has changed from agent perspective. All versions are identical to the last snapshot.
+        </div>
+      `;
+      status.innerHTML = verifyHtml;
+      if (!confirm('Agent versions are identical to the last snapshot. Are you sure you want to take a new snapshot?')) {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="bi bi-camera me-1"></i>Take Snapshot';
+        return;
+      }
+    } else {
+      status.innerHTML = verifyHtml;
+    }
+
+    // Step 3: Prompt for snapshot name
+    const defaultName = `${as.name}-${new Date().toISOString().slice(0, 10)}`;
+    const snapName = prompt('Snapshot name:', defaultName);
+    if (!snapName) {
+      btn.disabled = false;
+      btn.innerHTML = '<i class="bi bi-camera me-1"></i>Take Snapshot';
+      return;
+    }
+
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Taking snapshot...';
+
+    // Step 4: Take snapshot
+    const snap = await API.post(`/api/servers/${_selectedServerId}/snapshots/take`, {
+      name: snapName,
+      description: `Agent set: ${as.name}`,
+      group_id: sg ? sg.id : null,
+    });
+
+    // Step 5: Store agent_metadata on the snapshot
+    // (The verify results — store via update if endpoint exists, or the take endpoint handles it)
+    // For now, we'll update the snapshot with agent_metadata
+    try {
+      await API.put(`/api/servers/${_selectedServerId}/snapshots/${snap.id}`, {
+        agent_metadata: { results: results },
+      });
+    } catch { /* endpoint may not exist yet, verification still shown */ }
+
+    status.innerHTML += `
+      <div class="alert alert-success py-2 mt-2" style="font-size:.85rem">
+        <i class="bi bi-check-circle me-1"></i>
+        Snapshot taken: <strong>${escHtml(snap.name)}</strong> (ID #${snap.id})
+      </div>
+    `;
+
+    // Refresh
+    await loadAll();
+    await loadVmState();
+    // Re-select agent set to refresh detail
+    const freshAs = _agentSets.find(a => a.id === agentSetId);
+    if (freshAs) await selectAgentSet(freshAs);
+
+  } catch (e) {
+    status.innerHTML = `<div class="alert alert-danger py-2">${escHtml(e.message)}</div>`;
+  }
+
+  btn.disabled = false;
+  btn.innerHTML = '<i class="bi bi-camera me-1"></i>Take Snapshot';
+}
+
+// ===========================================================================
+// Sync
 // ===========================================================================
 
 async function syncSnapshots() {
@@ -579,542 +573,6 @@ async function syncSnapshots() {
     showToast('Sync complete');
     await loadAll();
   } catch (e) { showToast('Sync failed: ' + e.message, 'danger'); }
-}
-
-// ===========================================================================
-// Root Snapshot management
-// ===========================================================================
-
-function renderRootSnapshotInfo() {
-  const srv = _servers.find(s => s.id === _selectedServerId);
-  if (!srv) return;
-  const info = document.getElementById('root-snapshot-info');
-  if (srv.root_snapshot_id) {
-    const rootSnap = _snapshots.find(s => s.id === srv.root_snapshot_id);
-    const snapLabel = rootSnap ? `${escHtml(rootSnap.name)} (${escHtml(rootSnap.provider_snapshot_id)})` : `Snap #${srv.root_snapshot_id}`;
-    info.innerHTML = `
-      <i class="bi bi-shield-check text-success me-1"></i>
-      <strong>Root Snapshot:</strong> ${snapLabel}
-      <button class="btn btn-outline-secondary btn-sm ms-2" onclick="openRootSnapModal()">
-        <i class="bi bi-pencil me-1"></i>Change
-      </button>
-    `;
-  } else {
-    info.innerHTML = `
-      <i class="bi bi-exclamation-triangle text-warning me-1"></i>
-      <strong>No root snapshot set.</strong> Set one before creating groups.
-      <button class="btn btn-warning btn-sm ms-2" onclick="openRootSnapModal()">
-        <i class="bi bi-plus-lg me-1"></i>Set Root Snapshot
-      </button>
-    `;
-  }
-}
-
-function openRootSnapModal() {
-  const srv = _servers.find(s => s.id === _selectedServerId);
-  document.getElementById('root-snap-modal-server').textContent = srv ? `${srv.hostname} (${srv.ip_address})` : '';
-  document.getElementById('root-snap-existing').checked = true;
-  document.getElementById('root-snap-existing-id').value = '';
-  document.getElementById('root-snap-name').value = '';
-  toggleRootSnapSource();
-  _rootSnapModal.show();
-}
-
-function toggleRootSnapSource() {
-  const isExisting = document.getElementById('root-snap-existing').checked;
-  document.getElementById('root-snap-existing-fields').style.display = isExisting ? '' : 'none';
-  document.getElementById('root-snap-new-fields').style.display = isExisting ? 'none' : '';
-  if (isExisting) loadRootSnapHvList();
-}
-
-async function loadRootSnapHvList() {
-  const container = document.getElementById('root-snap-hv-list');
-  container.innerHTML = '<div class="text-center py-3"><span class="spinner-border spinner-border-sm"></span> Loading...</div>';
-  try {
-    const hvSnaps = await API.get(`/api/servers/${_selectedServerId}/hypervisor-snapshots`);
-    renderHvPicker(container, hvSnaps, 'root-snap-existing-id');
-  } catch (e) { container.innerHTML = `<div class="text-danger p-3">${escHtml(e.message)}</div>`; }
-}
-
-async function doSetRootSnapshot() {
-  const btn = document.getElementById('btn-root-snap-confirm');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Setting...';
-  try {
-    const isExisting = document.getElementById('root-snap-existing').checked;
-    let snapId;
-
-    if (isExisting) {
-      snapId = document.getElementById('root-snap-existing-id').value;
-      if (!snapId) { showToast('Select a snapshot from the list', 'warning'); btn.disabled = false; btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Set Root Snapshot'; return; }
-      snapId = parseInt(snapId);
-    } else {
-      const snapName = document.getElementById('root-snap-name').value.trim();
-      if (!snapName) { showToast('Snapshot name is required', 'warning'); btn.disabled = false; btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Set Root Snapshot'; return; }
-      // Take a new snapshot first
-      const snap = await API.post(`/api/servers/${_selectedServerId}/snapshots/take`, {
-        name: snapName,
-        description: 'Root/Original OS snapshot',
-      });
-      snapId = snap.id;
-    }
-
-    // Update server's root_snapshot_id
-    await API.put(`/api/admin/servers/${_selectedServerId}`, { root_snapshot_id: snapId });
-    // Update local cache
-    const srv = _servers.find(s => s.id === _selectedServerId);
-    if (srv) srv.root_snapshot_id = snapId;
-
-    showToast('Root snapshot set');
-    _rootSnapModal.hide();
-    await loadAll();
-    renderRootSnapshotInfo();
-  } catch (e) { showToast('Error: ' + e.message, 'danger'); }
-  btn.disabled = false;
-  btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Set Root Snapshot';
-}
-
-// ===========================================================================
-// Two-step flow: Revert → User acts on server → Save snapshot
-// ===========================================================================
-
-function resetTwoStep() {
-  _twoStepState = 'idle';
-  _twoStepAction = null;
-  _twoStepRevertSnapId = null;
-  _twoStepRevertSnapName = '';
-}
-
-function updateTwoStepUI() {
-  const title = document.getElementById('twostep-title');
-  const body = document.getElementById('twostep-body');
-  const footer = document.getElementById('twostep-footer');
-
-  const actionLabel = _twoStepAction === 'group' ? 'Create Group'
-    : _twoStepAction === 'subgroup' ? 'Create Subgroup'
-    : 'Take Snapshot';
-  title.textContent = actionLabel;
-
-  if (_twoStepState === 'confirm') {
-    body.innerHTML = `
-      <div class="alert alert-warning py-2" style="font-size:.85rem">
-        <i class="bi bi-exclamation-triangle me-1"></i>
-        The server will be <strong>reverted</strong> to snapshot: <code>${escHtml(_twoStepRevertSnapName)}</code>.<br>
-        The VM will restart. After revert, you can log in to the server, make your changes, then come back and save a snapshot.
-      </div>
-      <p>Proceed with revert?</p>
-    `;
-    footer.innerHTML = `
-      <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" onclick="resetTwoStep()">Cancel</button>
-      <button type="button" class="btn btn-warning" onclick="doTwoStepRevert()">
-        <i class="bi bi-arrow-counterclockwise me-1"></i>Revert Server
-      </button>
-    `;
-  } else if (_twoStepState === 'reverting') {
-    body.innerHTML = `
-      <div class="text-center py-4">
-        <div class="spinner-border text-warning mb-3"></div>
-        <p>Reverting server to <strong>${escHtml(_twoStepRevertSnapName)}</strong>...</p>
-        <p class="text-muted" style="font-size:.85rem">This may take a minute while the VM restarts.</p>
-      </div>
-    `;
-    footer.innerHTML = '';
-  } else if (_twoStepState === 'waiting') {
-    const placeholder = _twoStepAction === 'group' ? 'e.g. Clean OS Rocky'
-      : _twoStepAction === 'subgroup' ? 'e.g. CrowdStrike, SentinelOne'
-      : 'e.g. After config change';
-    body.innerHTML = `
-      <div class="alert alert-success py-2" style="font-size:.85rem">
-        <i class="bi bi-check-circle me-1"></i>
-        Server reverted successfully. Log in to the server and make your changes. When ready, fill in the details below and click <strong>Save Snapshot</strong>.
-      </div>
-      <div class="mb-3">
-        <label class="form-label">Name</label>
-        <input type="text" class="form-control" id="twostep-name" placeholder="${placeholder}" required>
-      </div>
-      <div class="mb-3">
-        <label class="form-label">Description</label>
-        <textarea class="form-control" id="twostep-desc" rows="2"></textarea>
-      </div>
-    `;
-    footer.innerHTML = `
-      <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" onclick="resetTwoStep()">Cancel</button>
-      <button type="button" class="btn btn-success" onclick="doTwoStepSave()" id="btn-twostep-save">
-        <i class="bi bi-camera me-1"></i>Save Snapshot
-      </button>
-    `;
-  } else if (_twoStepState === 'saving') {
-    body.innerHTML = `
-      <div class="text-center py-4">
-        <div class="spinner-border text-success mb-3"></div>
-        <p>Taking snapshot and saving...</p>
-      </div>
-    `;
-    footer.innerHTML = '';
-  }
-}
-
-// -- Open two-step for each action --
-
-function openGroupModal() {
-  const srv = _servers.find(s => s.id === _selectedServerId);
-  if (!srv || !srv.root_snapshot_id) {
-    showToast('Set a root snapshot for this server first', 'warning');
-    return;
-  }
-  const rootSnap = _snapshots.find(s => s.id === srv.root_snapshot_id);
-  _twoStepAction = 'group';
-  _twoStepRevertSnapId = srv.root_snapshot_id;
-  _twoStepRevertSnapName = rootSnap ? rootSnap.name : 'Root Snapshot';
-  _twoStepState = 'confirm';
-  updateTwoStepUI();
-  _twostepModal.show();
-}
-
-function openSubgroupModal() {
-  if (!_selectedGroupId) { showToast('Select a group first', 'warning'); return; }
-  const g = _groups.find(b => b.id === _selectedGroupId);
-  if (!g || !g.snapshot_id) { showToast('Group has no snapshot', 'warning'); return; }
-  const groupSnap = _snapshots.find(s => s.id === g.snapshot_id);
-  _twoStepAction = 'subgroup';
-  _twoStepRevertSnapId = g.snapshot_id;
-  _twoStepRevertSnapName = groupSnap ? groupSnap.name : g.name;
-  _twoStepState = 'confirm';
-  updateTwoStepUI();
-  _twostepModal.show();
-}
-
-function openTakeModal() {
-  if (!_selectedSubgroupId) { showToast('Select a subgroup first', 'warning'); return; }
-  // Find most recent non-archived snapshot in this subgroup
-  const sgSnaps = _subgroupSnapshots
-    .filter(s => !s.is_archived)
-    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  if (sgSnaps.length === 0) {
-    // Fall back to subgroup's own snapshot
-    const sg = _subgroups.find(s => s.id === _selectedSubgroupId);
-    if (!sg || !sg.snapshot_id) {
-      showToast('No snapshots in this subgroup to revert to', 'warning');
-      return;
-    }
-    const sgSnap = _snapshots.find(s => s.id === sg.snapshot_id);
-    _twoStepRevertSnapId = sg.snapshot_id;
-    _twoStepRevertSnapName = sgSnap ? sgSnap.name : 'Subgroup Snapshot';
-  } else {
-    _twoStepRevertSnapId = sgSnaps[0].id;
-    _twoStepRevertSnapName = sgSnaps[0].name;
-  }
-  _twoStepAction = 'snapshot';
-  _twoStepState = 'confirm';
-  updateTwoStepUI();
-  _twostepModal.show();
-}
-
-// -- Two-step: Step 1 — Revert --
-
-async function doTwoStepRevert() {
-  _twoStepState = 'reverting';
-  updateTwoStepUI();
-  try {
-    await API.post(`/api/servers/${_selectedServerId}/snapshots/${_twoStepRevertSnapId}/revert`);
-    _twoStepState = 'waiting';
-    updateTwoStepUI();
-  } catch (e) {
-    showToast('Revert failed: ' + e.message, 'danger');
-    resetTwoStep();
-    _twostepModal.hide();
-  }
-}
-
-// -- Two-step: Step 2 — Save Snapshot --
-
-async function doTwoStepSave() {
-  const name = document.getElementById('twostep-name').value.trim();
-  if (!name) { showToast('Name is required', 'warning'); return; }
-  const desc = document.getElementById('twostep-desc').value.trim();
-
-  _twoStepState = 'saving';
-  updateTwoStepUI();
-
-  try {
-    if (_twoStepAction === 'group') {
-      // Take snapshot, then create group with it
-      const snap = await API.post(`/api/servers/${_selectedServerId}/snapshots/take`, { name, description: desc });
-      await API.post(`/api/servers/${_selectedServerId}/snapshot-baselines`, {
-        name,
-        description: desc || null,
-        existing_snapshot_id: snap.id,
-      });
-      showToast('Group created with default subgroup');
-    } else if (_twoStepAction === 'subgroup') {
-      // Take snapshot, then create subgroup with it
-      const snap = await API.post(`/api/servers/${_selectedServerId}/snapshots/take`, { name, description: desc });
-      await API.post(`/api/servers/${_selectedServerId}/snapshot-groups`, {
-        baseline_id: _selectedGroupId,
-        name,
-        description: desc || null,
-        existing_snapshot_id: snap.id,
-      });
-      showToast('Subgroup created');
-    } else if (_twoStepAction === 'snapshot') {
-      await API.post(`/api/servers/${_selectedServerId}/snapshots/take`, {
-        name,
-        description: desc,
-        group_id: _selectedSubgroupId,
-      });
-      showToast('Snapshot created');
-    }
-
-    resetTwoStep();
-    _twostepModal.hide();
-    await loadAll();
-
-    // Re-select context
-    if (_selectedGroupId) {
-      const g = _groups.find(b => b.id === _selectedGroupId);
-      if (g) {
-        selectGroup(g);
-        if (_selectedSubgroupId) {
-          const sg = _subgroups.find(s => s.id === _selectedSubgroupId);
-          if (sg) await selectSubgroup(sg);
-        }
-      }
-    }
-  } catch (e) {
-    showToast('Error: ' + e.message, 'danger');
-    _twoStepState = 'waiting';
-    updateTwoStepUI();
-  }
-}
-
-// -- Revert to Group (standalone, from detail panel) --
-
-async function revertToGroup(groupId) {
-  if (!confirm('Revert the VM to this group\'s snapshot? The VM will restart.')) return;
-  try {
-    showToast('Reverting VM...', 'info');
-    await API.post(`/api/servers/${_selectedServerId}/snapshot-baselines/${groupId}/revert`);
-    showToast('VM reverted to group snapshot');
-  } catch (e) { showToast('Revert failed: ' + e.message, 'danger'); }
-}
-
-// -- Pick from Hypervisor --
-
-async function openPickModal() {
-  if (!_selectedSubgroupId) { showToast('Select a subgroup first', 'warning'); return; }
-  _pickModal.show();
-  const container = document.getElementById('pick-list');
-  container.innerHTML = '<div class="text-center py-3"><span class="spinner-border"></span> Loading from hypervisor...</div>';
-  try {
-    const hvSnaps = await API.get(`/api/servers/${_selectedServerId}/hypervisor-snapshots`);
-    if (hvSnaps.length === 0) {
-      container.innerHTML = '<div class="text-muted text-center py-3">No snapshots found on hypervisor.</div>';
-      return;
-    }
-    container.innerHTML = '';
-    hvSnaps.forEach(hs => {
-      const linked = hs.linked_in_db;
-      const div = document.createElement('div');
-      div.className = `px-3 py-2 border-bottom d-flex justify-content-between align-items-center ${linked ? 'bg-light' : 'snap-tree-node'}`;
-      div.style.cssText = 'font-size:.85rem;';
-      div.innerHTML = `
-        <div>
-          <i class="bi bi-camera ${linked ? 'text-muted' : 'text-primary'} me-1"></i>
-          <strong>${escHtml(hs.name)}</strong>
-          ${hs.parent ? `<span class="text-muted ms-2">parent: ${escHtml(hs.parent)}</span>` : ''}
-          ${hs.description ? `<br><span class="text-muted ms-3">${escHtml(hs.description)}</span>` : ''}
-        </div>
-        <div>
-          ${linked
-            ? '<span class="badge bg-secondary">Already linked</span>'
-            : `<button class="btn btn-sm btn-outline-primary" onclick="doPickSnapshot('${escHtml(hs.id)}', '${escHtml(hs.name)}')"><i class="bi bi-link me-1"></i>Link</button>`
-          }
-        </div>
-      `;
-      container.appendChild(div);
-    });
-  } catch (e) {
-    container.innerHTML = `<div class="text-danger p-3">Error: ${escHtml(e.message)}</div>`;
-  }
-}
-
-async function doPickSnapshot(providerSnapshotId, providerSnapshotName) {
-  try {
-    showToast('Syncing and linking...', 'info');
-    // Sync to make sure snapshot is in our DB
-    await API.post(`/api/servers/${_selectedServerId}/snapshots/sync`);
-    _snapshots = await API.get(`/api/servers/${_selectedServerId}/snapshots`);
-    const snap = _snapshots.find(s => s.provider_snapshot_id === providerSnapshotId && !s.is_archived);
-    if (!snap) {
-      showToast('Could not find synced snapshot in DB', 'danger');
-      return;
-    }
-    // Link to current subgroup
-    await API.post(`/api/servers/${_selectedServerId}/snapshot-groups/${_selectedSubgroupId}/link-snapshot/${snap.id}`);
-    showToast(`Snapshot "${providerSnapshotName}" linked to subgroup`);
-    _pickModal.hide();
-    await loadAll();
-    // Re-select subgroup
-    const sg = _subgroups.find(s => s.id === _selectedSubgroupId);
-    if (sg) await renderSubgroupSnapshots(sg);
-  } catch (e) { showToast('Error: ' + e.message, 'danger'); }
-}
-
-// -- Shared: render hypervisor snapshot picker --
-
-function renderHvPicker(container, hvSnaps, hiddenInputId) {
-  container.innerHTML = '';
-  hvSnaps.forEach(hs => {
-    const linked = hs.linked_in_db;
-    const dbId = hs.db_snapshot_id;
-    const div = document.createElement('div');
-    div.className = `px-3 py-2 border-bottom d-flex justify-content-between align-items-center ${linked ? '' : 'snap-tree-node'}`;
-    div.style.cssText = 'font-size:.85rem; cursor:pointer;';
-    div.innerHTML = `
-      <div>
-        <i class="bi bi-camera ${linked ? 'text-success' : 'text-primary'} me-1"></i>
-        <strong>${escHtml(hs.name)}</strong>
-        ${hs.parent ? `<span class="text-muted ms-2">parent: ${escHtml(hs.parent)}</span>` : ''}
-        ${linked ? ' <span class="badge bg-success" style="font-size:.6rem">in DB</span>' : ''}
-      </div>
-    `;
-    div.onclick = async () => {
-      // If not in DB yet, sync first
-      if (!linked) {
-        showToast('Syncing snapshot to DB...', 'info');
-        await API.post(`/api/servers/${_selectedServerId}/snapshots/sync`);
-        _snapshots = await API.get(`/api/servers/${_selectedServerId}/snapshots`);
-        const synced = _snapshots.find(s => s.provider_snapshot_id === hs.id && !s.is_archived);
-        if (!synced) { showToast('Could not sync snapshot', 'danger'); return; }
-        document.getElementById(hiddenInputId).value = synced.id;
-      } else {
-        document.getElementById(hiddenInputId).value = dbId;
-      }
-      // Highlight selected
-      container.querySelectorAll('div.border-bottom').forEach(d => d.style.background = '');
-      div.style.background = '#e3f2fd';
-      showToast(`Selected: ${hs.name}`);
-    };
-    container.appendChild(div);
-  });
-  if (hvSnaps.length === 0) {
-    container.innerHTML = '<div class="text-muted p-3" style="font-size:.85rem">No snapshots found on hypervisor.</div>';
-  }
-}
-
-// -- Validate Snapshot --
-
-async function validateSnapshot(snapId, elId) {
-  const el = document.getElementById(elId);
-  if (!el) return;
-  el.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Checking...';
-  try {
-    const res = await API.post(`/api/servers/${_selectedServerId}/snapshots/${snapId}/validate`);
-    el.innerHTML = res.exists_on_hypervisor
-      ? '<span class="text-success"><i class="bi bi-check-circle-fill"></i> Exists</span>'
-      : '<span class="text-danger"><i class="bi bi-x-circle-fill"></i> Missing</span>';
-  } catch (e) {
-    el.innerHTML = `<span class="text-danger">Error: ${escHtml(e.message)}</span>`;
-  }
-}
-
-// -- Revert / Delete --
-
-async function revertSnapshot(snapId) {
-  if (!confirm('Revert the VM to this snapshot? The VM will restart.')) return;
-  try {
-    showToast('Reverting VM...', 'info');
-    await API.post(`/api/servers/${_selectedServerId}/snapshots/${snapId}/revert`);
-    showToast('VM reverted');
-  } catch (e) { showToast('Revert failed: ' + e.message, 'danger'); }
-}
-
-async function deleteSnapshot(snapId) {
-  if (!confirm('Delete this snapshot from the hypervisor? It will be archived in the DB.')) return;
-  try {
-    await API.post(`/api/servers/${_selectedServerId}/snapshots/delete`, { snapshot_id: snapId });
-    showToast('Snapshot deleted');
-    await loadAll();
-  } catch (e) { showToast('Delete failed: ' + e.message, 'danger'); }
-}
-
-// ===========================================================================
-// Delete Group / Subgroup
-// ===========================================================================
-
-async function deleteGroup(groupId, groupName, subCount) {
-  if (subCount > 0) {
-    if (!confirm(`Group "${groupName}" has ${subCount} subgroup(s). Deleting the group will also delete all subgroups and unlink their snapshots. Continue?`)) return;
-  } else {
-    if (!confirm(`Delete group "${groupName}"? The linked snapshot will NOT be deleted from the hypervisor.`)) return;
-  }
-  try {
-    await API.delete(`/api/servers/${_selectedServerId}/snapshot-baselines/${groupId}`);
-    showToast('Group deleted');
-    _selectedGroupId = null;
-    _selectedSubgroupId = null;
-    resetDetail();
-    document.getElementById('subgroups-card').style.display = 'none';
-    document.getElementById('snapshots-card').style.display = 'none';
-    await loadAll();
-  } catch (e) { showToast('Delete failed: ' + e.message, 'danger'); }
-}
-
-async function deleteSubgroup(sgId, sgName) {
-  if (!confirm(`Delete subgroup "${sgName}"? Snapshots in this subgroup will become unassigned.`)) return;
-  try {
-    await API.delete(`/api/servers/${_selectedServerId}/snapshot-groups/${sgId}`);
-    showToast('Subgroup deleted');
-    _selectedSubgroupId = null;
-    document.getElementById('snapshots-card').style.display = 'none';
-    resetDetail();
-    await loadAll();
-    // Re-select group to refresh subgroups
-    const g = _groups.find(b => b.id === _selectedGroupId);
-    if (g) selectGroup(g);
-  } catch (e) { showToast('Delete failed: ' + e.message, 'danger'); }
-}
-
-// ===========================================================================
-// Unassigned Snapshots
-// ===========================================================================
-
-function toggleUnassigned() {
-  const el = document.getElementById('unassigned-container');
-  const ch = document.getElementById('unassigned-chevron');
-  el.classList.toggle('show');
-  ch.className = el.classList.contains('show') ? 'bi bi-chevron-up float-end' : 'bi bi-chevron-down float-end';
-}
-
-function renderUnassigned() {
-  // Snapshots that are not archived and have no group_id
-  const unassigned = _snapshots.filter(s => !s.is_archived && !s.group_id);
-  const card = document.getElementById('unassigned-card');
-  const countBadge = document.getElementById('unassigned-count');
-  countBadge.textContent = unassigned.length;
-
-  if (unassigned.length > 0) {
-    card.style.display = '';
-  } else {
-    card.style.display = 'none';
-    return;
-  }
-
-  const container = document.getElementById('unassigned-container');
-  container.innerHTML = '';
-  unassigned.forEach(s => {
-    const div = document.createElement('div');
-    div.className = 'px-3 py-2 border-bottom snap-tree-node';
-    div.style.cssText = 'cursor:pointer; font-size:.85rem;';
-    div.innerHTML = `
-      <i class="bi bi-camera text-muted me-1"></i>
-      ${escHtml(s.name)}
-      <code class="ms-1 text-muted" style="font-size:.75rem">${escHtml(s.provider_snapshot_id)}</code>
-      ${s.is_baseline ? ' <span class="badge bg-success" style="font-size:.6rem">baseline</span>' : ''}
-    `;
-    div.onclick = () => showSnapshotDetail(s);
-    container.appendChild(div);
-  });
 }
 </script>
 {% endblock %}

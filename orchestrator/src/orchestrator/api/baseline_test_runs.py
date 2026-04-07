@@ -865,6 +865,52 @@ def revert_to_snapshot(
     return {"message": f"VM reverted to snapshot '{snapshot.name}'"}
 
 
+@snapshot_router.get("/{server_id}/current-snapshot")
+def get_current_snapshot(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Get the VM's current snapshot from the hypervisor."""
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    lab = session.get(LabORM, server.lab_id)
+
+    from orchestrator.app import credentials
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=hyp_cred,
+    )
+
+    current_id = provider.get_current_snapshot_id(server.server_infra_ref)
+    if not current_id:
+        return {"current_snapshot_id": None, "snapshot": None}
+
+    # Try to match to a DB snapshot
+    snap = session.query(SnapshotORM).filter(
+        SnapshotORM.server_id == server_id,
+        SnapshotORM.provider_snapshot_id == str(current_id),
+    ).first()
+
+    return {
+        "current_snapshot_id": current_id,
+        "snapshot": {
+            "id": snap.id,
+            "name": snap.name,
+            "provider_snapshot_id": snap.provider_snapshot_id,
+            "group_id": snap.group_id,
+            "agent_metadata": snap.agent_metadata,
+            "created_at": snap.created_at.isoformat() if snap.created_at else None,
+        } if snap else None,
+    }
+
+
 @snapshot_router.post("/{server_id}/verify-agents")
 def verify_agents(
     server_id: int,
