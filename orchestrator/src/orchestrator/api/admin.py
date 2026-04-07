@@ -284,6 +284,60 @@ def prepare_and_snapshot(
     return {"status": "started", "server_id": server_id}
 
 
+@router.post("/servers/{server_id}/prepare-only")
+def prepare_only(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Prepare server only (detect OS, sudo, firewall, Java, /data disk). No cleanup or snapshot."""
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    current = _prepare_status.get(server_id, {})
+    if current.get("state") == "preparing":
+        raise HTTPException(status_code=409, detail="Prepare already in progress for this server")
+
+    _prepare_status[server_id] = {
+        "state": "preparing", "step": "0/5", "step_name": "Starting prepare...", "error": None,
+    }
+
+    thread = threading.Thread(
+        target=_prepare_only_bg,
+        args=(server_id,),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "server_id": server_id}
+
+
+@router.post("/servers/{server_id}/cleanup-only")
+def cleanup_only(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Cleanup server only (kill processes, clean emulator/jmeter dirs)."""
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    current = _prepare_status.get(server_id, {})
+    if current.get("state") == "preparing":
+        raise HTTPException(status_code=409, detail="Operation already in progress for this server")
+
+    _prepare_status[server_id] = {
+        "state": "preparing", "step": "0/2", "step_name": "Starting cleanup...", "error": None,
+    }
+
+    thread = threading.Thread(
+        target=_cleanup_only_bg,
+        args=(server_id,),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "server_id": server_id}
+
+
 @router.get("/servers/{server_id}/prepare-status")
 def get_prepare_status(server_id: int):
     """Poll prepare-snapshot progress."""
@@ -603,6 +657,130 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool):
             session.rollback()
         except Exception:
             pass
+    finally:
+        session.close()
+
+
+def _prepare_only_bg(server_id: int):
+    """Background thread: prepare only (detect OS, sudo, firewall, Java, /data). No cleanup or snapshot."""
+    TOTAL = 5
+    session = SessionLocal()
+    try:
+        from orchestrator.config.settings import load_config
+        from orchestrator.config.credentials import CredentialsStore
+        from orchestrator.core.baseline_execution import wait_for_ssh
+        from orchestrator.infra.remote_executor import create_executor
+        import os
+
+        server = session.get(ServerORM, server_id)
+        os_family = server.os_family.value
+
+        config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))), "config", "orchestrator.yaml")
+        cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+        credentials = CredentialsStore(cred_path)
+        cred = credentials.get_server_credential(server.id, os_family)
+        if not cred:
+            raise RuntimeError(f"No credentials for server {server.hostname}")
+
+        _update_status(server_id, f"1/{TOTAL}", "Waiting for SSH...")
+        wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=120)
+
+        executor = create_executor(os_family=os_family, host=server.ip_address,
+                                   username=cred.username, password=cred.password)
+        try:
+            _update_status(server_id, f"2/{TOTAL}", "Detecting OS info...")
+            import re
+            if os_family == "linux":
+                result = executor.execute("cat /etc/os-release 2>/dev/null | grep -E '^(ID|VERSION_ID)='")
+                os_info = {}
+                for line in result.stdout.strip().splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        os_info[k.strip()] = v.strip().strip('"')
+                vendor = os_info.get("ID", "").lower()
+                version_id = os_info.get("VERSION_ID", "")
+                parts = version_id.split(".")
+                major = parts[0] if parts else ""
+                minor = parts[1] if len(parts) > 1 else ""
+            else:
+                result = executor.execute(
+                    'powershell -Command "$os = Get-CimInstance Win32_OperatingSystem; '
+                    'Write-Host $os.Caption; Write-Host $os.Version"')
+                lines = result.stdout.strip().splitlines()
+                vendor = "windows_server"
+                caption = lines[0] if lines else ""
+                if "2022" in caption: major = "2022"
+                elif "2019" in caption: major = "2019"
+                else: major = ""
+                minor = ""
+            if vendor: server.os_vendor_family = vendor
+            if major: server.os_major_ver = major
+            if minor: server.os_minor_ver = minor
+            session.commit()
+
+            _update_status(server_id, f"3/{TOTAL}", "Fixing passwordless sudo...")
+            _fix_sudo_inline(executor, cred.password, cred.username, os_family)
+
+            _update_status(server_id, f"4/{TOTAL}", "Opening firewall port 8080...")
+            _open_firewall_inline(executor, os_family)
+
+            _update_status(server_id, f"5/{TOTAL}", "Installing Java 17 + setting up /data...")
+            _install_prereqs_inline(executor, os_family)
+            _setup_data_disk_inline(executor, os_family, cred.username)
+        finally:
+            executor.close()
+
+        _update_status(server_id, f"{TOTAL}/{TOTAL}", "Prepare complete", state="completed")
+
+    except Exception as e:
+        logger.error("Prepare-only failed for server %d: %s", server_id, e, exc_info=True)
+        _update_status(server_id, "", str(e), state="failed", error=str(e))
+        try: session.rollback()
+        except: pass
+    finally:
+        session.close()
+
+
+def _cleanup_only_bg(server_id: int):
+    """Background thread: cleanup only (kill processes, clean dirs)."""
+    TOTAL = 2
+    session = SessionLocal()
+    try:
+        from orchestrator.config.credentials import CredentialsStore
+        from orchestrator.core.baseline_execution import wait_for_ssh
+        from orchestrator.infra.remote_executor import create_executor
+        import os
+
+        server = session.get(ServerORM, server_id)
+        os_family = server.os_family.value
+
+        config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))), "config", "orchestrator.yaml")
+        cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+        credentials = CredentialsStore(cred_path)
+        cred = credentials.get_server_credential(server.id, os_family)
+        if not cred:
+            raise RuntimeError(f"No credentials for server {server.hostname}")
+
+        _update_status(server_id, f"1/{TOTAL}", "Connecting via SSH...")
+        wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=60)
+
+        executor = create_executor(os_family=os_family, host=server.ip_address,
+                                   username=cred.username, password=cred.password)
+        try:
+            _update_status(server_id, f"2/{TOTAL}", "Cleaning up processes and directories...")
+            _cleanup_server_inline(executor, os_family, server.role.value)
+        finally:
+            executor.close()
+
+        _update_status(server_id, f"{TOTAL}/{TOTAL}", "Cleanup complete", state="completed")
+
+    except Exception as e:
+        logger.error("Cleanup-only failed for server %d: %s", server_id, e, exc_info=True)
+        _update_status(server_id, "", str(e), state="failed", error=str(e))
+        try: session.rollback()
+        except: pass
     finally:
         session.close()
 

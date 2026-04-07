@@ -374,7 +374,18 @@ async function renderTargetServers(targets) {
       <td>${agentSetsHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit server details"><i class="bi bi-pencil"></i></button>
-        <button class="btn btn-sm btn-outline-warning me-1" onclick="showPrepareModal(${s.id})" title="Prepare server (sudo, firewall, Java, /data disk) and take root snapshot"><i class="bi bi-gear"></i></button>
+        <div class="btn-group me-1">
+          <button class="btn btn-sm btn-outline-warning" onclick="showPrepareModal(${s.id})" title="Full: Prepare + Snapshot (all steps)"><i class="bi bi-gear"></i></button>
+          <button type="button" class="btn btn-sm btn-outline-warning dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" title="Individual actions"></button>
+          <ul class="dropdown-menu dropdown-menu-end">
+            <li><a class="dropdown-item" href="#" onclick="revertToRoot(${s.id})"><i class="bi bi-arrow-counterclockwise me-2"></i>Revert to Root</a></li>
+            <li><a class="dropdown-item" href="#" onclick="startCleanupOnly(${s.id})"><i class="bi bi-eraser me-2"></i>Cleanup Only</a></li>
+            <li><a class="dropdown-item" href="#" onclick="startPrepareOnly(${s.id})"><i class="bi bi-wrench me-2"></i>Prepare Only</a></li>
+            <li><a class="dropdown-item" href="#" onclick="takeSnapshotOnly(${s.id})"><i class="bi bi-camera me-2"></i>Take Snapshot</a></li>
+            <li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item" href="#" onclick="showPrepareModal(${s.id})"><i class="bi bi-gear me-2"></i>Full: Prepare + Snapshot</a></li>
+          </ul>
+        </div>
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -402,7 +413,18 @@ function renderLoadgenServers(loadgens) {
       <td>${snapHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit"><i class="bi bi-pencil"></i></button>
-        <button class="btn btn-sm btn-outline-warning me-1" onclick="showPrepareModal(${s.id})" title="Prepare and take clean snapshot"><i class="bi bi-gear"></i></button>
+        <div class="btn-group me-1">
+          <button class="btn btn-sm btn-outline-warning" onclick="showPrepareModal(${s.id})" title="Full: Prepare + Snapshot"><i class="bi bi-gear"></i></button>
+          <button type="button" class="btn btn-sm btn-outline-warning dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" title="Individual actions"></button>
+          <ul class="dropdown-menu dropdown-menu-end">
+            <li><a class="dropdown-item" href="#" onclick="revertToRoot(${s.id})"><i class="bi bi-arrow-counterclockwise me-2"></i>Revert to Root</a></li>
+            <li><a class="dropdown-item" href="#" onclick="startCleanupOnly(${s.id})"><i class="bi bi-eraser me-2"></i>Cleanup Only</a></li>
+            <li><a class="dropdown-item" href="#" onclick="startPrepareOnly(${s.id})"><i class="bi bi-wrench me-2"></i>Prepare Only</a></li>
+            <li><a class="dropdown-item" href="#" onclick="takeSnapshotOnly(${s.id})"><i class="bi bi-camera me-2"></i>Take Snapshot</a></li>
+            <li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item" href="#" onclick="showPrepareModal(${s.id})"><i class="bi bi-gear me-2"></i>Full: Prepare + Snapshot</a></li>
+          </ul>
+        </div>
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -718,6 +740,71 @@ async function pollPrepareStatus() {
   } catch (e) {
     // Polling error — non-fatal
   }
+}
+
+// --- Individual Actions: Revert, Cleanup, Prepare, Snapshot ---
+
+async function revertToRoot(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  if (!s.root_snapshot_id) { showToast('No root snapshot to revert to', 'warning'); return; }
+  if (!confirm(`Revert ${s.hostname} to root snapshot?`)) return;
+  try {
+    await API.post(`/api/servers/${serverId}/snapshots/${s.root_snapshot_id}/revert`);
+    showToast(`${s.hostname}: Reverting to root snapshot...`);
+    // Show progress panel
+    _prepareServerId = serverId;
+    const panel = document.getElementById('prepare-panel');
+    panel.style.display = '';
+    document.getElementById('prepare-panel-title').textContent = `Reverting: ${s.hostname}`;
+    document.getElementById('prepare-panel-step').textContent = 'Reverting';
+    document.getElementById('prepare-panel-step').className = 'badge bg-primary';
+    document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-3"><div class="spinner-border text-primary mb-2"></div><p>Reverting to root snapshot...</p></div>';
+    // Poll until VM is back (simple timeout approach)
+    setTimeout(async () => {
+      document.getElementById('prepare-panel-step').textContent = 'Done';
+      document.getElementById('prepare-panel-step').className = 'badge bg-success';
+      document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:2rem"></i><p class="mt-1">Revert complete. VM may take a minute to come up.</p></div>';
+      await loadServers();
+    }, 10000);
+  } catch (e) { showToast('Revert failed: ' + e.message, 'danger'); }
+}
+
+async function startCleanupOnly(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  if (!confirm(`Cleanup ${s.hostname}? (Kill processes, clean emulator/jmeter dirs)`)) return;
+  try {
+    await API.post(`/api/admin/servers/${serverId}/cleanup-only`);
+    _prepareServerId = serverId;
+    showPrepareProgress();
+  } catch (e) { showToast('Cleanup failed: ' + e.message, 'danger'); }
+}
+
+async function startPrepareOnly(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  if (!confirm(`Prepare ${s.hostname}? (Detect OS, sudo, firewall, Java, /data disk)`)) return;
+  try {
+    await API.post(`/api/admin/servers/${serverId}/prepare-only`);
+    _prepareServerId = serverId;
+    showPrepareProgress();
+  } catch (e) { showToast('Prepare failed: ' + e.message, 'danger'); }
+}
+
+async function takeSnapshotOnly(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  const name = prompt(`Snapshot name for ${s.hostname}:`, `root-${s.hostname}-${new Date().toISOString().slice(0,10)}`);
+  if (!name) return;
+  try {
+    const snap = await API.post(`/api/servers/${serverId}/snapshots/take`, {
+      name: name,
+      description: 'Manual snapshot from server admin page',
+    });
+    showToast(`Snapshot taken: ${snap.name} (ID=${snap.id})`);
+    await loadServers();
+  } catch (e) { showToast('Snapshot failed: ' + e.message, 'danger'); }
 }
 
 // --- Subgroup Management ---
