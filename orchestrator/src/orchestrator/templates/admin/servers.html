@@ -271,6 +271,7 @@
     </div>
   </div>
 </div>
+
 {% endblock %}
 
 {% block scripts %}
@@ -355,6 +356,7 @@ async function renderTargetServers(targets) {
       <td>${agentSetsHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit server details"><i class="bi bi-pencil"></i></button>
+        ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -382,6 +384,7 @@ function renderLoadgenServers(loadgens) {
       <td>${snapHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit"><i class="bi bi-pencil"></i></button>
+        ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -581,6 +584,40 @@ async function startPrepareExec() {
   document.getElementById('prepare-panel-step').className = 'badge bg-success';
   document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">All servers processed.</p></div>';
   await loadServers();
+}
+
+// --- Take Root Snapshot (per server, only when no root snapshot) ---
+
+async function takeRootSnapshot(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  if (!confirm(`Take root snapshot for ${s.hostname}?\n\nMake sure you have already cleaned and installed all required prerequisites.`)) return;
+
+  const panel = document.getElementById('prepare-panel');
+  panel.style.display = '';
+  document.getElementById('prepare-panel-title').textContent = `Snapshot: ${s.hostname}`;
+  document.getElementById('prepare-panel-step').textContent = 'Taking...';
+  document.getElementById('prepare-panel-step').className = 'badge bg-primary';
+  document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-primary me-2"></div>Taking snapshot...</div>';
+
+  try {
+    const snap = await API.post(`/api/servers/${serverId}/snapshots/take`, {
+      name: `root-${s.hostname}-${new Date().toISOString().slice(0,10)}`,
+      description: 'Root OS snapshot',
+    });
+
+    // Set as root snapshot on the server
+    await API.put(`/api/admin/servers/${serverId}`, { root_snapshot_id: snap.id });
+
+    document.getElementById('prepare-panel-step').textContent = 'Done';
+    document.getElementById('prepare-panel-step').className = 'badge bg-success';
+    document.getElementById('prepare-panel-body').innerHTML = `<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">Root snapshot taken: ${escHtml(snap.name)}</p></div>`;
+    await loadServers();
+  } catch (e) {
+    document.getElementById('prepare-panel-step').textContent = 'Failed';
+    document.getElementById('prepare-panel-step').className = 'badge bg-danger';
+    document.getElementById('prepare-panel-body').innerHTML = `<div class="text-center py-2"><i class="bi bi-x-circle text-danger"></i> ${escHtml(e.message)}</div>`;
+  }
 }
 
 function showPrepareProgress() {
