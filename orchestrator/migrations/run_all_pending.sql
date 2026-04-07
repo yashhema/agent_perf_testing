@@ -34,15 +34,25 @@ ALTER TABLE baseline_test_run_targets ADD COLUMN IF NOT EXISTS tested_agent_id I
 -- Drop old constraint if exists, add new one
 DO $$
 BEGIN
+    -- Drop old constraint variants if they exist
     IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_comparison_result') THEN
         ALTER TABLE comparison_results DROP CONSTRAINT uq_comparison_result;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_baseline_comparison_cycle') THEN
+        ALTER TABLE comparison_results DROP CONSTRAINT uq_baseline_comparison_cycle;
     END IF;
 EXCEPTION WHEN OTHERS THEN NULL;
 END $$;
 
-ALTER TABLE comparison_results
-    ADD CONSTRAINT uq_comparison_result
-    UNIQUE (baseline_test_run_id, target_id, load_profile_id, cycle_number, comparison_type);
+-- Add constraint with comparison_type (column is "cycle", not "cycle_number")
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_baseline_comparison_cycle_type') THEN
+        ALTER TABLE comparison_results
+            ADD CONSTRAINT uq_baseline_comparison_cycle_type
+            UNIQUE (baseline_test_run_id, target_id, load_profile_id, cycle, comparison_type);
+    END IF;
+END $$;
 
 -- 5. Phase split states (deploying + setup_testing)
 -- These are enum values added to baseline_test_state — no DDL needed for PostgreSQL
