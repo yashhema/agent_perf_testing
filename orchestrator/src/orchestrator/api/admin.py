@@ -248,6 +248,7 @@ def delete_server(server_id: int, session: Session = Depends(get_session)):
 
 class PrepareSnapshotRequest(BaseModel):
     delete_all_snapshots: bool = False
+    take_snapshot: bool = True
 
 
 @router.post("/servers/{server_id}/prepare-snapshot")
@@ -276,7 +277,7 @@ def prepare_and_snapshot(
 
     thread = threading.Thread(
         target=_prepare_snapshot_bg,
-        args=(server_id, data.delete_all_snapshots),
+        args=(server_id, data.delete_all_snapshots, data.take_snapshot),
         daemon=True,
     )
     thread.start()
@@ -338,6 +339,33 @@ def cleanup_only(
     return {"status": "started", "server_id": server_id}
 
 
+@router.post("/servers/{server_id}/delete-all")
+def delete_all_snapshots_and_tests(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Delete all snapshots (hypervisor + DB) and test cases for a server."""
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    current = _prepare_status.get(server_id, {})
+    if current.get("state") == "preparing":
+        raise HTTPException(status_code=409, detail="Operation already in progress for this server")
+
+    _prepare_status[server_id] = {
+        "state": "preparing", "step": "0/2", "step_name": "Starting delete all...", "error": None,
+    }
+
+    thread = threading.Thread(
+        target=_delete_all_bg,
+        args=(server_id,),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "server_id": server_id}
+
+
 @router.get("/servers/{server_id}/prepare-status")
 def get_prepare_status(server_id: int):
     """Poll prepare-snapshot progress."""
@@ -348,8 +376,8 @@ def _update_status(server_id: int, step: str, step_name: str, state: str = "prep
     _prepare_status[server_id] = {"state": state, "step": step, "step_name": step_name, "error": error}
 
 
-def _prepare_snapshot_bg(server_id: int, delete_all: bool):
-    """Background thread: full prepare + snapshot flow."""
+def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool = True):
+    """Background thread: Revert → [Delete All] → Clean → Prepare → [Snapshot]."""
     TOTAL = 9
     session = SessionLocal()
 
@@ -586,67 +614,71 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool):
         finally:
             executor.close()
 
-        # --- Step 9: Take snapshot ---
-        _update_status(server_id, f"9/{TOTAL}", "Taking root snapshot...")
-        os_label = f"{vendor}{major}" if vendor else os_family
-        snap_name = f"root-{server.hostname}-{os_label}-{datetime.utcnow().strftime('%Y%m%d')}"
-        description = f"Root snapshot — prepared {datetime.utcnow().strftime('%Y-%m-%d')}"
+        # --- Step 9: Take snapshot (optional) ---
+        if take_snapshot:
+            _update_status(server_id, f"9/{TOTAL}", "Taking root snapshot...")
+            os_label = f"{vendor}{major}" if vendor else os_family
+            snap_name = f"root-{server.hostname}-{os_label}-{datetime.utcnow().strftime('%Y%m%d')}"
+            description = f"Root snapshot — prepared {datetime.utcnow().strftime('%Y-%m-%d')}"
 
-        result = provider.create_snapshot(
-            server.server_infra_ref,
-            snapshot_name=snap_name,
-            description=description,
-        )
-        new_provider_id = (
-            result.get("snapshot_moref_id")
-            or result.get("snapshot_id")
-            or result.get("snapshot_name")
-        )
+            result = provider.create_snapshot(
+                server.server_infra_ref,
+                snapshot_name=snap_name,
+                description=description,
+            )
+            new_provider_id = (
+                result.get("snapshot_moref_id")
+                or result.get("snapshot_id")
+                or result.get("snapshot_name")
+            )
 
-        # Create DB records
-        snapshot_tree = [s.to_dict() for s in provider.list_snapshots(server.server_infra_ref)]
-        snap_orm = SnapshotORM(
-            name=snap_name,
-            description=description,
-            server_id=server.id,
-            parent_id=None,
-            group_id=None,
-            provider_snapshot_id=str(new_provider_id),
-            provider_ref=result,
-            snapshot_tree=snapshot_tree,
-            is_baseline=True,
-            is_archived=False,
-        )
-        session.add(snap_orm)
-        session.flush()
+            # Create DB records
+            snapshot_tree = [s.to_dict() for s in provider.list_snapshots(server.server_infra_ref)]
+            snap_orm = SnapshotORM(
+                name=snap_name,
+                description=description,
+                server_id=server.id,
+                parent_id=None,
+                group_id=None,
+                provider_snapshot_id=str(new_provider_id),
+                provider_ref=result,
+                snapshot_tree=snapshot_tree,
+                is_baseline=True,
+                is_archived=False,
+            )
+            session.add(snap_orm)
+            session.flush()
 
-        server.root_snapshot_id = snap_orm.id
-        server.clean_snapshot_id = snap_orm.id
+            server.root_snapshot_id = snap_orm.id
+            server.clean_snapshot_id = snap_orm.id
 
-        # Create group + default subgroup
-        group_name = f"Clean OS {server.hostname}"
-        group_orm = SnapshotBaselineORM(
-            server_id=server.id,
-            snapshot_id=snap_orm.id,
-            name=group_name,
-            description=description,
-        )
-        session.add(group_orm)
-        session.flush()
+            # Create group + default subgroup
+            group_name = f"Clean OS {server.hostname}"
+            group_orm = SnapshotBaselineORM(
+                server_id=server.id,
+                snapshot_id=snap_orm.id,
+                name=group_name,
+                description=description,
+            )
+            session.add(group_orm)
+            session.flush()
 
-        default_sg = SnapshotGroupORM(
-            baseline_id=group_orm.id,
-            snapshot_id=snap_orm.id,
-            name="Default",
-            description="Auto-created default subgroup",
-        )
-        session.add(default_sg)
-        session.flush()
-        snap_orm.group_id = default_sg.id
+            default_sg = SnapshotGroupORM(
+                baseline_id=group_orm.id,
+                snapshot_id=snap_orm.id,
+                name="Default",
+                description="Auto-created default subgroup",
+            )
+            session.add(default_sg)
+            session.flush()
+            snap_orm.group_id = default_sg.id
 
-        session.commit()
-        logger.info("Server %s prepared. Snapshot: %s (ID=%d), Group: %s (ID=%d)",
-                     server.hostname, snap_name, snap_orm.id, group_name, group_orm.id)
+            session.commit()
+            logger.info("Server %s prepared. Snapshot: %s (ID=%d), Group: %s (ID=%d)",
+                         server.hostname, snap_name, snap_orm.id, group_name, group_orm.id)
+        else:
+            session.commit()
+            logger.info("Server %s prepared (no snapshot taken).", server.hostname)
 
         _update_status(server_id, f"{TOTAL}/{TOTAL}", "Complete", state="completed")
 

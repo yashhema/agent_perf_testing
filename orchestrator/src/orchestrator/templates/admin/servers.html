@@ -7,8 +7,8 @@
   <i class="bi bi-info-circle me-1 text-primary"></i>
   <strong>Server Setup Workflow:</strong>
   <strong>1.</strong> Add a server (hostname, IP, role).
-  <strong>2.</strong> Click <i class="bi bi-gear"></i> <strong>Prepare & Snapshot</strong> to install prerequisites
-  (passwordless sudo, firewall, Java 17, /data disk) and take an <strong>OS Level</strong> snapshot.
+  <strong>2.</strong> Click <i class="bi bi-gear"></i> <strong>Prepare</strong> to revert, clean, install prerequisites
+  (sudo, firewall, Java 17, /data disk), and optionally take an <strong>OS Level</strong> snapshot.
   <strong>3.</strong> Attach <strong>Agent Sets</strong> (which agents to test) to the server.
   Once a server has an OS Level snapshot and at least one Agent Set, it shows as <span class="badge bg-success">ready</span> for testing.
 </div>
@@ -29,7 +29,7 @@
       </li>
     </ul>
     <div>
-      <button class="btn btn-sm btn-warning me-1" onclick="showBulkPrepare()" title="Run prepare & snapshot on multiple servers at once"><i class="bi bi-gear me-1"></i>Bulk Prepare & Snapshot</button>
+      <button class="btn btn-sm btn-warning me-1" onclick="showPrepareForm()" title="Revert, clean, prepare servers"><i class="bi bi-gear me-1"></i>Prepare</button>
       <button class="btn btn-sm btn-primary" onclick="showCreateServer()"><i class="bi bi-plus me-1"></i>New Server</button>
     </div>
   </div>
@@ -211,80 +211,61 @@
   </div>
 </div>
 
-<!-- Prepare & Snapshot Modal (single server) -->
+<!-- Prepare Modal -->
 <div class="modal fade" id="prepare-modal" tabindex="-1">
-  <div class="modal-dialog">
+  <div class="modal-dialog modal-lg">
     <div class="modal-content">
       <div class="modal-header">
-        <h5 class="modal-title">Prepare & Snapshot</h5>
+        <h5 class="modal-title"><i class="bi bi-gear me-2"></i>Prepare Servers</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
       </div>
       <div class="modal-body">
         <div class="alert alert-light border py-2 mb-3" style="font-size:.85rem">
           <i class="bi bi-info-circle me-1 text-primary"></i>
-          <strong>What does Prepare & Snapshot do?</strong><br>
-          <ol class="mb-0 ps-3" style="font-size:.8rem">
-            <li>Detects OS version (vendor, major/minor)</li>
-            <li>Configures passwordless sudo</li>
-            <li>Opens firewall port 8080</li>
-            <li>Installs Java 17 (required for emulator)</li>
-            <li>Formats and mounts /data disk with output folders</li>
-            <li>Takes a snapshot — this becomes the <strong>OS Level</strong> baseline</li>
-          </ol>
+          <strong>Always runs:</strong> Revert to root → Clean (kill processes, clear dirs) → Prepare (detect OS, sudo, firewall, Java 17, /data disk).
+          <br>Use the toggles below for optional steps.
         </div>
-        <p><strong>Server:</strong> <span id="prep-server-name"></span></p>
-        <p><strong>IP:</strong> <span id="prep-server-ip"></span></p>
-        <p><strong>Role:</strong> <span id="prep-server-role"></span></p>
-        <div id="prep-existing-warning"></div>
-        <hr>
-        <div class="form-check mb-3">
-          <input class="form-check-input" type="checkbox" id="prep-delete-all" checked>
-          <label class="form-check-label" for="prep-delete-all">
-            <strong>Delete all existing snapshots</strong> (revert to root first, then delete entire hierarchy)
-          </label>
-        </div>
-        <small class="text-muted">Credentials (sudo user) are read from credentials.json</small>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-warning" onclick="startPrepare()" id="btn-prep-start">
-          <i class="bi bi-gear me-1"></i>Start Prepare & Snapshot
-        </button>
-      </div>
-    </div>
-  </div>
-</div>
 
-<!-- Bulk Prepare Modal -->
-<div class="modal fade" id="bulk-prepare-modal" tabindex="-1">
-  <div class="modal-dialog modal-lg">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title">Bulk Prepare & Snapshot</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-      </div>
-      <div class="modal-body">
-        <div class="alert alert-info py-2" style="font-size:.85rem">
-          <i class="bi bi-info-circle me-1"></i>
-          Select servers to prepare. Each server will be prepared sequentially (sudo, firewall, Java 17, /data disk, take snapshot).
+        <!-- Optional toggles -->
+        <div class="row g-3 mb-3">
+          <div class="col-md-6">
+            <div class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" id="prep-delete-all">
+              <label class="form-check-label" for="prep-delete-all">
+                <strong>Delete All</strong><br>
+                <small class="text-muted">Delete all snapshot trees + test cases before revert</small>
+              </label>
+            </div>
+          </div>
+          <div class="col-md-6">
+            <div class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" id="prep-take-snapshot" checked>
+              <label class="form-check-label" for="prep-take-snapshot">
+                <strong>Take Snapshot</strong><br>
+                <small class="text-muted">Take root snapshot after prepare completes</small>
+              </label>
+            </div>
+          </div>
         </div>
-        <div class="form-check mb-2">
-          <input class="form-check-input" type="checkbox" id="bulk-delete-all" checked>
-          <label class="form-check-label" for="bulk-delete-all">
-            <strong>Delete all existing snapshots</strong> on selected servers
-          </label>
-        </div>
+
         <hr>
-        <div class="mb-2">
-          <button class="btn btn-sm btn-outline-secondary me-1" onclick="bulkSelectAll()">Select All</button>
-          <button class="btn btn-sm btn-outline-secondary" onclick="bulkSelectNone()">Select None</button>
+
+        <!-- Server selection -->
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h6 class="mb-0">Select Servers</h6>
+          <div>
+            <button class="btn btn-sm btn-outline-secondary me-1" onclick="prepSelectAll()">Select All</button>
+            <button class="btn btn-sm btn-outline-secondary" onclick="prepSelectNone()">Select None</button>
+          </div>
         </div>
-        <div id="bulk-server-list" style="max-height:350px; overflow-y:auto"></div>
+        <div id="prep-server-list" style="max-height:350px; overflow-y:auto"></div>
+
+        <small class="text-muted mt-2 d-block">Credentials are read from credentials.json</small>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-warning" onclick="startBulkPrepare()" id="btn-bulk-start">
-          <i class="bi bi-gear me-1"></i>Start Bulk Prepare
+        <button type="button" class="btn btn-warning" onclick="startPrepareExec()" id="btn-prep-start">
+          <i class="bi bi-play me-1"></i>Execute
         </button>
       </div>
     </div>
@@ -374,18 +355,6 @@ async function renderTargetServers(targets) {
       <td>${agentSetsHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit server details"><i class="bi bi-pencil"></i></button>
-        <div class="btn-group me-1">
-          <button class="btn btn-sm btn-outline-warning" onclick="showPrepareModal(${s.id})" title="Full: Prepare + Snapshot (all steps)"><i class="bi bi-gear"></i></button>
-          <button type="button" class="btn btn-sm btn-outline-warning dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" title="Individual actions"></button>
-          <ul class="dropdown-menu dropdown-menu-end">
-            <li><a class="dropdown-item" href="#" onclick="revertToRoot(${s.id})"><i class="bi bi-arrow-counterclockwise me-2"></i>Revert to Root</a></li>
-            <li><a class="dropdown-item" href="#" onclick="startCleanupOnly(${s.id})"><i class="bi bi-eraser me-2"></i>Cleanup Only</a></li>
-            <li><a class="dropdown-item" href="#" onclick="startPrepareOnly(${s.id})"><i class="bi bi-wrench me-2"></i>Prepare Only</a></li>
-            <li><a class="dropdown-item" href="#" onclick="takeSnapshotOnly(${s.id})"><i class="bi bi-camera me-2"></i>Take Snapshot</a></li>
-            <li><hr class="dropdown-divider"></li>
-            <li><a class="dropdown-item" href="#" onclick="showPrepareModal(${s.id})"><i class="bi bi-gear me-2"></i>Full: Prepare + Snapshot</a></li>
-          </ul>
-        </div>
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -413,18 +382,6 @@ function renderLoadgenServers(loadgens) {
       <td>${snapHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit"><i class="bi bi-pencil"></i></button>
-        <div class="btn-group me-1">
-          <button class="btn btn-sm btn-outline-warning" onclick="showPrepareModal(${s.id})" title="Full: Prepare + Snapshot"><i class="bi bi-gear"></i></button>
-          <button type="button" class="btn btn-sm btn-outline-warning dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" title="Individual actions"></button>
-          <ul class="dropdown-menu dropdown-menu-end">
-            <li><a class="dropdown-item" href="#" onclick="revertToRoot(${s.id})"><i class="bi bi-arrow-counterclockwise me-2"></i>Revert to Root</a></li>
-            <li><a class="dropdown-item" href="#" onclick="startCleanupOnly(${s.id})"><i class="bi bi-eraser me-2"></i>Cleanup Only</a></li>
-            <li><a class="dropdown-item" href="#" onclick="startPrepareOnly(${s.id})"><i class="bi bi-wrench me-2"></i>Prepare Only</a></li>
-            <li><a class="dropdown-item" href="#" onclick="takeSnapshotOnly(${s.id})"><i class="bi bi-camera me-2"></i>Take Snapshot</a></li>
-            <li><hr class="dropdown-divider"></li>
-            <li><a class="dropdown-item" href="#" onclick="showPrepareModal(${s.id})"><i class="bi bi-gear me-2"></i>Full: Prepare + Snapshot</a></li>
-          </ul>
-        </div>
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -519,100 +476,58 @@ async function deleteServer(id) {
   } catch (e) { showToast(e.message, 'danger'); }
 }
 
-// --- Prepare & Snapshot ---
+// --- Prepare ---
 
-function showPrepareModal(id) {
-  _prepareServerId = id;
-  const s = _servers.find(x => x.id === id);
-  document.getElementById('prep-server-name').textContent = s ? `${s.hostname} (${osLabel(s)})` : '#' + id;
-  document.getElementById('prep-server-ip').textContent = s ? s.ip_address : '';
-  document.getElementById('prep-server-role').textContent = s ? s.role : '';
+async function showPrepareForm() {
+  const container = document.getElementById('prep-server-list');
+  container.innerHTML = '<div class="text-center py-3"><span class="spinner-border spinner-border-sm"></span> Loading...</div>';
 
-  // Show existing snapshot warning
-  const warn = document.getElementById('prep-existing-warning');
-  if (s && s.root_snapshot_id) {
-    warn.innerHTML = `
-      <div class="alert alert-warning py-2 mt-2" style="font-size:.85rem">
-        <i class="bi bi-exclamation-triangle me-1"></i>
-        <strong>Root snapshot already exists</strong> (Snapshot #${s.root_snapshot_id}).
-        ${s.subgroup_count > 0 ? `This server has <strong>${s.subgroup_count} subgroup(s)</strong> attached.` : ''}
-        Re-running will replace everything if "Delete all" is checked.
-      </div>`;
-    document.getElementById('prep-delete-all').checked = true;
-  } else {
-    warn.innerHTML = `
-      <div class="alert alert-info py-2 mt-2" style="font-size:.85rem">
-        <i class="bi bi-info-circle me-1"></i>
-        No root snapshot exists. This will create the initial snapshot.
-      </div>`;
-    document.getElementById('prep-delete-all').checked = false;
-  }
-
-  new bootstrap.Modal(document.getElementById('prepare-modal')).show();
-}
-
-// --- Bulk Prepare ---
-
-async function showBulkPrepare() {
-  const container = document.getElementById('bulk-server-list');
-  container.innerHTML = '<div class="text-center py-3"><span class="spinner-border spinner-border-sm"></span> Loading server info...</div>';
-  // Fetch group info per server for display
-  const groupInfoMap = {};
-  for (const s of _servers) {
-    try {
-      const groups = await API.get(`/api/servers/${s.id}/snapshot-baselines`);
-      if (groups.length > 0) groupInfoMap[s.id] = groups[0];
-    } catch {}
-  }
+  // Reset toggles
+  document.getElementById('prep-delete-all').checked = false;
+  document.getElementById('prep-take-snapshot').checked = true;
 
   container.innerHTML = _servers.map(s => {
-    const group = groupInfoMap[s.id];
-    let snapInfo;
-    if (group) {
-      const dt = group.created_at ? new Date(group.created_at).toLocaleDateString() : '?';
-      snapInfo = `<span class="badge bg-success ms-1">group: ${escHtml(group.name)} (${dt})</span>`;
-    } else {
-      snapInfo = `<span class="badge bg-secondary ms-1">no group/snapshot</span>`;
-    }
-    const sgCount = s.subgroup_count > 0 ? `<span class="badge bg-info ms-1">${s.subgroup_count} subgroups</span>` : '';
-    return `<div class="form-check py-1 border-bottom">
-      <input class="form-check-input bulk-srv-cb" type="checkbox" value="${s.id}" id="bulk-srv-${s.id}">
-      <label class="form-check-label" for="bulk-srv-${s.id}">
+    const hasSnap = s.root_snapshot_id ? '<span class="badge bg-success ms-1">has root</span>' : '<span class="badge bg-secondary ms-1">no root</span>';
+    const sgCount = s.subgroup_count > 0 ? `<span class="badge bg-info ms-1">${s.subgroup_count} sets</span>` : '';
+    return `<div class="form-check py-2 border-bottom">
+      <input class="form-check-input prep-srv-cb" type="checkbox" value="${s.id}" id="prep-srv-${s.id}">
+      <label class="form-check-label" for="prep-srv-${s.id}">
         <strong>${escHtml(s.hostname)}</strong>
         <code class="ms-1">${escHtml(s.ip_address)}</code>
         <span class="badge bg-${s.role === 'target' ? 'success' : 'info'} ms-1">${s.role}</span>
         <span class="text-muted ms-1">${escHtml(osLabel(s))}</span>
-        ${snapInfo} ${sgCount}
+        ${hasSnap} ${sgCount}
       </label>
     </div>`;
   }).join('');
-  new bootstrap.Modal(document.getElementById('bulk-prepare-modal')).show();
+
+  new bootstrap.Modal(document.getElementById('prepare-modal')).show();
 }
 
-function bulkSelectAll() {
-  document.querySelectorAll('.bulk-srv-cb').forEach(cb => cb.checked = true);
+function prepSelectAll() {
+  document.querySelectorAll('.prep-srv-cb').forEach(cb => cb.checked = true);
 }
-function bulkSelectNone() {
-  document.querySelectorAll('.bulk-srv-cb').forEach(cb => cb.checked = false);
+function prepSelectNone() {
+  document.querySelectorAll('.prep-srv-cb').forEach(cb => cb.checked = false);
 }
 
-async function startBulkPrepare() {
-  const selectedIds = Array.from(document.querySelectorAll('.bulk-srv-cb:checked')).map(cb => parseInt(cb.value));
+async function startPrepareExec() {
+  const selectedIds = Array.from(document.querySelectorAll('.prep-srv-cb:checked')).map(cb => parseInt(cb.value));
   if (selectedIds.length === 0) { showToast('Select at least one server', 'warning'); return; }
 
-  const deleteAll = document.getElementById('bulk-delete-all').checked;
-  const withSnapshots = selectedIds.filter(id => {
-    const s = _servers.find(x => x.id === id);
-    return s && s.root_snapshot_id;
-  });
+  const deleteAll = document.getElementById('prep-delete-all').checked;
+  const takeSnapshot = document.getElementById('prep-take-snapshot').checked;
 
-  if (deleteAll && withSnapshots.length > 0) {
-    if (!confirm(`${withSnapshots.length} server(s) already have snapshots. Delete all and re-prepare?`)) return;
+  if (deleteAll) {
+    const withSnapshots = selectedIds.filter(id => {
+      const s = _servers.find(x => x.id === id);
+      return s && s.root_snapshot_id;
+    });
+    if (withSnapshots.length > 0 && !confirm(`${withSnapshots.length} server(s) have snapshots/tests. DELETE ALL and re-prepare?`)) return;
   }
 
-  bootstrap.Modal.getInstance(document.getElementById('bulk-prepare-modal')).hide();
+  bootstrap.Modal.getInstance(document.getElementById('prepare-modal')).hide();
 
-  // Start prepare for each server sequentially
   const panel = document.getElementById('prepare-panel');
   panel.style.display = '';
 
@@ -620,14 +535,18 @@ async function startBulkPrepare() {
     const sid = selectedIds[i];
     const s = _servers.find(x => x.id === sid);
     const label = s ? s.hostname : '#' + sid;
-    document.getElementById('prepare-panel-title').textContent = `Preparing: ${label} (${i + 1}/${selectedIds.length})`;
+    document.getElementById('prepare-panel-title').textContent = `${label} (${i + 1}/${selectedIds.length})`;
 
     try {
-      await API.post(`/api/admin/servers/${sid}/prepare-snapshot`, { delete_all_snapshots: deleteAll });
+      // Always: Revert → [Delete All] → Clean → Prepare → [Snapshot]
+      await API.post(`/api/admin/servers/${sid}/prepare-snapshot`, {
+        delete_all_snapshots: deleteAll,
+        take_snapshot: takeSnapshot,
+      });
       _prepareServerId = sid;
 
       // Poll until done
-      await new Promise((resolve, reject) => {
+      await new Promise((resolve) => {
         const poll = setInterval(async () => {
           try {
             const status = await API.get(`/api/admin/servers/${sid}/prepare-status`);
@@ -644,43 +563,24 @@ async function startBulkPrepare() {
               step.className = 'badge bg-danger';
               body.innerHTML = `<div class="text-center py-2"><i class="bi bi-x-circle text-danger"></i> ${escHtml(label)} failed: ${escHtml(status.error || '')}</div>`;
               clearInterval(poll);
-              resolve(); // Continue to next server
+              resolve();
             } else {
               step.className = 'badge bg-primary';
               body.innerHTML = `<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-primary me-2"></div>${escHtml(status.step_name || 'Working...')}</div>`;
             }
-          } catch { /* polling error, ignore */ }
+          } catch { /* polling error */ }
         }, 3000);
       });
     } catch (e) {
-      showToast(`Failed to start prepare for ${label}: ${e.message}`, 'danger');
+      showToast(`Failed for ${label}: ${e.message}`, 'danger');
     }
   }
 
-  document.getElementById('prepare-panel-title').textContent = `Bulk Prepare Complete`;
+  document.getElementById('prepare-panel-title').textContent = 'Prepare Complete';
   document.getElementById('prepare-panel-step').textContent = `${selectedIds.length} servers`;
   document.getElementById('prepare-panel-step').className = 'badge bg-success';
   document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">All servers processed.</p></div>';
   await loadServers();
-}
-
-async function startPrepare() {
-  const deleteAll = document.getElementById('prep-delete-all').checked;
-  if (deleteAll && !confirm('This will DELETE ALL existing snapshots. Continue?')) return;
-
-  const btn = document.getElementById('btn-prep-start');
-  btn.disabled = true;
-
-  try {
-    await API.post(`/api/admin/servers/${_prepareServerId}/prepare-snapshot`, {
-      delete_all_snapshots: deleteAll,
-    });
-    bootstrap.Modal.getInstance(document.getElementById('prepare-modal')).hide();
-    showPrepareProgress();
-  } catch (e) {
-    showToast('Failed to start: ' + e.message, 'danger');
-    btn.disabled = false;
-  }
 }
 
 function showPrepareProgress() {
@@ -740,71 +640,6 @@ async function pollPrepareStatus() {
   } catch (e) {
     // Polling error — non-fatal
   }
-}
-
-// --- Individual Actions: Revert, Cleanup, Prepare, Snapshot ---
-
-async function revertToRoot(serverId) {
-  const s = _servers.find(x => x.id === serverId);
-  if (!s) return;
-  if (!s.root_snapshot_id) { showToast('No root snapshot to revert to', 'warning'); return; }
-  if (!confirm(`Revert ${s.hostname} to root snapshot?`)) return;
-  try {
-    await API.post(`/api/servers/${serverId}/snapshots/${s.root_snapshot_id}/revert`);
-    showToast(`${s.hostname}: Reverting to root snapshot...`);
-    // Show progress panel
-    _prepareServerId = serverId;
-    const panel = document.getElementById('prepare-panel');
-    panel.style.display = '';
-    document.getElementById('prepare-panel-title').textContent = `Reverting: ${s.hostname}`;
-    document.getElementById('prepare-panel-step').textContent = 'Reverting';
-    document.getElementById('prepare-panel-step').className = 'badge bg-primary';
-    document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-3"><div class="spinner-border text-primary mb-2"></div><p>Reverting to root snapshot...</p></div>';
-    // Poll until VM is back (simple timeout approach)
-    setTimeout(async () => {
-      document.getElementById('prepare-panel-step').textContent = 'Done';
-      document.getElementById('prepare-panel-step').className = 'badge bg-success';
-      document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:2rem"></i><p class="mt-1">Revert complete. VM may take a minute to come up.</p></div>';
-      await loadServers();
-    }, 10000);
-  } catch (e) { showToast('Revert failed: ' + e.message, 'danger'); }
-}
-
-async function startCleanupOnly(serverId) {
-  const s = _servers.find(x => x.id === serverId);
-  if (!s) return;
-  if (!confirm(`Cleanup ${s.hostname}? (Kill processes, clean emulator/jmeter dirs)`)) return;
-  try {
-    await API.post(`/api/admin/servers/${serverId}/cleanup-only`);
-    _prepareServerId = serverId;
-    showPrepareProgress();
-  } catch (e) { showToast('Cleanup failed: ' + e.message, 'danger'); }
-}
-
-async function startPrepareOnly(serverId) {
-  const s = _servers.find(x => x.id === serverId);
-  if (!s) return;
-  if (!confirm(`Prepare ${s.hostname}? (Detect OS, sudo, firewall, Java, /data disk)`)) return;
-  try {
-    await API.post(`/api/admin/servers/${serverId}/prepare-only`);
-    _prepareServerId = serverId;
-    showPrepareProgress();
-  } catch (e) { showToast('Prepare failed: ' + e.message, 'danger'); }
-}
-
-async function takeSnapshotOnly(serverId) {
-  const s = _servers.find(x => x.id === serverId);
-  if (!s) return;
-  const name = prompt(`Snapshot name for ${s.hostname}:`, `root-${s.hostname}-${new Date().toISOString().slice(0,10)}`);
-  if (!name) return;
-  try {
-    const snap = await API.post(`/api/servers/${serverId}/snapshots/take`, {
-      name: name,
-      description: 'Manual snapshot from server admin page',
-    });
-    showToast(`Snapshot taken: ${snap.name} (ID=${snap.id})`);
-    await loadServers();
-  } catch (e) { showToast('Snapshot failed: ' + e.message, 'danger'); }
 }
 
 // --- Subgroup Management ---
