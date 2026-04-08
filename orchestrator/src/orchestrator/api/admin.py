@@ -339,6 +339,91 @@ def cleanup_only(
     return {"status": "started", "server_id": server_id}
 
 
+@router.get("/servers/{server_id}/verify")
+def verify_server(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """SSH into server and verify: sudo, firewall 8080, Java 17, /data mount. Read-only."""
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    os_family = server.os_family.value if server.os_family else "linux"
+
+    from orchestrator.config.credentials import CredentialsStore
+    from orchestrator.infra.remote_executor import create_executor
+    from orchestrator.core.baseline_execution import wait_for_ssh
+    import os, re
+
+    config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))), "config", "orchestrator.yaml")
+    cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+    credentials = CredentialsStore(cred_path)
+    cred = credentials.get_server_credential(server.id, os_family)
+    if not cred:
+        raise HTTPException(status_code=500, detail=f"No credentials for server {server.hostname}")
+
+    checks = []
+
+    # SSH
+    try:
+        wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=30)
+        checks.append({"name": "SSH", "ok": True, "detail": "Reachable"})
+    except Exception as e:
+        checks.append({"name": "SSH", "ok": False, "detail": str(e)})
+        return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+
+    try:
+        executor = create_executor(os_family=os_family, host=server.ip_address,
+                                   username=cred.username, password=cred.password)
+    except Exception as e:
+        checks.append({"name": "SSH Login", "ok": False, "detail": str(e)})
+        return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+
+    try:
+        # Sudo
+        result = executor.execute("sudo -n whoami 2>&1")
+        sudo_ok = "root" in result.stdout
+        checks.append({"name": "Passwordless Sudo", "ok": sudo_ok,
+                        "detail": "Working" if sudo_ok else result.stdout.strip()[:100]})
+
+        # Firewall 8080
+        if os_family == "linux":
+            result = executor.execute("sudo firewall-cmd --list-ports 2>/dev/null || sudo iptables -L INPUT -n 2>/dev/null | grep 8080")
+            fw_ok = "8080" in result.stdout
+        else:
+            result = executor.execute('powershell -Command "Get-NetFirewallRule | Where-Object { $_.LocalPort -eq 8080 } | Select-Object -First 1"')
+            fw_ok = bool(result.stdout.strip())
+        checks.append({"name": "Firewall 8080", "ok": fw_ok,
+                        "detail": "Open" if fw_ok else "Not detected"})
+
+        # Java 17
+        result = executor.execute("java -version 2>&1 | head -1")
+        java_ok = False
+        java_ver = result.stdout.strip() if result.stdout else "Not found"
+        m = re.search(r'"(\d+)', result.stdout or "")
+        if m and int(m.group(1)) >= 17:
+            java_ok = True
+        checks.append({"name": "Java 17+", "ok": java_ok, "detail": java_ver[:80]})
+
+        # /data mounted
+        if os_family == "linux":
+            result = executor.execute("mountpoint -q /data 2>/dev/null && echo MOUNTED || echo NOTMOUNTED")
+            data_ok = "MOUNTED" in result.stdout
+            checks.append({"name": "/data Mounted", "ok": data_ok,
+                            "detail": "Mounted" if data_ok else "Not mounted"})
+        else:
+            checks.append({"name": "/data Mounted", "ok": True, "detail": "N/A (Windows)"})
+
+    except Exception as e:
+        checks.append({"name": "Error", "ok": False, "detail": str(e)})
+    finally:
+        executor.close()
+
+    return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+
+
 @router.post("/servers/{server_id}/delete-all")
 def delete_all_snapshots_and_tests(
     server_id: int,
