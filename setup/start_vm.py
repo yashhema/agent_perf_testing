@@ -7,6 +7,7 @@ the setup scripts.
 Usage:
     python start_vm.py --hostname srv-rocky1
     python start_vm.py --hostname srv-rocky1,srv-rocky2
+    python start_vm.py --hostname srv-rocky1 --dry-run
 """
 
 import argparse
@@ -24,6 +25,10 @@ def main():
     parser = argparse.ArgumentParser(description="Power on VMware VM(s) by hostname")
     parser.add_argument("--hostname", required=True,
                         help="Comma-separated hostnames to power on")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="List VMs that fuzzy-match across vSphere labs and exit "
+                             "without powering on (useful when vCenter stores FQDN "
+                             "but you only know the short name, or vice versa).")
     args = parser.parse_args()
 
     from orchestrator.models.database import SessionLocal, init_db
@@ -69,6 +74,44 @@ def main():
         return p
 
     rc = 0
+
+    # Dry-run mode: fuzzy-match across all vSphere VMs, print, exit
+    if args.dry_run:
+        from pyVmomi import vim
+        vsphere_labs = [l for l in session.query(LabORM).all()
+                        if l.hypervisor_type.value == "vsphere"]
+        wanted = [h.lower() for h in requested]
+        any_match = False
+        for lab in vsphere_labs:
+            try:
+                provider = get_provider(lab)
+            except Exception as e:
+                print(f"[WARN] Could not connect to lab={lab.name}: {e}")
+                continue
+            content = provider._content
+            container = content.viewManager.CreateContainerView(
+                content.rootFolder, [vim.VirtualMachine], True
+            )
+            try:
+                for vm in container.view:
+                    vm_name = vm.name
+                    vm_short = vm_name.split(".", 1)[0].lower()
+                    for w in wanted:
+                        w_short = w.split(".", 1)[0]
+                        if (vm_name.lower() == w
+                                or vm_short == w
+                                or vm_short == w_short):
+                            state = vm.runtime.powerState
+                            print(f"  [MATCH] input='{w}'  vm='{vm_name}'  "
+                                  f"lab={lab.name}  power={state}")
+                            any_match = True
+                            break
+            finally:
+                container.Destroy()
+        if not any_match:
+            print("No matching VMs found across vSphere labs.")
+            sys.exit(1)
+        sys.exit(0)
 
     # Power on DB-matched servers
     for name, ref, lab in matched:
