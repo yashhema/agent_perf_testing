@@ -55,6 +55,41 @@ class EmulatorConfig:
 
 
 @dataclass
+class WindowsConfig:
+    """Windows-specific paths. data_root is the drive/dir where emulator and
+    JMeter live (the data disk). Subdir names are derived from it."""
+    data_root: str = "D:\\"
+
+    def _join(self, *parts: str) -> str:
+        root = self.data_root.rstrip("\\").rstrip("/")
+        return "\\".join([root, *parts])
+
+    @property
+    def emulator_dir(self) -> str:
+        return self._join("emulator")
+
+    @property
+    def emulator_output_dir(self) -> str:
+        return self._join("emulator", "output")
+
+    @property
+    def emulator_stats_dir(self) -> str:
+        return self._join("emulator", "stats")
+
+    @property
+    def jmeter_dir(self) -> str:
+        return self._join("jmeter")
+
+    @property
+    def jmeter_pkg_dir(self) -> str:
+        return self._join("jmeter-pkg")
+
+    @property
+    def emulator_pkg_dir(self) -> str:
+        return self._join("emulator-pkg")
+
+
+@dataclass
 class DatabaseConfig:
     """Database configuration supporting both PostgreSQL and SQL Server.
 
@@ -75,6 +110,7 @@ class AppConfig:
     stats: StatsConfig = field(default_factory=StatsConfig)
     barrier: BarrierConfig = field(default_factory=BarrierConfig)
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
+    windows: WindowsConfig = field(default_factory=WindowsConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     credentials_path: str = "config/credentials.json"
     artifacts_dir: str = "artifacts"
@@ -120,6 +156,7 @@ def load_config(config_path: str) -> AppConfig:
         stats=_build_dataclass(StatsConfig, raw.get("stats")),
         barrier=_build_dataclass(BarrierConfig, raw.get("barrier")),
         emulator=_build_dataclass(EmulatorConfig, raw.get("emulator")),
+        windows=_build_dataclass(WindowsConfig, raw.get("windows")),
         database=_build_dataclass(DatabaseConfig, raw.get("database")),
         credentials_path=raw.get("credentials_path", "config/credentials.json"),
         artifacts_dir=raw.get("artifacts_dir", "artifacts"),

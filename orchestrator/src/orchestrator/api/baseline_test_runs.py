@@ -1107,11 +1107,13 @@ def retake_snapshot(
     )
     try:
         if server.os_family.value == "windows":
+            from orchestrator.app import app_config
+            wc = app_config.windows
             executor.execute('powershell -Command "Stop-Process -Name *emulator* -Force -ErrorAction SilentlyContinue"')
             executor.execute(
                 'powershell -Command "'
-                "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue 'C:\\emulator\\output\\*';"
-                "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue 'C:\\emulator\\stats\\*'"
+                f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{wc.emulator_output_dir}\\*';"
+                f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{wc.emulator_stats_dir}\\*'"
                 '"'
             )
         else:

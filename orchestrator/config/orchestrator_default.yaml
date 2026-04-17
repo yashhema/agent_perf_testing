@@ -38,6 +38,12 @@ barrier:
 emulator:
   emulator_api_port: 8080
 
+# Windows-specific paths. data_root is the drive/dir on Windows targets where
+# emulator + JMeter live (the data disk). Subdirs (emulator, emulator\output,
+# emulator\stats, jmeter, jmeter-pkg, emulator-pkg) are derived from this.
+windows:
+  data_root: "D:\\"
+
 # Database: supports both PostgreSQL and SQL Server
 # PostgreSQL:           postgresql://user:pass@host:5432/dbname
 # SQL Server:           mssql+pyodbc://user:pass@host/dbname?driver=ODBC+Driver+17+for+SQL+Server

@@ -500,14 +500,27 @@ def verify_server(
             java_ok = True
         checks.append({"name": "Java 17+", "ok": java_ok, "detail": java_ver[:80]})
 
-        # /data mounted
+        # Data disk
         if os_family == "linux":
             result = executor.execute("mountpoint -q /data 2>/dev/null && echo MOUNTED || echo NOTMOUNTED")
             data_ok = "MOUNTED" in result.stdout
             checks.append({"name": "/data Mounted", "ok": data_ok,
                             "detail": "Mounted" if data_ok else "Not mounted"})
         else:
-            checks.append({"name": "/data Mounted", "ok": True, "detail": "N/A (Windows)"})
+            from orchestrator.app import app_config
+            wc = app_config.windows
+            for path, label in [
+                (wc.data_root, f"{wc.data_root} exists"),
+                (wc.emulator_output_dir, f"{wc.emulator_output_dir}"),
+                (wc.emulator_stats_dir, f"{wc.emulator_stats_dir}"),
+                (wc.jmeter_dir, f"{wc.jmeter_dir}"),
+            ]:
+                result = executor.execute(
+                    f'powershell -Command "if (Test-Path \'{path}\') {{\'YES\'}} else {{\'NO\'}}"'
+                )
+                ok = "YES" in (result.stdout or "")
+                checks.append({"name": label, "ok": ok,
+                               "detail": "Present" if ok else "Missing"})
 
     except Exception as e:
         checks.append({"name": "Error", "ok": False, "detail": str(e)})
@@ -1055,10 +1068,12 @@ def _install_prereqs_inline(executor, os_family):
 def _cleanup_server_inline(executor, os_family, role):
     """Kill processes and clean emulator/jmeter directories."""
     if os_family == "windows":
+        from orchestrator.app import app_config
+        wc = app_config.windows
         executor.execute('powershell -Command "Stop-Process -Name *emulator* -Force -ErrorAction SilentlyContinue"')
         executor.execute('powershell -Command "Stop-Process -Name *jmeter* -Force -ErrorAction SilentlyContinue"')
-        executor.execute('powershell -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \'C:\\emulator\\output\\*\'"')
-        executor.execute('powershell -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \'C:\\emulator\\stats\\*\'"')
+        executor.execute(f'powershell -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \'{wc.emulator_output_dir}\\*\'"')
+        executor.execute(f'powershell -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \'{wc.emulator_stats_dir}\\*\'"')
         return
 
     # Linux: kill processes
@@ -1085,6 +1100,20 @@ def _cleanup_server_inline(executor, os_family, role):
 
 def _setup_data_disk_inline(executor, os_family, ssh_user, disk="/dev/sdc", mount="/data"):
     if os_family == "windows":
+        from orchestrator.app import app_config
+        wc = app_config.windows
+        # Verify data root (e.g. D:\) exists — do NOT format, assume pre-provisioned.
+        result = executor.execute(
+            f'powershell -Command "if (Test-Path \'{wc.data_root}\') {{\'YES\'}} else {{\'NO\'}}"'
+        )
+        if "YES" not in (result.stdout or ""):
+            raise RuntimeError(f"Windows data_root '{wc.data_root}' not found on target")
+        # Create required subdirs under data_root
+        for d in [wc.emulator_dir, wc.emulator_output_dir, wc.emulator_stats_dir,
+                  wc.jmeter_dir, wc.jmeter_pkg_dir, wc.emulator_pkg_dir]:
+            executor.execute(
+                f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{d}\' | Out-Null"'
+            )
         return
     # Check disk exists
     result = executor.execute(f"lsblk {disk} 2>&1 | head -2")
