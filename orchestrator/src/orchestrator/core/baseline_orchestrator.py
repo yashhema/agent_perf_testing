@@ -299,7 +299,9 @@ class BaselineOrchestrator:
     def _check_dirty_snapshot(self, executor, server: ServerORM, snapshot_name: str) -> None:
         """Check for pre-existing artifacts after snapshot revert. Raises if dirty."""
         if server.os_family.value == "windows":
-            dirs_to_check = [r"C:\emulator\output", r"C:\emulator\stats"]
+            from orchestrator.app import app_config
+            wc = app_config.windows
+            dirs_to_check = [wc.emulator_output_dir, wc.emulator_stats_dir]
             proc_cmd = 'powershell -Command "Get-Process -Name *emulator* -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { $_.Id }"'
         else:
             dirs_to_check = ["/data/emulator/output", "/data/emulator/stats"]
