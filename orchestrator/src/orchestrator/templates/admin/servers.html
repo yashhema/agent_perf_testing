@@ -128,12 +128,12 @@
             <input type="text" class="form-control" id="srv-os-minor" placeholder="3">
           </div>
           <div class="col-md-4">
-            <label class="form-label">Lab ID *</label>
-            <input type="number" class="form-control" id="srv-lab-id" required>
+            <label class="form-label">Lab *</label>
+            <select class="form-select" id="srv-lab-id" required></select>
           </div>
           <div class="col-md-4">
-            <label class="form-label">Hardware Profile ID *</label>
-            <input type="number" class="form-control" id="srv-hw-profile" required>
+            <label class="form-label">Hardware Profile *</label>
+            <select class="form-select" id="srv-hw-profile" required></select>
           </div>
           <div class="col-md-4">
             <label class="form-label">Infra Type *</label>
@@ -144,8 +144,16 @@
             </select>
           </div>
           <div class="col-12">
-            <label class="form-label">Infra Ref (JSON) *</label>
-            <textarea class="form-control" id="srv-infra-ref" rows="2" placeholder='{"datacenter":"DC1","vm_name":"target-01"}'></textarea>
+            <label class="form-label d-flex align-items-center justify-content-between">
+              <span>Infra Ref (JSON) *</span>
+              <button type="button" class="btn btn-sm btn-outline-primary"
+                      id="srv-infra-populate-btn" onclick="populateInfraRef()">
+                <i class="bi bi-cloud-download"></i> Populate from hypervisor
+              </button>
+            </label>
+            <textarea class="form-control" id="srv-infra-ref" rows="2"
+                      placeholder='Click "Populate from hypervisor" after entering Hostname + Lab + Infra Type, or enter JSON manually.'></textarea>
+            <small class="form-text text-muted" id="srv-infra-ref-hint"></small>
           </div>
           <div class="col-md-4">
             <label class="form-label">DB Type</label>
@@ -395,17 +403,63 @@ function renderLoadgenServers(loadgens) {
 
 // --- Create / Edit ---
 
-function showCreateServer() {
+async function loadServerModalDropdowns(selectedLabId, selectedHwId) {
+  try {
+    const [labs, hws] = await Promise.all([
+      API.get('/api/admin/labs'),
+      API.get('/api/admin/hardware-profiles'),
+    ]);
+    const labSel = document.getElementById('srv-lab-id');
+    labSel.innerHTML = '<option value="">-- select lab --</option>' +
+      labs.map(l => `<option value="${l.id}">${l.name} (${l.hypervisor_type})</option>`).join('');
+    if (selectedLabId != null) labSel.value = selectedLabId;
+
+    const hwSel = document.getElementById('srv-hw-profile');
+    hwSel.innerHTML = '<option value="">-- select profile --</option>' +
+      hws.map(h => `<option value="${h.id}">${h.name}</option>`).join('');
+    if (selectedHwId != null) hwSel.value = selectedHwId;
+  } catch (e) { showToast('Failed to load labs/profiles: ' + e.message, 'danger'); }
+}
+
+async function showCreateServer() {
   document.getElementById('server-modal-title').textContent = 'Create Server';
   document.getElementById('srv-edit-id').value = '';
   ['srv-hostname','srv-ip','srv-os-vendor','srv-os-major','srv-os-minor',
-   'srv-lab-id','srv-hw-profile','srv-infra-ref','srv-db-port','srv-db-name',
+   'srv-infra-ref','srv-db-port','srv-db-name',
    'srv-db-user','srv-db-pass'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('srv-role').value = 'target';
   document.getElementById('srv-os-family').value = 'linux';
   document.getElementById('srv-infra-type').value = 'vsphere_vm';
   document.getElementById('srv-db-type').value = '';
+  document.getElementById('srv-infra-ref-hint').textContent = '';
+  await loadServerModalDropdowns(null, null);
   new bootstrap.Modal(document.getElementById('server-modal')).show();
+}
+
+async function populateInfraRef() {
+  const hostname = document.getElementById('srv-hostname').value.trim();
+  const labId = document.getElementById('srv-lab-id').value;
+  const infraType = document.getElementById('srv-infra-type').value;
+  const hint = document.getElementById('srv-infra-ref-hint');
+  const btn = document.getElementById('srv-infra-populate-btn');
+  if (!hostname) { showToast('Enter Hostname first', 'warning'); return; }
+  if (!labId) { showToast('Select a Lab first', 'warning'); return; }
+  btn.disabled = true;
+  hint.textContent = 'Looking up on hypervisor...';
+  try {
+    const res = await API.post('/api/admin/servers/lookup-infra-ref', {
+      lab_id: parseInt(labId), infra_type: infraType, hostname,
+    });
+    document.getElementById('srv-infra-ref').value =
+      JSON.stringify(res.server_infra_ref, null, 2);
+    hint.textContent = `Matched via ${res.matched_via}, power=${res.vm_power_state}`;
+    showToast('Infra ref populated', 'success');
+  } catch (e) {
+    hint.textContent = '';
+    showToast('Lookup failed: ' + e.message, 'danger');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function showEditServer(id) {
@@ -420,9 +474,9 @@ async function showEditServer(id) {
     document.getElementById('srv-os-vendor').value = s.os_vendor_family || '';
     document.getElementById('srv-os-major').value = s.os_major_ver || '';
     document.getElementById('srv-os-minor').value = s.os_minor_ver || '';
-    document.getElementById('srv-lab-id').value = s.lab_id;
-    document.getElementById('srv-hw-profile').value = s.hardware_profile_id;
+    await loadServerModalDropdowns(s.lab_id, s.hardware_profile_id);
     document.getElementById('srv-infra-type').value = s.server_infra_type;
+    document.getElementById('srv-infra-ref-hint').textContent = '';
     document.getElementById('srv-infra-ref').value = JSON.stringify(s.server_infra_ref, null, 2);
     document.getElementById('srv-db-type').value = s.db_type || '';
     document.getElementById('srv-db-port').value = s.db_port || '';
@@ -435,6 +489,10 @@ async function showEditServer(id) {
 
 async function saveServer() {
   const editId = document.getElementById('srv-edit-id').value;
+  const labVal = document.getElementById('srv-lab-id').value;
+  const hwVal = document.getElementById('srv-hw-profile').value;
+  if (!labVal) { showToast('Select a Lab', 'warning'); return; }
+  if (!hwVal) { showToast('Select a Hardware Profile', 'warning'); return; }
   let infraRef;
   try {
     infraRef = JSON.parse(document.getElementById('srv-infra-ref').value);

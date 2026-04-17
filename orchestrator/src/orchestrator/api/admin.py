@@ -243,6 +243,99 @@ def delete_server(server_id: int, session: Session = Depends(get_session)):
 
 
 # ---------------------------------------------------------------------------
+# Server Infra Ref Lookup — populate server_infra_ref from hypervisor
+# ---------------------------------------------------------------------------
+
+class LookupInfraRefRequest(BaseModel):
+    lab_id: int
+    infra_type: str  # "vsphere_vm", "proxmox_vm", "vultr_instance"
+    hostname: str
+
+
+@router.post("/servers/lookup-infra-ref")
+def lookup_infra_ref(data: LookupInfraRefRequest, session: Session = Depends(get_session)):
+    """Look up a VM on the hypervisor by hostname and return its server_infra_ref.
+
+    For vSphere, matches on vm.name / config.name / guest.hostName with exact
+    or short-name tier (never substring — would be unsafe for an identity lookup).
+    Returns 404 if no match, 409 if multiple match.
+    """
+    import os
+    from orchestrator.config.settings import load_config
+    from orchestrator.config.credentials import CredentialsStore
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+
+    lab = session.get(LabORM, data.lab_id)
+    if not lab:
+        raise HTTPException(status_code=404, detail="Lab not found")
+
+    config_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))),
+        "config", "orchestrator.yaml")
+    cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+    credentials = CredentialsStore(cred_path)
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=hyp_cred,
+    )
+
+    if lab.hypervisor_type.value == "vsphere":
+        from pyVmomi import vim
+        content = provider._content
+        container = content.viewManager.CreateContainerView(
+            content.rootFolder, [vim.VirtualMachine], True
+        )
+        w = data.hostname.lower()
+        w_short = w.split(".", 1)[0]
+        hits = []
+        try:
+            for vm in container.view:
+                candidates = [("name", vm.name or "")]
+                if vm.config and vm.config.name:
+                    candidates.append(("config.name", vm.config.name))
+                if vm.guest and vm.guest.hostName:
+                    candidates.append(("guest.hostName", vm.guest.hostName))
+                for field, val in candidates:
+                    v_lower = val.lower()
+                    if not v_lower:
+                        continue
+                    v_short = v_lower.split(".", 1)[0]
+                    if v_lower == w or v_short == w or v_short == w_short:
+                        hits.append((vm, field))
+                        break
+        finally:
+            container.Destroy()
+
+        if not hits:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No VM found matching '{data.hostname}' in lab {lab.name}")
+        if len(hits) > 1:
+            detail = [{"vm_name": vm.name, "matched_via": field} for vm, field in hits]
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "Multiple VMs match — disambiguate",
+                        "matches": detail})
+        vm, matched_via = hits[0]
+        return {
+            "server_infra_ref": {"datacenter": "", "vm_name": vm.name},
+            "matched_via": matched_via,
+            "vm_power_state": str(vm.runtime.powerState),
+        }
+
+    # Proxmox / Vultr: basic name match via list_snapshots-like APIs is not
+    # exposed; return 501 so UI can tell the user to fill manually for now.
+    raise HTTPException(
+        status_code=501,
+        detail=f"Auto-populate not implemented for hypervisor '{lab.hypervisor_type.value}'. "
+               f"Please enter server_infra_ref manually.")
+
+
+# ---------------------------------------------------------------------------
 # Server Prepare & Snapshot — full prep flow with optional cleanup
 # ---------------------------------------------------------------------------
 
