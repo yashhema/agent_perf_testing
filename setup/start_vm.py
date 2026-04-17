@@ -23,12 +23,16 @@ if ORCH_SRC not in sys.path:
 
 def main():
     parser = argparse.ArgumentParser(description="Power on VMware VM(s) by hostname")
-    parser.add_argument("--hostname", required=True,
-                        help="Comma-separated hostnames to power on")
+    parser.add_argument("--hostname", default=None,
+                        help="Comma-separated hostnames to power on "
+                             "(not required when --list-all is used)")
     parser.add_argument("--dry-run", action="store_true",
                         help="List VMs that fuzzy-match across vSphere labs and exit "
-                             "without powering on (useful when vCenter stores FQDN "
-                             "but you only know the short name, or vice versa).")
+                             "without powering on (exact, short/FQDN, and substring).")
+    parser.add_argument("--list-all", action="store_true",
+                        help="List every VM visible in each vSphere lab (with power "
+                             "state) and exit. Ignores --hostname matching. Useful to "
+                             "check service-account visibility and naming conventions.")
     args = parser.parse_args()
 
     from orchestrator.models.database import SessionLocal, init_db
@@ -45,7 +49,9 @@ def main():
     credentials = CredentialsStore(cred_path)
     session = SessionLocal()
 
-    requested = [h.strip() for h in args.hostname.split(",") if h.strip()]
+    if not args.hostname and not args.list_all:
+        parser.error("--hostname is required unless --list-all is used")
+    requested = [h.strip() for h in (args.hostname or "").split(",") if h.strip()]
     all_servers = session.query(ServerORM).all()
     by_host = {s.hostname.lower(): s for s in all_servers}
 
@@ -75,6 +81,31 @@ def main():
 
     rc = 0
 
+    # --list-all: dump every VM visible in each vSphere lab and exit
+    if args.list_all:
+        from pyVmomi import vim
+        vsphere_labs = [l for l in session.query(LabORM).all()
+                        if l.hypervisor_type.value == "vsphere"]
+        for lab in vsphere_labs:
+            print(f"\n=== Lab: {lab.name} ({lab.hypervisor_manager_url}) ===")
+            try:
+                provider = get_provider(lab)
+            except Exception as e:
+                print(f"  [WARN] Could not connect: {e}")
+                continue
+            content = provider._content
+            container = content.viewManager.CreateContainerView(
+                content.rootFolder, [vim.VirtualMachine], True
+            )
+            try:
+                vms = sorted(container.view, key=lambda v: v.name.lower())
+                print(f"  {len(vms)} VM(s) visible to service account:")
+                for vm in vms:
+                    print(f"    {vm.name}  [power={vm.runtime.powerState}]")
+            finally:
+                container.Destroy()
+        sys.exit(0)
+
     # Dry-run mode: fuzzy-match across all vSphere VMs, print, exit
     if args.dry_run:
         from pyVmomi import vim
@@ -95,17 +126,23 @@ def main():
             try:
                 for vm in container.view:
                     vm_name = vm.name
-                    vm_short = vm_name.split(".", 1)[0].lower()
+                    vm_lower = vm_name.lower()
+                    vm_short = vm_lower.split(".", 1)[0]
                     for w in wanted:
                         w_short = w.split(".", 1)[0]
-                        if (vm_name.lower() == w
-                                or vm_short == w
-                                or vm_short == w_short):
-                            state = vm.runtime.powerState
-                            print(f"  [MATCH] input='{w}'  vm='{vm_name}'  "
-                                  f"lab={lab.name}  power={state}")
-                            any_match = True
-                            break
+                        if vm_lower == w:
+                            tier = "exact"
+                        elif vm_short == w or vm_short == w_short:
+                            tier = "short-name"
+                        elif w in vm_lower or w_short in vm_short:
+                            tier = "substring"
+                        else:
+                            continue
+                        state = vm.runtime.powerState
+                        print(f"  [MATCH/{tier}] input='{w}'  vm='{vm_name}'  "
+                              f"lab={lab.name}  power={state}")
+                        any_match = True
+                        break
             finally:
                 container.Destroy()
         if not any_match:
