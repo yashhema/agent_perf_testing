@@ -40,36 +40,71 @@ def main():
     credentials = CredentialsStore(cred_path)
     session = SessionLocal()
 
-    hostnames = {h.strip().lower() for h in args.hostname.split(",")}
-    servers = [s for s in session.query(ServerORM).all()
-               if s.hostname.lower() in hostnames]
-    if not servers:
-        print(f"No servers matching: {args.hostname}")
-        sys.exit(1)
+    requested = [h.strip() for h in args.hostname.split(",") if h.strip()]
+    all_servers = session.query(ServerORM).all()
+    by_host = {s.hostname.lower(): s for s in all_servers}
 
-    missing = hostnames - {s.hostname.lower() for s in servers}
-    if missing:
-        print(f"[WARN] Not found: {', '.join(missing)}")
+    matched = []    # list of (name, server_ref, lab)
+    unmatched = []  # list of hostname strings for fallback lookup
+    for h in requested:
+        s = by_host.get(h.lower())
+        if s:
+            matched.append((s.hostname, s.server_infra_ref, session.get(LabORM, s.lab_id)))
+        else:
+            unmatched.append(h)
 
-    lab = session.get(LabORM, servers[0].lab_id)
-    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
-    provider = create_hypervisor_provider(
-        hypervisor_type=lab.hypervisor_type.value,
-        url=lab.hypervisor_manager_url,
-        port=lab.hypervisor_manager_port,
-        credential=hyp_cred,
-    )
+    # Build a provider cache keyed by lab.id (avoid reconnecting per VM)
+    provider_cache = {}
+    def get_provider(lab):
+        if lab.id in provider_cache:
+            return provider_cache[lab.id]
+        hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+        p = create_hypervisor_provider(
+            hypervisor_type=lab.hypervisor_type.value,
+            url=lab.hypervisor_manager_url,
+            port=lab.hypervisor_manager_port,
+            credential=hyp_cred,
+        )
+        provider_cache[lab.id] = p
+        return p
 
-    print(f"Lab: {lab.name} ({lab.hypervisor_type.value})")
     rc = 0
-    for s in servers:
+
+    # Power on DB-matched servers
+    for name, ref, lab in matched:
         try:
-            print(f"Powering on {s.hostname} ({s.ip_address})...")
-            provider.power_on(s.server_infra_ref)
-            print(f"  [OK] {s.hostname}")
+            print(f"Powering on {name} [lab={lab.name}]...")
+            get_provider(lab).power_on(ref)
+            print(f"  [OK] {name}")
         except Exception as e:
-            print(f"  [ERROR] {s.hostname}: {e}")
+            print(f"  [ERROR] {name}: {e}")
             rc = 1
+
+    # Fallback: look up by vm_name across vSphere labs
+    if unmatched:
+        vsphere_labs = [l for l in session.query(LabORM).all()
+                        if l.hypervisor_type.value == "vsphere"]
+        for h in unmatched:
+            print(f"Hostname '{h}' not in DB — searching vSphere labs by VM name...")
+            found = False
+            for lab in vsphere_labs:
+                try:
+                    provider = get_provider(lab)
+                    provider.power_on({"vm_name": h})
+                    print(f"  [OK] {h} (found in lab={lab.name})")
+                    found = True
+                    break
+                except ValueError:
+                    continue  # not in this lab, try next
+                except Exception as e:
+                    print(f"  [ERROR] {h} in lab={lab.name}: {e}")
+                    found = True  # don't keep trying if provider errored
+                    rc = 1
+                    break
+            if not found:
+                print(f"  [ERROR] {h}: not found in any vSphere lab")
+                rc = 1
+
     sys.exit(rc)
 
 
