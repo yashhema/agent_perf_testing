@@ -491,13 +491,18 @@ def verify_server(
         checks.append({"name": "Firewall 8080", "ok": fw_ok,
                         "detail": "Open" if fw_ok else "Not detected"})
 
-        # Java 17
-        result = executor.execute("java -version 2>&1 | head -1")
-        java_ok = False
-        java_ver = result.stdout.strip() if result.stdout else "Not found"
-        m = re.search(r'"(\d+)', result.stdout or "")
-        if m and int(m.group(1)) >= 17:
-            java_ok = True
+        # Java 17 — use --version (Java 9+, stdout) on Windows; -version on Linux for head -1
+        if os_family == "windows":
+            result = executor.execute(
+                'powershell -Command "try { java --version 2>&1 | Out-String } catch { \'NOTFOUND\' }"'
+            )
+            out = (result.stdout or "") + (result.stderr or "")
+        else:
+            result = executor.execute("java -version 2>&1 | head -1")
+            out = result.stdout or ""
+        java_ver = out.strip().splitlines()[0] if out.strip() else "Not found"
+        m = re.search(r'(?:openjdk|java)\s+(?:version\s+")?(\d+)', out)
+        java_ok = bool(m and int(m.group(1)) >= 17)
         checks.append({"name": "Java 17+", "ok": java_ok, "detail": java_ver[:80]})
 
         # Data disk
@@ -1042,14 +1047,27 @@ def _open_firewall_inline(executor, os_family, port=8080):
 
 def _install_prereqs_inline(executor, os_family):
     import re
+    # Regex matches both legacy (`java -version` -> 'openjdk version "17.0.18"')
+    # and modern (`java --version` -> 'openjdk 17.0.18 ...') output forms.
+    ver_re = re.compile(r'(?:openjdk|java)\s+(?:version\s+")?(\d+)')
+
     if os_family == "windows":
-        # Check Java 17 on Windows
-        result = executor.execute('powershell -Command "try { java -version 2>&1 | Out-String } catch { Write-Host NOTFOUND }"')
-        if result.stdout and "NOTFOUND" not in result.stdout:
-            m = re.search(r'"(1[7-9]|[2-9]\d)', result.stdout)
-            if m:
-                return  # Java 17+ already installed
-        logger.warning("Java 17 not found on Windows — manual install may be needed")
+        # `java --version` writes to stdout and is supported on Java 9+ (incl.
+        # Microsoft OpenJDK 17). `-version` writes to stderr and gets mangled
+        # by PowerShell's native-command error stream handling.
+        result = executor.execute(
+            'powershell -Command "try { java --version 2>&1 | Out-String } catch { \'NOTFOUND\' }"'
+        )
+        out = (result.stdout or "") + (result.stderr or "")
+        if "NOTFOUND" not in out:
+            m = ver_re.search(out)
+            if m and int(m.group(1)) >= 17:
+                logger.info("Java %s+ detected on Windows target (prepare: skipping install)",
+                            m.group(1))
+                return  # check-only on Windows; install is manual
+        logger.warning("Java 17 not detected on Windows target — run "
+                       "setup/install_jdk_windows.ps1 manually. Output: %s",
+                       out.strip()[:200])
         return
     # Linux: install Java 17
     result = executor.execute("java -version 2>&1 | head -1")

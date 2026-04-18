@@ -679,34 +679,38 @@ class BaselineOrchestrator:
         if os_family == "windows":
             # Windows: check Java 17+ and firewall rule
 
-            # 1. Java 17+
+            # 1. Java 17+ — prefer `java --version` (Java 9+, stdout, Microsoft
+            # OpenJDK 17 supported). `-version` writes to stderr and is mangled
+            # by PowerShell's native-command error handling.
             try:
                 java_result = executor.execute(
-                    'powershell -Command "try { $v = & java -version 2>&1 | Out-String; Write-Host $v.Trim() } '
-                    'catch { Write-Host NOTFOUND }"'
+                    'powershell -Command "try { java --version 2>&1 | Out-String } '
+                    'catch { \'NOTFOUND\' }"'
                 )
-                java_out = java_result.stdout.strip()
+                java_out = ((java_result.stdout or "") + (java_result.stderr or "")).strip()
+                import re
+                ver_re = re.compile(r'(?:openjdk|java)\s+(?:version\s+")?(\d+)')
                 if java_result.success and java_out and "NOTFOUND" not in java_out:
-                    import re
-                    m = re.search(r'"(1[7-9]|[2-9]\d)', java_out)
-                    if m:
+                    m = ver_re.search(java_out)
+                    if m and int(m.group(1)) >= 17:
                         results.append({"target": label, "check": "java_version", "status": "pass",
-                                        "detail": f"Java 17+ ({java_out.splitlines()[0]})"})
+                                        "detail": f"Java {m.group(1)}+ ({java_out.splitlines()[0]})"})
                     else:
                         # Check standard install paths
                         path_result = executor.execute(
                             'powershell -Command "'
                             "$found = Get-Item 'C:\\Program Files\\Microsoft\\jdk-17*\\bin\\java.exe' "
                             "-ErrorAction SilentlyContinue | Select-Object -First 1; "
-                            'if ($found) { & $found.FullName -version 2>&1 | Out-String | Write-Host } '
+                            'if ($found) { & $found.FullName --version 2>&1 | Out-String | Write-Host } '
                             'else { Write-Host NOTFOUND }"'
                         )
-                        if path_result.success and "NOTFOUND" not in path_result.stdout:
+                        path_out = (path_result.stdout or "")
+                        if path_result.success and "NOTFOUND" not in path_out:
                             results.append({"target": label, "check": "java_version", "status": "warn",
-                                            "detail": f"Java 17 installed but not default in PATH ({java_out.splitlines()[0]})"})
+                                            "detail": f"Java 17 installed but not default in PATH ({java_out.splitlines()[0] if java_out else ''})"})
                         else:
                             results.append({"target": label, "check": "java_version", "status": "fail",
-                                            "detail": f"Java found but not 17+ ({java_out.splitlines()[0]})"})
+                                            "detail": f"Java found but not 17+ ({java_out.splitlines()[0] if java_out else ''})"})
                 else:
                     results.append({"target": label, "check": "java_version", "status": "fail",
                                     "detail": "Java not installed"})
