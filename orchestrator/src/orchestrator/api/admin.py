@@ -489,11 +489,13 @@ def verify_server(
                 "sudo iptables -L INPUT -n 2>/dev/null | grep 8080"
             )
             return "8080" in (r.stdout or ""), (r.stdout or "").strip()[:120]
-        # Our _open_firewall_inline creates a rule with DisplayName 'Emulator 8080'.
-        # Primary check: match by that display name (most reliable).
-        # Fallback: scan port filters + associated rules (avoid $matches — automatic var).
+        # Windows: pass if firewall is disabled OR a matching rule exists.
+        # Disabled firewall = port is reachable regardless of rules, so no fix needed.
         r = executor.execute(
             'powershell -Command "'
+            "$enabled = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue "
+            "| Where-Object { $_.Enabled -eq $true }); "
+            "if (-not $enabled) { 'YES firewall-off'; exit }; "
             "$primary = Get-NetFirewallRule -DisplayName 'Emulator 8080' -ErrorAction SilentlyContinue "
             "| Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }; "
             "if ($primary) { 'YES primary'; exit }; "
@@ -526,7 +528,13 @@ def verify_server(
         suffix = ""
         if "firewall_8080" in fixes_applied:
             suffix = " (auto-fixed)" if fw_ok else " (auto-fix attempted, still not detected)"
-        detail_text = ("Open" if fw_ok else f"Not detected [{fw_detail}]") + suffix
+        if fw_ok:
+            if "firewall-off" in fw_detail:
+                detail_text = "Firewall disabled (port reachable, no rule needed)" + suffix
+            else:
+                detail_text = "Open" + suffix
+        else:
+            detail_text = f"Not detected [{fw_detail}]" + suffix
         checks.append({"name": "Firewall 8080", "ok": fw_ok, "detail": detail_text})
 
         # Java 17 — use --version (Java 9+, stdout) on Windows; -version on Linux for head -1
@@ -1099,6 +1107,18 @@ def _fix_sudo_inline(executor, password, sudo_user, os_family):
 
 def _open_firewall_inline(executor, os_family, port=8080):
     if os_family == "windows":
+        # Skip rule creation if firewall is disabled on every profile — port is
+        # already reachable, rule would be dead weight (and might fail without
+        # admin rights, hiding the real state).
+        check = executor.execute(
+            'powershell -Command "'
+            "$enabled = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue "
+            "| Where-Object { $_.Enabled -eq $true }); "
+            "if ($enabled) { 'ON' } else { 'OFF' }\""
+        )
+        if "OFF" in (check.stdout or ""):
+            logger.info("Windows firewall disabled on all profiles — skipping rule creation")
+            return
         executor.execute(
             f'powershell -Command "New-NetFirewallRule -DisplayName \'Emulator {port}\' '
             f'-Direction Inbound -Port {port} -Protocol TCP -Action Allow -ErrorAction SilentlyContinue"'
