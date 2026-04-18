@@ -435,14 +435,19 @@ def cleanup_only(
 @router.get("/servers/{server_id}/verify")
 def verify_server(
     server_id: int,
+    auto_fix: bool = False,
     session: Session = Depends(get_session),
 ):
-    """SSH into server and verify: sudo, firewall 8080, Java 17, /data mount. Read-only."""
+    """Connect to server and verify: connectivity, (Linux) sudo, firewall 8080,
+    Java 17, data disk. Read-only unless auto_fix=true, in which case safe
+    idempotent fixes (firewall rule, Windows data dirs) are applied before
+    re-checking."""
     server = session.get(ServerORM, server_id)
     if not server:
         raise HTTPException(status_code=404, detail="Server not found")
 
     os_family = server.os_family.value if server.os_family else "linux"
+    conn_label = "WinRM" if os_family == "windows" else "SSH"
 
     from orchestrator.config.credentials import CredentialsStore
     from orchestrator.infra.remote_executor import create_executor
@@ -458,38 +463,58 @@ def verify_server(
         raise HTTPException(status_code=500, detail=f"No credentials for server {server.hostname}")
 
     checks = []
+    fixes_applied = []
 
-    # SSH
+    # Connectivity
     try:
         wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=30)
-        checks.append({"name": "SSH", "ok": True, "detail": "Reachable"})
+        checks.append({"name": f"Connectivity ({conn_label})", "ok": True, "detail": "Reachable"})
     except Exception as e:
-        checks.append({"name": "SSH", "ok": False, "detail": str(e)})
-        return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+        checks.append({"name": f"Connectivity ({conn_label})", "ok": False, "detail": str(e)})
+        return {"server_id": server_id, "hostname": server.hostname, "checks": checks,
+                "fixes_applied": fixes_applied}
 
     try:
         executor = create_executor(os_family=os_family, host=server.ip_address,
                                    username=cred.username, password=cred.password)
     except Exception as e:
-        checks.append({"name": "SSH Login", "ok": False, "detail": str(e)})
-        return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+        checks.append({"name": f"Login ({conn_label})", "ok": False, "detail": str(e)})
+        return {"server_id": server_id, "hostname": server.hostname, "checks": checks,
+                "fixes_applied": fixes_applied}
+
+    def _check_firewall_8080():
+        if os_family == "linux":
+            r = executor.execute(
+                "sudo firewall-cmd --list-ports 2>/dev/null || "
+                "sudo iptables -L INPUT -n 2>/dev/null | grep 8080"
+            )
+            return "8080" in (r.stdout or "")
+        r = executor.execute(
+            'powershell -Command "'
+            "$f = Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -eq 8080 }; "
+            "$matches = $f | ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ } "
+            "| Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }; "
+            "if ($matches) { 'YES' } else { 'NO' }\""
+        )
+        return "YES" in (r.stdout or "")
 
     try:
-        # Sudo
-        result = executor.execute("sudo -n whoami 2>&1")
-        sudo_ok = "root" in result.stdout
-        checks.append({"name": "Passwordless Sudo", "ok": sudo_ok,
-                        "detail": "Working" if sudo_ok else result.stdout.strip()[:100]})
+        # Sudo (Linux only)
+        if os_family == "linux":
+            result = executor.execute("sudo -n whoami 2>&1")
+            sudo_ok = "root" in result.stdout
+            checks.append({"name": "Passwordless Sudo", "ok": sudo_ok,
+                            "detail": "Working" if sudo_ok else result.stdout.strip()[:100]})
 
         # Firewall 8080
-        if os_family == "linux":
-            result = executor.execute("sudo firewall-cmd --list-ports 2>/dev/null || sudo iptables -L INPUT -n 2>/dev/null | grep 8080")
-            fw_ok = "8080" in result.stdout
-        else:
-            result = executor.execute('powershell -Command "Get-NetFirewallRule | Where-Object { $_.LocalPort -eq 8080 } | Select-Object -First 1"')
-            fw_ok = bool(result.stdout.strip())
+        fw_ok = _check_firewall_8080()
+        if not fw_ok and auto_fix:
+            _open_firewall_inline(executor, os_family, port=8080)
+            fixes_applied.append("firewall_8080")
+            fw_ok = _check_firewall_8080()
         checks.append({"name": "Firewall 8080", "ok": fw_ok,
-                        "detail": "Open" if fw_ok else "Not detected"})
+                        "detail": ("Open" if fw_ok else "Not detected") +
+                                  (" (auto-fixed)" if "firewall_8080" in fixes_applied and fw_ok else "")})
 
         # Java 17 — use --version (Java 9+, stdout) on Windows; -version on Linux for head -1
         if os_family == "windows":
@@ -514,25 +539,46 @@ def verify_server(
         else:
             from orchestrator.app import app_config
             wc = app_config.windows
-            for path, label in [
-                (wc.data_root, f"{wc.data_root} exists"),
-                (wc.emulator_output_dir, f"{wc.emulator_output_dir}"),
-                (wc.emulator_stats_dir, f"{wc.emulator_stats_dir}"),
-                (wc.jmeter_dir, f"{wc.jmeter_dir}"),
-            ]:
-                result = executor.execute(
-                    f'powershell -Command "if (Test-Path \'{path}\') {{\'YES\'}} else {{\'NO\'}}"'
+
+            def _test_path(p):
+                r = executor.execute(
+                    f'powershell -Command "if (Test-Path \'{p}\') {{\'YES\'}} else {{\'NO\'}}"'
                 )
-                ok = "YES" in (result.stdout or "")
+                return "YES" in (r.stdout or "")
+
+            # data_root itself is NOT auto-created (needs real disk provisioning).
+            root_ok = _test_path(wc.data_root)
+            checks.append({"name": f"{wc.data_root} exists", "ok": root_ok,
+                           "detail": "Present" if root_ok else "Missing (provision disk)"})
+
+            # Sub-dirs under data_root CAN be auto-created if root is present.
+            subdirs = [
+                (wc.emulator_dir, wc.emulator_dir),
+                (wc.emulator_output_dir, wc.emulator_output_dir),
+                (wc.emulator_stats_dir, wc.emulator_stats_dir),
+                (wc.emulator_pkg_dir, wc.emulator_pkg_dir),
+            ]
+            for path, label in subdirs:
+                ok = _test_path(path)
+                fixed_here = False
+                if not ok and auto_fix and root_ok:
+                    executor.execute(
+                        f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{path}\' | Out-Null"'
+                    )
+                    fixes_applied.append(f"mkdir:{path}")
+                    fixed_here = True
+                    ok = _test_path(path)
                 checks.append({"name": label, "ok": ok,
-                               "detail": "Present" if ok else "Missing"})
+                               "detail": ("Present" if ok else "Missing") +
+                                         (" (auto-fixed)" if fixed_here and ok else "")})
 
     except Exception as e:
         checks.append({"name": "Error", "ok": False, "detail": str(e)})
     finally:
         executor.close()
 
-    return {"server_id": server_id, "hostname": server.hostname, "checks": checks}
+    return {"server_id": server_id, "hostname": server.hostname, "checks": checks,
+            "fixes_applied": fixes_applied}
 
 
 @router.post("/servers/{server_id}/delete-all")

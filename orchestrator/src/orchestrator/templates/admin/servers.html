@@ -364,7 +364,8 @@ async function renderTargetServers(targets) {
       <td>${agentSetsHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit server details"><i class="bi bi-pencil"></i></button>
-        <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify: sudo, firewall, Java, /data"><i class="bi bi-check-circle"></i></button>
+        <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify (read-only): connectivity, firewall, Java, data dirs"><i class="bi bi-check-circle"></i></button>
+        <button class="btn btn-sm btn-outline-warning me-1" onclick="verifyServer(${s.id}, true)" title="Verify & auto-fix: opens firewall, creates data subdirs"><i class="bi bi-wrench"></i></button>
         ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
       </td>
@@ -393,7 +394,8 @@ function renderLoadgenServers(loadgens) {
       <td>${snapHtml}</td>
       <td class="text-nowrap">
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit"><i class="bi bi-pencil"></i></button>
-        <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify: sudo, firewall, Java, /data"><i class="bi bi-check-circle"></i></button>
+        <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify (read-only): connectivity, firewall, Java, data dirs"><i class="bi bi-check-circle"></i></button>
+        <button class="btn btn-sm btn-outline-warning me-1" onclick="verifyServer(${s.id}, true)" title="Verify & auto-fix: opens firewall, creates data subdirs"><i class="bi bi-wrench"></i></button>
         ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete"><i class="bi bi-trash"></i></button>
       </td>
@@ -648,18 +650,20 @@ async function startPrepareExec() {
 
 // --- Verify Server ---
 
-async function verifyServer(serverId) {
+async function verifyServer(serverId, autoFix = false) {
   const s = _servers.find(x => x.id === serverId);
   if (!s) return;
   const panel = document.getElementById('prepare-panel');
   panel.style.display = '';
-  document.getElementById('prepare-panel-title').textContent = `Verify: ${s.hostname}`;
-  document.getElementById('prepare-panel-step').textContent = 'Checking...';
+  document.getElementById('prepare-panel-title').textContent =
+    (autoFix ? 'Verify & Fix: ' : 'Verify: ') + s.hostname;
+  document.getElementById('prepare-panel-step').textContent = autoFix ? 'Checking & fixing...' : 'Checking...';
   document.getElementById('prepare-panel-step').className = 'badge bg-info';
-  document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-info me-2"></div>Connecting and verifying...</div>';
+  document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-info me-2"></div>Connecting and ' + (autoFix ? 'auto-fixing' : 'verifying') + '...</div>';
 
   try {
-    const res = await API.get(`/api/admin/servers/${serverId}/verify`);
+    const url = `/api/admin/servers/${serverId}/verify` + (autoFix ? '?auto_fix=true' : '');
+    const res = await API.get(url);
     const allOk = res.checks.every(c => c.ok);
     let html = `<table class="table table-sm mb-0">
       <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>`;
@@ -669,7 +673,13 @@ async function verifyServer(serverId) {
     }
     html += '</tbody></table>';
 
-    document.getElementById('prepare-panel-step').textContent = allOk ? 'All OK' : 'Issues found';
+    const fixCount = (res.fixes_applied || []).length;
+    let badgeText;
+    if (allOk && fixCount > 0) badgeText = `All OK (${fixCount} auto-fixed)`;
+    else if (allOk) badgeText = 'All OK';
+    else if (fixCount > 0) badgeText = `Issues remain (${fixCount} fixed)`;
+    else badgeText = 'Issues found';
+    document.getElementById('prepare-panel-step').textContent = badgeText;
     document.getElementById('prepare-panel-step').className = allOk ? 'badge bg-success' : 'badge bg-warning';
     document.getElementById('prepare-panel-body').innerHTML = html;
   } catch (e) {
