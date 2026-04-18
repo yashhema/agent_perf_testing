@@ -222,15 +222,25 @@ class PackageDeployer:
 
         # Step 1: Upload package to remote
         rip = package.root_install_path
-        # If extraction_command uses {file}, upload to /tmp to avoid colliding
-        # with the extraction target (e.g., root_install_path = /opt/jmeter)
+        # Windows paths use backslashes; Linux paths start with '/'.
+        is_windows = "\\" in rip
+        # If extraction_command uses {file}, upload to a temp location so the
+        # archive file doesn't collide with the extraction target.
         has_file_placeholder = package.extraction_command and "{file}" in package.extraction_command
         if has_file_placeholder:
             local_filename = Path(package.path).name
-            uploaded_path = f"/tmp/_pkg_{local_filename}"
-            logger.info("Upload to temp (extraction uses {{file}}): %s -> %s", package.path, uploaded_path)
-            executor.upload(package.path, uploaded_path)
-            executor.execute(f"sudo chmod 644 {uploaded_path}")
+            if is_windows:
+                uploaded_path = f"C:\\Windows\\Temp\\_pkg_{local_filename}"
+                logger.info("Upload to temp (extraction uses {{file}}): %s -> %s",
+                            package.path, uploaded_path)
+                executor.upload(package.path, uploaded_path)
+                # No chmod on Windows; SYSTEM-writable Temp is fine.
+            else:
+                uploaded_path = f"/tmp/_pkg_{local_filename}"
+                logger.info("Upload to temp (extraction uses {{file}}): %s -> %s",
+                            package.path, uploaded_path)
+                executor.upload(package.path, uploaded_path)
+                executor.execute(f"sudo chmod 644 {uploaded_path}")
         elif rip.startswith("/"):
             remote_parent = rip.rsplit("/", 1)[0]
             executor.execute(self._sudo(f"mkdir -p {remote_parent}"))

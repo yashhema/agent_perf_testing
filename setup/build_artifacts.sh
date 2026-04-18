@@ -7,7 +7,9 @@
 #   2. Emulator (Java) — builds from source with Maven
 #   3. Emulator (Python) — packages from source
 #
-# Output: orchestrator/artifacts/packages/*.tar.gz
+# Output: orchestrator/artifacts/packages/ — Linux packages as *.tar.gz,
+# Windows packages as *.zip (Expand-Archive is native on Win Server 2019+
+# and far more reliable than tar on Windows).
 #
 # Usage:
 #   cd /path/to/repo
@@ -52,17 +54,24 @@ else
 fi
 
 # ── 2. Emulator (Java) ────────────────────────────────────────
+# Linux package is .tar.gz; Windows package is .zip (Expand-Archive is
+# native on Windows Server 2019+ and more reliable than tar on Windows).
 EMULATOR_JAVA_DIR="$REPO_ROOT/emulator_java"
 EMULATOR_JAVA_LINUX_TGZ="$PACKAGES_DIR/emulator-java-linux.tar.gz"
-EMULATOR_JAVA_WIN_TGZ="$PACKAGES_DIR/emulator-java-windows.tar.gz"
+EMULATOR_JAVA_WIN_ZIP="$PACKAGES_DIR/emulator-java-windows.zip"
 
-if [ -f "$EMULATOR_JAVA_LINUX_TGZ" ] && [ -f "$EMULATOR_JAVA_WIN_TGZ" ]; then
+if [ -f "$EMULATOR_JAVA_LINUX_TGZ" ] && [ -f "$EMULATOR_JAVA_WIN_ZIP" ]; then
     echo "[2/3] Java emulator packages already exist"
 else
     echo "[2/3] Building Java emulator..."
 
     if [ ! -d "$EMULATOR_JAVA_DIR" ]; then
         echo "ERROR: emulator_java/ directory not found at $EMULATOR_JAVA_DIR"
+        exit 1
+    fi
+
+    if ! command -v zip &>/dev/null; then
+        echo "ERROR: 'zip' is required to build the Windows package. Install with: sudo dnf install -y zip  (or apt: sudo apt install -y zip)"
         exit 1
     fi
 
@@ -83,7 +92,7 @@ else
     fi
     echo "  Found JAR: $JAR"
 
-    # Package for Linux
+    # Package for Linux (tar.gz)
     TMPDIR=$(mktemp -d)
     mkdir -p "$TMPDIR/emulator"
     cp "$JAR" "$TMPDIR/emulator/emulator.jar"
@@ -92,10 +101,11 @@ else
     tar -czf "$EMULATOR_JAVA_LINUX_TGZ" -C "$TMPDIR" emulator
     echo "  Built: $EMULATOR_JAVA_LINUX_TGZ ($(du -h "$EMULATOR_JAVA_LINUX_TGZ" | cut -f1))"
 
-    # Package for Windows (same JAR, different start script)
+    # Package for Windows (zip, same JAR, different start script)
     cp "$EMULATOR_JAVA_DIR/start.ps1" "$TMPDIR/emulator/" 2>/dev/null || true
-    tar -czf "$EMULATOR_JAVA_WIN_TGZ" -C "$TMPDIR" emulator
-    echo "  Built: $EMULATOR_JAVA_WIN_TGZ ($(du -h "$EMULATOR_JAVA_WIN_TGZ" | cut -f1))"
+    rm -f "$EMULATOR_JAVA_WIN_ZIP"
+    (cd "$TMPDIR" && zip -rq "$EMULATOR_JAVA_WIN_ZIP" emulator)
+    echo "  Built: $EMULATOR_JAVA_WIN_ZIP ($(du -h "$EMULATOR_JAVA_WIN_ZIP" | cut -f1))"
     rm -rf "$TMPDIR"
 fi
 
