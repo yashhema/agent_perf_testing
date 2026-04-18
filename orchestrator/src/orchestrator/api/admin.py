@@ -488,15 +488,26 @@ def verify_server(
                 "sudo firewall-cmd --list-ports 2>/dev/null || "
                 "sudo iptables -L INPUT -n 2>/dev/null | grep 8080"
             )
-            return "8080" in (r.stdout or "")
+            return "8080" in (r.stdout or ""), (r.stdout or "").strip()[:120]
+        # Our _open_firewall_inline creates a rule with DisplayName 'Emulator 8080'.
+        # Primary check: match by that display name (most reliable).
+        # Fallback: scan port filters + associated rules (avoid $matches — automatic var).
         r = executor.execute(
             'powershell -Command "'
-            "$f = Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -eq 8080 }; "
-            "$matches = $f | ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ } "
+            "$primary = Get-NetFirewallRule -DisplayName 'Emulator 8080' -ErrorAction SilentlyContinue "
             "| Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }; "
-            "if ($matches) { 'YES' } else { 'NO' }\""
+            "if ($primary) { 'YES primary'; exit }; "
+            "$pfs = @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue "
+            "| Where-Object { $_.LocalPort -contains '8080' -or $_.LocalPort -eq '8080' }); "
+            "foreach ($pf in $pfs) { "
+            "  $rr = Get-NetFirewallRule -AssociatedNetFirewallPortFilter $pf -ErrorAction SilentlyContinue "
+            "    | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }; "
+            "  if ($rr) { 'YES scan'; exit } "
+            "}; "
+            "'NO'\""
         )
-        return "YES" in (r.stdout or "")
+        out = (r.stdout or "").strip()
+        return "YES" in out, out[:120]
 
     try:
         # Sudo (Linux only)
@@ -507,14 +518,16 @@ def verify_server(
                             "detail": "Working" if sudo_ok else result.stdout.strip()[:100]})
 
         # Firewall 8080
-        fw_ok = _check_firewall_8080()
+        fw_ok, fw_detail = _check_firewall_8080()
         if not fw_ok and auto_fix:
-            _open_firewall_inline(executor, os_family, port=8080)
+            fix_r = _open_firewall_inline(executor, os_family, port=8080)
             fixes_applied.append("firewall_8080")
-            fw_ok = _check_firewall_8080()
-        checks.append({"name": "Firewall 8080", "ok": fw_ok,
-                        "detail": ("Open" if fw_ok else "Not detected") +
-                                  (" (auto-fixed)" if "firewall_8080" in fixes_applied and fw_ok else "")})
+            fw_ok, fw_detail = _check_firewall_8080()
+        suffix = ""
+        if "firewall_8080" in fixes_applied:
+            suffix = " (auto-fixed)" if fw_ok else " (auto-fix attempted, still not detected)"
+        detail_text = ("Open" if fw_ok else f"Not detected [{fw_detail}]") + suffix
+        checks.append({"name": "Firewall 8080", "ok": fw_ok, "detail": detail_text})
 
         # Java 17 — use --version (Java 9+, stdout) on Windows; -version on Linux for head -1
         if os_family == "windows":
@@ -544,33 +557,41 @@ def verify_server(
                 r = executor.execute(
                     f'powershell -Command "if (Test-Path \'{p}\') {{\'YES\'}} else {{\'NO\'}}"'
                 )
-                return "YES" in (r.stdout or "")
+                return "YES" in (r.stdout or ""), (r.stdout or "").strip()[:60]
 
             # data_root itself is NOT auto-created (needs real disk provisioning).
-            root_ok = _test_path(wc.data_root)
+            root_ok, root_raw = _test_path(wc.data_root)
             checks.append({"name": f"{wc.data_root} exists", "ok": root_ok,
-                           "detail": "Present" if root_ok else "Missing (provision disk)"})
+                           "detail": "Present" if root_ok else
+                                     f"Missing [raw='{root_raw}'] (provision disk)"})
 
             # Sub-dirs under data_root CAN be auto-created if root is present.
             subdirs = [
-                (wc.emulator_dir, wc.emulator_dir),
-                (wc.emulator_output_dir, wc.emulator_output_dir),
-                (wc.emulator_stats_dir, wc.emulator_stats_dir),
-                (wc.emulator_pkg_dir, wc.emulator_pkg_dir),
+                wc.emulator_dir, wc.emulator_output_dir,
+                wc.emulator_stats_dir, wc.emulator_pkg_dir,
             ]
-            for path, label in subdirs:
-                ok = _test_path(path)
+            for path in subdirs:
+                ok, raw = _test_path(path)
+                fix_msg = ""
                 fixed_here = False
                 if not ok and auto_fix and root_ok:
-                    executor.execute(
-                        f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{path}\' | Out-Null"'
+                    mk = executor.execute(
+                        f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{path}\' '
+                        f'-ErrorAction Stop | Select-Object -ExpandProperty FullName"'
                     )
+                    mk_out = (mk.stdout or "").strip()
+                    mk_err = (mk.stderr or "").strip()
                     fixes_applied.append(f"mkdir:{path}")
                     fixed_here = True
-                    ok = _test_path(path)
-                checks.append({"name": label, "ok": ok,
-                               "detail": ("Present" if ok else "Missing") +
-                                         (" (auto-fixed)" if fixed_here and ok else "")})
+                    ok, raw = _test_path(path)
+                    if not ok:
+                        fix_msg = f" (fix tried: out='{mk_out[:60]}' err='{mk_err[:60]}')"
+                    elif ok:
+                        fix_msg = " (auto-fixed)"
+                elif not ok and auto_fix and not root_ok:
+                    fix_msg = " (skipped — data_root missing)"
+                detail = ("Present" if ok else f"Missing [raw='{raw}']") + fix_msg
+                checks.append({"name": path, "ok": ok, "detail": detail})
 
     except Exception as e:
         checks.append({"name": "Error", "ok": False, "detail": str(e)})
