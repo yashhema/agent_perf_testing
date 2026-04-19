@@ -525,6 +525,9 @@ def _register_snapshot_in_db(config, hostname, snapshot_name, snap_info, descrip
             "snapshot_name": snapshot_name,
             "snapshot_moref_id": provider_id,
         }
+        moid = snap_info.get("moref")     # _moId string, e.g. "snapshot-33985"
+        if moid:
+            provider_ref["snapshot_moid"] = str(moid)
 
         existing = (
             session.query(SnapshotORM)

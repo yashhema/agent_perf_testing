@@ -41,9 +41,10 @@ class HypervisorSnapshot:
     """
     name: str                          # Human-readable snapshot name
     description: str                   # Snapshot description (empty string if none)
-    id: str                            # Provider-unique ID (Proxmox=name, vSphere=moref, Vultr=uuid)
+    id: str                            # Provider-unique ID (Proxmox=name, vSphere=SnapshotTree.id, Vultr=uuid)
     parent: Optional[str]              # Parent snapshot ID (None if root)
     created: Optional[int]             # Unix timestamp (seconds). None if unavailable.
+    moid: Optional[str] = None         # vSphere-only: managed-object ref (e.g. "snapshot-33985"). None for other providers.
 
     def to_dict(self) -> Dict:
         return {
@@ -52,6 +53,7 @@ class HypervisorSnapshot:
             "id": self.id,
             "parent": self.parent,
             "created": self.created,
+            "moid": self.moid,
         }
 
 
@@ -405,9 +407,26 @@ class VSphereProvider(HypervisorProvider):
         return self._find_snapshot(vm, snapshot_name)
 
     def get_current_snapshot_id(self, server_ref: dict) -> Optional[str]:
+        """Return the VM's current snapshot id in the same form
+        create_snapshot() / list_snapshots() produce (i.e. SnapshotTree.id
+        as an integer string like '1'), NOT the _moId form ('snapshot-33985')
+        — otherwise cross-comparison with what we persisted never matches.
+        """
         vm = self._find_vm(server_ref)
-        if vm.snapshot and vm.snapshot.currentSnapshot:
-            return str(vm.snapshot.currentSnapshot._moId)
+        if not (vm.snapshot and vm.snapshot.currentSnapshot):
+            return None
+        current_ref = vm.snapshot.currentSnapshot
+        return self._find_id_for_snapshot(vm.snapshot.rootSnapshotList, current_ref)
+
+    def _find_id_for_snapshot(self, snapshot_list, current_ref) -> Optional[str]:
+        """Walk the snapshot tree to find the SnapshotTree whose .snapshot
+        managed-object equals current_ref; return that node's integer id."""
+        for node in snapshot_list:
+            if node.snapshot == current_ref:
+                return str(node.id)
+            found = self._find_id_for_snapshot(node.childSnapshotList, current_ref)
+            if found is not None:
+                return found
         return None
 
     def power_on(self, server_ref: dict) -> None:
@@ -462,26 +481,41 @@ class VSphereProvider(HypervisorProvider):
             quiesce=True,
         )
         self._wait_for_task(task)
-        # Re-read VM to find the newly created snapshot's MoRef ID
+        # Re-read VM to find the newly created snapshot's SnapshotTree.id and _moId
         vm = self._find_vm(server_ref)
-        moref_id = self._find_moref_by_name_latest(vm, snapshot_name)
-        return {"snapshot_name": snapshot_name, "snapshot_moref_id": moref_id}
+        moref_id, moid = self._find_moref_and_moid_by_name_latest(vm, snapshot_name)
+        return {
+            "snapshot_name": snapshot_name,
+            "snapshot_moref_id": moref_id,   # SnapshotTree.id (integer, e.g. "1")
+            "snapshot_moid": moid,           # _moId (e.g. "snapshot-33985"); None if not resolvable
+        }
 
     def _find_moref_by_name_latest(self, vm, snapshot_name: str) -> Optional[str]:
-        """Find the MoRef ID for a snapshot by name. If duplicates, return the highest ID."""
+        """Find the SnapshotTree.id for a snapshot by name (highest if duplicates)."""
+        moref_id, _ = self._find_moref_and_moid_by_name_latest(vm, snapshot_name)
+        return moref_id
+
+    def _find_moref_and_moid_by_name_latest(self, vm, snapshot_name: str):
+        """Return (SnapshotTree.id, _moId) for the most recent snapshot with this name.
+        Returns (None, None) if no such snapshot exists."""
         if not vm.snapshot:
-            return None
-        matches = []
+            return None, None
+        matches = []  # list of (int_id, moid_str)
         self._collect_morefs_by_name(vm.snapshot.rootSnapshotList, snapshot_name, matches)
         if not matches:
-            return None
-        # Highest ID = most recently created
-        return str(max(matches))
+            return None, None
+        # Highest SnapshotTree.id = most recently created
+        int_id, moid = max(matches, key=lambda t: t[0])
+        return str(int_id), moid
 
     def _collect_morefs_by_name(self, snapshot_list, name: str, result: list):
         for snap in snapshot_list:
             if snap.name == name:
-                result.append(snap.id)
+                try:
+                    moid = str(snap.snapshot._moId)
+                except Exception:
+                    moid = None
+                result.append((snap.id, moid))
             self._collect_morefs_by_name(snap.childSnapshotList, name, result)
 
     def snapshot_exists(self, server_ref: dict, snapshot_ref: dict) -> bool:
@@ -506,12 +540,17 @@ class VSphereProvider(HypervisorProvider):
                 created_ts = int(snap.createTime.timestamp())
             except Exception:
                 pass
+            try:
+                moid = str(snap.snapshot._moId)
+            except Exception:
+                moid = None
             result.append(HypervisorSnapshot(
                 name=snap.name,
                 description=snap.description or "",
                 id=snap_id,
                 parent=parent_id,
                 created=created_ts,
+                moid=moid,
             ))
             self._collect_snapshot_tree(snap.childSnapshotList, parent_id=snap_id, result=result)
 

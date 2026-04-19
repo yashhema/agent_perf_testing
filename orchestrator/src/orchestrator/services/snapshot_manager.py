@@ -93,15 +93,18 @@ class SnapshotManager:
         new_snapshots: Dict[str, SnapshotORM] = {}
         for pid, hyp_snap in hyp_by_pid.items():
             if pid not in db_by_pid:
+                new_ref = {
+                    "snapshot_name": hyp_snap.name,
+                    "snapshot_moref_id": pid,
+                }
+                if hyp_snap.moid:
+                    new_ref["snapshot_moid"] = hyp_snap.moid
                 snap = SnapshotORM(
                     name=hyp_snap.name,
                     description=hyp_snap.description or "",
                     server_id=server.id,
                     provider_snapshot_id=pid,
-                    provider_ref={
-                        "snapshot_name": hyp_snap.name,
-                        "snapshot_moref_id": pid,
-                    },
+                    provider_ref=new_ref,
                     is_baseline=False,
                     is_archived=False,
                 )
@@ -133,11 +136,15 @@ class SnapshotManager:
                 snap.parent_id = all_by_pid[parent_pid].id
             else:
                 snap.parent_id = None
-            # Update provider_ref with full data
-            snap.provider_ref = {
+            # Update provider_ref with full data (backfills snapshot_moid on
+            # rows registered before that field existed).
+            new_ref = {
                 "snapshot_name": hyp_snap.name,
                 "snapshot_moref_id": pid,
             }
+            if hyp_snap.moid:
+                new_ref["snapshot_moid"] = hyp_snap.moid
+            snap.provider_ref = new_ref
             # Capture snapshot tree only on first discovery (not every sync)
             if snap.snapshot_tree is None:
                 snap.snapshot_tree = tree_snapshot

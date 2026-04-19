@@ -287,7 +287,9 @@ def revert_server(session, credentials, server):
         _info(f"Hypervisor reports {len(live)} snapshot(s) on this VM:")
         for s in live:
             parent_tag = f", parent={s.parent}" if s.parent else ""
-            print(f"         - id={s.id!r}  name={s.name!r}{parent_tag}")
+            moid = getattr(s, "moid", None)
+            moid_tag = f", moid={moid!r}" if moid else ""
+            print(f"         - id={s.id!r}  name={s.name!r}{moid_tag}{parent_tag}")
     except Exception as e:
         _info(f"Could not list hypervisor snapshots (non-fatal): {e}")
         live = []
@@ -334,7 +336,11 @@ def revert_server(session, credentials, server):
         or snap.provider_ref.get("snapshot_id")
         or snap.provider_ref.get("snapshot_name")
     )
-    _info(f"Post-revert current snapshot id: {post_current!r} (expected ~ {expected_id!r})")
+    expected_moid = snap.provider_ref.get("snapshot_moid")
+    _info(
+        f"Post-revert current snapshot id: {post_current!r} "
+        f"(expected id ~ {expected_id!r}, expected moid ~ {expected_moid!r})"
+    )
 
     def _normalize_snap_id(x):
         """Reduce vSphere's id forms ('16' and 'snapshot-16') to the same
@@ -344,20 +350,25 @@ def revert_server(session, credentials, server):
             s = s[len("snapshot-"):]
         return s
 
-    if post_current is not None and expected_id is not None:
-        if _normalize_snap_id(post_current) == _normalize_snap_id(expected_id):
+    if post_current is not None and (expected_id is not None or expected_moid is not None):
+        pc = _normalize_snap_id(post_current)
+        if expected_id is not None and pc == _normalize_snap_id(expected_id):
             _ok(f"Revert verified (id match) — current snapshot = {post_current}")
+        elif expected_moid is not None and pc == _normalize_snap_id(expected_moid):
+            _ok(f"Revert verified (moid match) — current snapshot = {post_current}")
         else:
             # id-format fallback: look up the snapshot the hypervisor currently
             # reports and compare its NAME to snap.name. Providers can store
             # the id in a different string form than what the current-snapshot
             # getter returns (vSphere: .id vs ._moId). A name match means the
             # revert actually worked; only a name mismatch is a real failure.
-            hit = next(
-                (s for s in live
-                 if _normalize_snap_id(s.id) == _normalize_snap_id(post_current)),
-                None,
-            )
+            def _match_live(s):
+                cand_ids = [s.id]
+                moid = getattr(s, "moid", None)
+                if moid:
+                    cand_ids.append(moid)
+                return any(_normalize_snap_id(cid) == pc for cid in cand_ids)
+            hit = next((s for s in live if _match_live(s)), None)
             if hit and hit.name == snap.name:
                 _ok(
                     f"Revert verified by name — hypervisor current id={post_current!r} "
