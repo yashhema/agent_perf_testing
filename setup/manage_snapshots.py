@@ -513,7 +513,18 @@ def _register_snapshot_in_db(config, hostname, snapshot_name, snap_info, descrip
         from orchestrator.models.orm import SnapshotORM
         srv = _get_server_by_hostname(session, hostname)
 
-        provider_id = str(snap_info.get("moref", snap_info.get("id", "unknown")))
+        # Canonical schema (must match VSphereProvider.create_snapshot in
+        # orchestrator/infra/hypervisor.py, which returns
+        # {"snapshot_name": ..., "snapshot_moref_id": str(snap.id)}). The
+        # main orchestrator's revert path reads these keys. Previously this
+        # script wrote {"moref": _moId, "vsphere_id": id, ...} which the
+        # main app could not consume.
+        vsphere_id = snap_info.get("id")   # integer form — what VSphereProvider uses as snapshot_moref_id
+        provider_id = str(vsphere_id) if vsphere_id is not None else "unknown"
+        provider_ref = {
+            "snapshot_name": snapshot_name,
+            "snapshot_moref_id": provider_id,
+        }
 
         existing = (
             session.query(SnapshotORM)
@@ -523,11 +534,7 @@ def _register_snapshot_in_db(config, hostname, snapshot_name, snap_info, descrip
 
         if existing:
             existing.provider_snapshot_id = provider_id
-            existing.provider_ref = {
-                "moref": snap_info.get("moref", ""),
-                "vsphere_id": snap_info.get("id", 0),
-                "create_time": snap_info.get("create_time", ""),
-            }
+            existing.provider_ref = provider_ref
             session.commit()
             print(f"  DB updated: {hostname}/{snapshot_name} (id={existing.id})")
         else:
@@ -536,11 +543,7 @@ def _register_snapshot_in_db(config, hostname, snapshot_name, snap_info, descrip
                 description=description,
                 server_id=srv.id,
                 provider_snapshot_id=provider_id,
-                provider_ref={
-                    "moref": snap_info.get("moref", ""),
-                    "vsphere_id": snap_info.get("id", 0),
-                    "create_time": snap_info.get("create_time", ""),
-                },
+                provider_ref=provider_ref,
                 is_baseline=True,
             )
             session.add(new_snap)
