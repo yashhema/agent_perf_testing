@@ -85,6 +85,40 @@ def _resolve_db_url(config: SetupConfig) -> str:
             f"@{config.postgres_host}:{config.postgres_port}/{config.postgres_db}")
 
 
+class _VSphereCredShim:
+    """Adapter exposing the .vsphere_user / .vsphere_pass fields
+    _connect_vsphere() expects, sourced from orchestrator.json."""
+    __slots__ = ("vsphere_user", "vsphere_pass")
+
+    def __init__(self, user: str, password: str):
+        self.vsphere_user = user
+        self.vsphere_pass = password
+
+
+def _load_vsphere_creds(config: SetupConfig):
+    """Prefer orchestrator/config/credentials.json (same file the main
+    app reads). Fall back to setup/mycred.txt only if credentials.json
+    has no vsphere entry. This keeps the two tools looking at the same
+    credential source and avoids wrong-path errors when the setup
+    config points at a stale mycred.txt location.
+    """
+    cred_json = os.path.join(_AUTO_REPO_ROOT, "orchestrator", "config", "credentials.json")
+    if os.path.isfile(cred_json):
+        try:
+            with open(cred_json, "r") as f:
+                data = json.load(f)
+            vs = data.get("vsphere") or {}
+            if vs.get("username") and vs.get("password"):
+                logger.info("Using vSphere credentials from %s", cred_json)
+                return _VSphereCredShim(vs["username"], vs["password"])
+        except Exception as e:
+            logger.warning("Could not parse %s (%s); falling back to mycred.txt",
+                           cred_json, e)
+
+    logger.info("Using vSphere credentials from %s", config.credentials_file)
+    return load_credentials(config.credentials_file)
+
+
 class _ServerShim:
     """Lightweight adapter so call sites that used CSV's ServerEntry fields
     (.hostname, .ip) keep working against ServerORM rows from the DB."""
@@ -239,7 +273,7 @@ def _wait_for_task(task, action=""):
 
 def cmd_list(config, hostname):
     """List vSphere snapshots for a server."""
-    creds = load_credentials(config.credentials_file)
+    creds = _load_vsphere_creds(config)
     servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
@@ -278,7 +312,7 @@ def cmd_list_all(config):
 
 def cmd_create(config, hostname, snapshot_name, description=""):
     """Create a VM snapshot in vSphere and register it in DB."""
-    creds = load_credentials(config.credentials_file)
+    creds = _load_vsphere_creds(config)
     servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
@@ -319,7 +353,7 @@ def cmd_create(config, hostname, snapshot_name, description=""):
 
 def cmd_delete(config, hostname, snapshot_name):
     """Delete a VM snapshot from vSphere and DB."""
-    creds = load_credentials(config.credentials_file)
+    creds = _load_vsphere_creds(config)
     servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
@@ -353,7 +387,7 @@ def cmd_delete(config, hostname, snapshot_name):
 
 def cmd_sync(config, hostname):
     """Sync all vSphere snapshots to DB for a server."""
-    creds = load_credentials(config.credentials_file)
+    creds = _load_vsphere_creds(config)
     servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
