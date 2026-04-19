@@ -279,6 +279,15 @@ def revert_server(session, credentials, server):
     )
 
     _info(f"Reverting '{server.hostname}' to clean snapshot '{snap.name}'")
+
+    # Capture pre-revert current snapshot so we can verify it actually changed
+    try:
+        pre_current = provider.get_current_snapshot_id(server.server_infra_ref)
+    except Exception as e:
+        pre_current = None
+        _info(f"Could not read pre-revert current snapshot (non-fatal): {e}")
+    _info(f"Pre-revert current snapshot id: {pre_current!r}")
+
     try:
         new_ip = provider.restore_snapshot(server.server_infra_ref, snap.provider_ref)
         provider.wait_for_vm_ready(server.server_infra_ref)
@@ -299,6 +308,44 @@ def revert_server(session, credentials, server):
             f"Server unreachable after revert: {e}. Check hypervisor "
             f"console — VM may have hung on boot."
         )
+
+    # Verify revert actually happened: current snapshot id should now equal
+    # the target snapshot's provider-specific id (not the pre-revert one).
+    try:
+        post_current = provider.get_current_snapshot_id(server.server_infra_ref)
+    except Exception as e:
+        post_current = None
+        _info(f"Could not read post-revert current snapshot (skipping strict check): {e}")
+
+    expected_id = (
+        snap.provider_ref.get("snapshot_moref_id")
+        or snap.provider_ref.get("snapshot_id")
+        or snap.provider_ref.get("snapshot_name")
+    )
+    _info(f"Post-revert current snapshot id: {post_current!r} (expected ~ {expected_id!r})")
+
+    if post_current is not None and expected_id is not None:
+        if str(post_current) != str(expected_id):
+            raise CheckFailed(
+                f"Revert did NOT take effect. Hypervisor reports current "
+                f"snapshot={post_current!r}, expected={expected_id!r}. "
+                f"The VM is running some other snapshot. Likely causes: "
+                f"(a) hypervisor silently ignored the revert call, "
+                f"(b) snapshot ref in DB is stale, "
+                f"(c) snapshot got renamed/recreated on the hypervisor. "
+                f"Investigate on the hypervisor UI before re-running."
+            )
+        _ok(f"Revert verified — hypervisor reports current snapshot = {post_current}")
+    elif pre_current is not None and post_current is not None and str(pre_current) == str(post_current):
+        raise CheckFailed(
+            f"Revert did NOT take effect — current snapshot is still "
+            f"{post_current!r} (same as before revert)."
+        )
+    else:
+        _info(
+            "Could not strictly verify the revert against snapshot id "
+            "(provider did not return one). Proceeding — SSH/WinRM is up."
+        )
     _ok(f"Reverted and reachable at {server.ip_address}")
 
 
@@ -310,6 +357,68 @@ def _is_windows_path(p):
 
 
 ORCH_DIR = os.path.join(REPO_ROOT, "orchestrator")
+
+
+# ---------------------------------------------------------------------------
+# Embedded HTTP server for WinRM pulls > 4KB
+# ---------------------------------------------------------------------------
+def start_artifact_server():
+    """Start a tiny HTTP server mirroring the FastAPI mounts the WinRM
+    executor expects: /packages/* -> orchestrator/artifacts/packages/*
+    and /prerequisites/* -> orchestrator/prerequisites/*.
+    Returns (orchestrator_url, httpd_thread) or (None, None) on failure.
+    """
+    import http.server
+    import socket as _socket
+    import socketserver
+    import threading
+
+    packages_root = os.path.join(ORCH_DIR, "artifacts", "packages")
+    prereq_root = os.path.join(ORCH_DIR, "prerequisites")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass  # quiet
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].lstrip("/")
+            if path.startswith("packages/"):
+                local = os.path.join(packages_root, path[len("packages/"):])
+            elif path.startswith("prerequisites/"):
+                local = os.path.join(prereq_root, path[len("prerequisites/"):])
+            else:
+                self.send_error(404, "only /packages/* and /prerequisites/* are served")
+                return
+            local = os.path.normpath(local)
+            if not os.path.isfile(local):
+                self.send_error(404, f"missing: {local}")
+                return
+            try:
+                with open(local, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self.send_error(500, str(e))
+
+    try:
+        httpd = socketserver.ThreadingTCPServer(("0.0.0.0", 0), _Handler)
+    except Exception as e:
+        _fail(f"Could not start artifact HTTP server: {e}")
+        return None, None
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        ip = _socket.gethostbyname(_socket.gethostname())
+    except _socket.gaierror:
+        ip = "127.0.0.1"
+    url = f"http://{ip}:{port}"
+    _info(f"Artifact HTTP server listening at {url} (serves /packages/*, /prerequisites/*)")
+    return url, httpd
 
 
 def _resolve_local(path_str):
@@ -527,11 +636,13 @@ def main():
         _group, member = resolve_member(session, group.id, os_string)
 
         cred = credentials.get_server_credential(server.id, server.os_family.value)
+        orchestrator_url, httpd = start_artifact_server()
         executor = create_executor(
             os_family=server.os_family.value,
             host=server.ip_address,
             username=cred.username,
             password=cred.password,
+            orchestrator_url=orchestrator_url,
         )
         try:
             check_member(executor, server, member, group.name)
@@ -540,6 +651,12 @@ def main():
                 executor.close()
             except Exception:
                 pass
+            if httpd is not None:
+                try:
+                    httpd.shutdown()
+                    httpd.server_close()
+                except Exception:
+                    pass
 
         _section("RESULT")
         _ok("All populated fields of the package member validated.")
