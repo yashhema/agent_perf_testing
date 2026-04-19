@@ -417,15 +417,62 @@ ORCH_DIR = os.path.join(REPO_ROOT, "orchestrator")
 # Embedded HTTP server for WinRM pulls > 4KB
 # ---------------------------------------------------------------------------
 def start_artifact_server():
-    """Start a tiny HTTP server mirroring the FastAPI mounts the WinRM
-    executor expects: /packages/* -> orchestrator/artifacts/packages/*
-    and /prerequisites/* -> orchestrator/prerequisites/*.
-    Returns (orchestrator_url, httpd_thread) or (None, None) on failure.
+    """Provide a URL WinRM targets can pull /packages/* and /prerequisites/* from.
+
+    Resolution order (the main orchestrator's FastAPI already serves these
+    mounts on port 8000; its firewall is typically open — an embedded
+    random high port almost never is):
+
+      1. $ORCHESTRATOR_ARTIFACT_URL env var (explicit override).
+      2. Main orchestrator on http://<local-ip>:8000 if it's listening.
+      3. Embedded ThreadingTCPServer on a random port (last resort).
+
+    Returns (url, httpd_or_None). When the caller gets an httpd it must
+    shut it down; when httpd is None we didn't start one.
     """
     import http.server
     import socket as _socket
     import socketserver
     import threading
+
+    try:
+        local_ip = _socket.gethostbyname(_socket.gethostname())
+    except _socket.gaierror:
+        local_ip = "127.0.0.1"
+
+    # (1) Explicit override
+    override = os.environ.get("ORCHESTRATOR_ARTIFACT_URL")
+    if override:
+        _info(f"Using orchestrator_url from ORCHESTRATOR_ARTIFACT_URL: {override}")
+        return override.rstrip("/"), None
+
+    # (2) Main orchestrator already serving on :8000?
+    try:
+        probe = _socket.create_connection((local_ip, 8000), timeout=2)
+        probe.close()
+        url = f"http://{local_ip}:8000"
+        _info(
+            f"Main orchestrator listening on {url} — using it for WinRM pulls. "
+            f"Set ORCHESTRATOR_ARTIFACT_URL to override."
+        )
+        return url, None
+    except (OSError, _socket.timeout):
+        pass
+    try:
+        probe = _socket.create_connection(("127.0.0.1", 8000), timeout=1)
+        probe.close()
+        url = f"http://{local_ip}:8000"
+        _info(
+            f"Main orchestrator listening on :8000 (localhost) — using {url}. "
+            f"If the Windows target can't reach that, set "
+            f"ORCHESTRATOR_ARTIFACT_URL to a reachable URL."
+        )
+        return url, None
+    except (OSError, _socket.timeout):
+        pass
+
+    # (3) Embedded fallback — random port, will only work if the target can
+    #     reach the orchestrator on that port.
 
     packages_root = os.path.join(ORCH_DIR, "artifacts", "packages")
     prereq_root = os.path.join(ORCH_DIR, "prerequisites")
