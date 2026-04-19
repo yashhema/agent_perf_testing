@@ -30,6 +30,14 @@ from sqlalchemy.orm import sessionmaker
 SETUP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SETUP_DIR)
 
+# Always expose the real repo's orchestrator/src on sys.path, regardless of
+# what setup_config.yaml says repo_path is. This script lives in
+# <repo>/setup/manage_snapshots.py, so its repo root is one level up.
+_AUTO_REPO_ROOT = os.path.dirname(SETUP_DIR)
+_AUTO_ORCH_SRC = os.path.join(_AUTO_REPO_ROOT, "orchestrator", "src")
+if os.path.isdir(_AUTO_ORCH_SRC) and _AUTO_ORCH_SRC not in sys.path:
+    sys.path.insert(0, _AUTO_ORCH_SRC)
+
 from tasks.common import (
     load_config, load_servers, load_credentials, SetupConfig,
 )
@@ -43,13 +51,53 @@ CONFIG_FILE = os.path.join(SETUP_DIR, "setup_config.yaml")
 # DB helpers
 # ---------------------------------------------------------------------------
 
-def _get_db_session(config: SetupConfig):
-    src_path = os.path.join(config.repo_path, "orchestrator", "src")
-    if src_path not in sys.path:
-        sys.path.insert(0, src_path)
+def _resolve_db_url(config: SetupConfig) -> str:
+    """Prefer the main app's orchestrator.yaml DB URL if present.
 
-    db_url = (f"postgresql://{config.postgres_user}:{config.postgres_password}"
-              f"@{config.postgres_host}:{config.postgres_port}/{config.postgres_db}")
+    The main orchestrator writes to the DB configured in
+    orchestrator/config/orchestrator.yaml. Using setup_config.yaml's
+    postgres_* fields would silently hit a different DB when the two
+    configs drift (common when the setup config still points at prod
+    Postgres but the dev orchestrator talks to local SQL Server).
+    Env var ORCHESTRATOR_DB_URL overrides both.
+    """
+    env_url = os.environ.get("ORCHESTRATOR_DB_URL")
+    if env_url:
+        logger.info("Using DB URL from ORCHESTRATOR_DB_URL env var")
+        return env_url
+
+    orch_yaml = os.path.join(_AUTO_REPO_ROOT, "orchestrator", "config", "orchestrator.yaml")
+    if os.path.isfile(orch_yaml):
+        try:
+            import yaml as _yaml
+            with open(orch_yaml) as f:
+                raw = _yaml.safe_load(f) or {}
+            db_url = (raw.get("database") or {}).get("url")
+            if db_url:
+                logger.info("Using DB URL from %s", orch_yaml)
+                return db_url
+        except Exception as e:
+            logger.warning("Could not read %s (%s); falling back to setup_config.yaml",
+                           orch_yaml, e)
+
+    logger.info("Using DB URL from setup_config.yaml (postgres_* fields)")
+    return (f"postgresql://{config.postgres_user}:{config.postgres_password}"
+            f"@{config.postgres_host}:{config.postgres_port}/{config.postgres_db}")
+
+
+def _get_db_session(config: SetupConfig):
+    # Re-assert orchestrator/src on sys.path using the resolved repo root,
+    # falling back to setup_config.repo_path if the auto-derived path is
+    # somehow missing.
+    src_candidates = [
+        _AUTO_ORCH_SRC,
+        os.path.join(config.repo_path, "orchestrator", "src"),
+    ]
+    for src_path in src_candidates:
+        if src_path and os.path.isdir(src_path) and src_path not in sys.path:
+            sys.path.insert(0, src_path)
+
+    db_url = _resolve_db_url(config)
     engine = create_engine(db_url)
     Session = sessionmaker(bind=engine)
     return Session(), engine
