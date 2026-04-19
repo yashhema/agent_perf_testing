@@ -38,16 +38,6 @@ _AUTO_ORCH_SRC = os.path.join(_AUTO_REPO_ROOT, "orchestrator", "src")
 if os.path.isdir(_AUTO_ORCH_SRC) and _AUTO_ORCH_SRC not in sys.path:
     sys.path.insert(0, _AUTO_ORCH_SRC)
 
-# Diagnostic (temporary): prove where Python loaded this script from.
-print(
-    "DEBUG __file__=", __file__,
-    "| abspath=", os.path.abspath(__file__),
-    "| realpath=", os.path.realpath(__file__),
-    "| cwd=", os.getcwd(),
-    "| argv0=", sys.argv[0],
-    "| _AUTO_REPO_ROOT=", _AUTO_REPO_ROOT,
-)
-
 from tasks.common import (
     load_config, load_servers, load_credentials, SetupConfig,
 )
