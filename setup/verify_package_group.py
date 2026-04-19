@@ -279,6 +279,18 @@ def revert_server(session, credentials, server):
     )
 
     _info(f"Reverting '{server.hostname}' to clean snapshot '{snap.name}'")
+    _info(f"DB provider_ref for target snapshot: {snap.provider_ref!r}")
+
+    # Dump full hypervisor snapshot tree so we can see what's actually there
+    try:
+        live = provider.list_snapshots(server.server_infra_ref)
+        _info(f"Hypervisor reports {len(live)} snapshot(s) on this VM:")
+        for s in live:
+            parent_tag = f", parent={s.parent}" if s.parent else ""
+            print(f"         - id={s.id!r}  name={s.name!r}{parent_tag}")
+    except Exception as e:
+        _info(f"Could not list hypervisor snapshots (non-fatal): {e}")
+        live = []
 
     # Capture pre-revert current snapshot so we can verify it actually changed
     try:
@@ -325,17 +337,36 @@ def revert_server(session, credentials, server):
     _info(f"Post-revert current snapshot id: {post_current!r} (expected ~ {expected_id!r})")
 
     if post_current is not None and expected_id is not None:
-        if str(post_current) != str(expected_id):
-            raise CheckFailed(
-                f"Revert did NOT take effect. Hypervisor reports current "
-                f"snapshot={post_current!r}, expected={expected_id!r}. "
-                f"The VM is running some other snapshot. Likely causes: "
-                f"(a) hypervisor silently ignored the revert call, "
-                f"(b) snapshot ref in DB is stale, "
-                f"(c) snapshot got renamed/recreated on the hypervisor. "
-                f"Investigate on the hypervisor UI before re-running."
-            )
-        _ok(f"Revert verified — hypervisor reports current snapshot = {post_current}")
+        if str(post_current) == str(expected_id):
+            _ok(f"Revert verified (id match) — current snapshot = {post_current}")
+        else:
+            # id-format fallback: look up the snapshot the hypervisor currently
+            # reports and compare its NAME to snap.name. Providers can store
+            # the id in a different string form than what the current-snapshot
+            # getter returns (vSphere: .id vs ._moId). A name match means the
+            # revert actually worked; only a name mismatch is a real failure.
+            hit = next((s for s in live if str(s.id) == str(post_current)), None)
+            if hit and hit.name == snap.name:
+                _ok(
+                    f"Revert verified by name — hypervisor current id={post_current!r} "
+                    f"maps to name {hit.name!r} which matches the target snapshot. "
+                    f"(id-format differs from DB's stored {expected_id!r} — "
+                    f"benign provider inconsistency.)"
+                )
+            else:
+                hit_desc = (
+                    f"(id={hit.id!r} name={hit.name!r})" if hit
+                    else "(no snapshot in list_snapshots() had that id)"
+                )
+                raise CheckFailed(
+                    f"Revert did NOT take effect. Hypervisor reports current "
+                    f"snapshot id={post_current!r} {hit_desc}, but we wanted "
+                    f"name={snap.name!r} / expected_id={expected_id!r}. "
+                    f"Likely causes: (a) hypervisor silently ignored the "
+                    f"revert call, (b) provider_ref in DB is stale, "
+                    f"(c) snapshot got renamed/recreated on the hypervisor. "
+                    f"Investigate on the hypervisor UI before re-running."
+                )
     elif pre_current is not None and post_current is not None and str(pre_current) == str(post_current):
         raise CheckFailed(
             f"Revert did NOT take effect — current snapshot is still "
