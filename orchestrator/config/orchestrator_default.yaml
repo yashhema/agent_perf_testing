@@ -52,6 +52,16 @@ database:
   url: "postgresql://orchestrator:orchestrator@localhost:5432/orchestrator"
   echo: false
 
+# VM hard-reset + stage retry on post-revert SSH/WinRM timeout.
+# See orchestrator/docs/VM_RESET_RETRY_DESIGN.md.
+# - enabled: kill switch. Turn off to see raw failures during debugging.
+# - wait_sec: how long to wait for SSH/WinRM after the hypervisor hard reset.
+# - max_per_stage_scope: retries allowed per (server, stage, cycle). Design pins at 1.
+reset_retry:
+  enabled: true
+  wait_sec: 180
+  max_per_stage_scope: 1
+
 credentials_path: "config/credentials.json"
 artifacts_dir: "artifacts"
 generated_dir: "generated"

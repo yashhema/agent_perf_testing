@@ -139,6 +139,17 @@ class HypervisorProvider(abc.ABC):
         """Explicitly power on a VM. No-op if already running."""
         pass  # default — subclasses override
 
+    def hard_reset(self, server_ref: dict) -> None:
+        """Hypervisor-level power cycle (power-off then power-on).
+
+        Does NOT involve the guest OS — used when SSH/WinRM is dead after
+        a snapshot revert and a human operator would otherwise hard-cycle
+        the VM from the hypervisor UI. See VM_RESET_RETRY_DESIGN.md.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement hard_reset()"
+        )
+
     def wait_for_vm_ready(self, server_ref: dict, timeout_sec: int = 300, poll_interval_sec: int = 10) -> bool:
         """Wait until VM is running. Returns True if ready, False on timeout."""
         elapsed = 0
@@ -208,6 +219,18 @@ class ProxmoxProvider(HypervisorProvider):
             if "already running" not in str(e).lower():
                 raise
             logger.info("VM %d already running", vmid)
+
+    def hard_reset(self, server_ref: dict) -> None:
+        node = server_ref["node"]
+        vmid = server_ref["vmid"]
+        logger.info("Hard-reset requested for VM %d on %s", vmid, node)
+        try:
+            upid = self._proxmox.nodes(node).qemu(vmid).status.stop.post()
+            if upid:
+                self._wait_for_task(node, upid, timeout_sec=120)
+        except Exception as e:
+            logger.warning("Proxmox stop during hard_reset failed (continuing): %s", e)
+        self.power_on(server_ref)
 
     def restore_snapshot(self, server_ref: dict, snapshot_ref: dict) -> Optional[str]:
         node = server_ref["node"]
@@ -397,6 +420,19 @@ class VSphereProvider(HypervisorProvider):
         else:
             logger.info("VM '%s' already powered on", vm.name)
 
+    def hard_reset(self, server_ref: dict) -> None:
+        from pyVmomi import vim
+        vm = self._find_vm(server_ref)
+        logger.info("Hard-reset requested for VM '%s'", vm.name)
+        if vm.runtime.powerState != vim.VirtualMachinePowerState.poweredOff:
+            try:
+                task = vm.PowerOffVM_Task()
+                self._wait_for_task(task)
+            except Exception as e:
+                logger.warning("PowerOffVM_Task failed during hard_reset (continuing): %s", e)
+        task = vm.PowerOnVM_Task()
+        self._wait_for_task(task)
+
     def restore_snapshot(self, server_ref: dict, snapshot_ref: dict) -> Optional[str]:
         vm = self._find_vm(server_ref)
         snapshot = self._resolve_snapshot(vm, snapshot_ref)
@@ -556,6 +592,30 @@ class VultrProvider(HypervisorProvider):
             return resp.json()["snapshot"]
         except Exception:
             return None
+
+    def hard_reset(self, server_ref: dict) -> None:
+        """Power-cycle a Vultr instance via halt + start.
+
+        Uses /instances/{id}/halt then /instances/{id}/start — the Vultr
+        equivalent of a hypervisor-level hard reset. Does not involve
+        the guest OS.
+        """
+        instance_id = server_ref["instance_id"]
+        logger.info("Hard-reset requested for Vultr instance %s", instance_id)
+        try:
+            self._request("POST", f"/instances/{instance_id}/halt")
+        except Exception as e:
+            logger.warning("Vultr halt during hard_reset failed (continuing): %s", e)
+        # Poll briefly for power=stopped before starting again
+        for _ in range(12):
+            try:
+                inst = self._get_instance(instance_id)
+                if inst.get("power_status") == "stopped":
+                    break
+            except Exception:
+                pass
+            time.sleep(5)
+        self._request("POST", f"/instances/{instance_id}/start")
 
     def restore_snapshot(self, server_ref: dict, snapshot_ref: dict) -> Optional[str]:
         """Restore instance from a snapshot.
@@ -764,6 +824,9 @@ class MockProvider(HypervisorProvider):
 
     def power_on(self, server_ref: dict) -> None:
         logger.info("[MOCK] Power on VM '%s'", self._vm_key(server_ref))
+
+    def hard_reset(self, server_ref: dict) -> None:
+        logger.info("[MOCK] Hard reset VM '%s'", self._vm_key(server_ref))
 
 
 def create_hypervisor_provider(

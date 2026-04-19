@@ -90,6 +90,17 @@ class WindowsConfig:
 
 
 @dataclass
+class ResetRetryConfig:
+    """VM hard-reset + stage retry on post-revert SSH/WinRM timeout.
+
+    See orchestrator/docs/VM_RESET_RETRY_DESIGN.md.
+    """
+    enabled: bool = True
+    wait_sec: int = 180            # wait for SSH/WinRM after hard reset
+    max_per_stage_scope: int = 1   # per design §4.1; knob exposed for ops
+
+
+@dataclass
 class DatabaseConfig:
     """Database configuration supporting both PostgreSQL and SQL Server.
 
@@ -112,6 +123,7 @@ class AppConfig:
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
     windows: WindowsConfig = field(default_factory=WindowsConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    reset_retry: ResetRetryConfig = field(default_factory=ResetRetryConfig)
     credentials_path: str = "config/credentials.json"
     artifacts_dir: str = "artifacts"
     generated_dir: str = "generated"
@@ -158,6 +170,7 @@ def load_config(config_path: str) -> AppConfig:
         emulator=_build_dataclass(EmulatorConfig, raw.get("emulator")),
         windows=_build_dataclass(WindowsConfig, raw.get("windows")),
         database=_build_dataclass(DatabaseConfig, raw.get("database")),
+        reset_retry=_build_dataclass(ResetRetryConfig, raw.get("reset_retry")),
         credentials_path=raw.get("credentials_path", "config/credentials.json"),
         artifacts_dir=raw.get("artifacts_dir", "artifacts"),
         generated_dir=raw.get("generated_dir", "generated"),

@@ -75,6 +75,156 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
     raise TimeoutError(f"Port {port} not reachable on {host} after {timeout_sec}s")
 
 
+def wait_for_ssh_with_reset_retry(
+    *,
+    host: str,
+    os_family: str,
+    timeout_sec: int,
+    reset_retry_cfg,            # ResetRetryConfig
+    provider,                   # HypervisorProvider
+    server_infra_ref: dict,
+    test_run_id: int,
+    server_id: int,
+    stage_name: str,
+    cycle_number: int,
+    restore_entry_snapshot,     # Callable[[], Optional[str]]: reverts to stage entry snapshot, returns new_ip if changed
+    session_factory,            # Callable[[], Session]: yields a fresh DB session (thread-safe use)
+) -> Optional[str]:
+    """Wait for SSH/WinRM; on timeout, attempt one hypervisor hard reset + revert + re-wait.
+
+    Returns:
+        None if the initial wait succeeded.
+        The new IP (or original host) if the retry succeeded — caller must
+        use it because the VM may have come up on a new IP after the reset.
+
+    Raises:
+        TimeoutError: the underlying SSH/WinRM wait timed out and either
+            the retry is disabled, already exhausted, or the retry also
+            failed. The test run should fail when this is raised.
+
+    See orchestrator/docs/VM_RESET_RETRY_DESIGN.md.
+    """
+    from orchestrator.models.orm import TestRunStageRetryORM
+
+    try:
+        wait_for_ssh(host, os_family=os_family, timeout_sec=timeout_sec)
+        return None
+    except TimeoutError as first_err:
+        if not getattr(reset_retry_cfg, "enabled", True):
+            logger.warning(
+                "Reset retry disabled; failing on SSH/WinRM timeout for %s (%s, cycle %d)",
+                host, stage_name, cycle_number,
+            )
+            raise
+
+        # Cap check
+        with session_factory() as s:
+            prior = s.query(TestRunStageRetryORM).filter(
+                TestRunStageRetryORM.test_run_id == test_run_id,
+                TestRunStageRetryORM.server_id == server_id,
+                TestRunStageRetryORM.stage_name == stage_name,
+                TestRunStageRetryORM.cycle_number == cycle_number,
+            ).count()
+        if prior >= getattr(reset_retry_cfg, "max_per_stage_scope", 1):
+            logger.error(
+                "Reset retry exhausted for server=%d stage=%s cycle=%d",
+                server_id, stage_name, cycle_number,
+            )
+            raise
+
+        trigger_reason = (
+            f"SSH/WinRM timeout after revert on {host} "
+            f"(stage={stage_name}, cycle={cycle_number}): {first_err}"
+        )
+        logger.warning("Triggering VM hard reset: %s", trigger_reason)
+
+        # Attempt hard reset
+        try:
+            provider.hard_reset(server_infra_ref)
+        except Exception as e:
+            logger.error("Hard reset failed for server=%d: %s", server_id, e)
+            with session_factory() as s:
+                s.add(TestRunStageRetryORM(
+                    test_run_id=test_run_id, server_id=server_id,
+                    stage_name=stage_name, cycle_number=cycle_number,
+                    outcome="reset_failed",
+                    trigger_reason=trigger_reason,
+                    log_ref=f"hard_reset error: {e}",
+                ))
+                s.commit()
+            raise first_err
+
+        # Wait for SSH/WinRM after the hard reset
+        reset_wait = getattr(reset_retry_cfg, "wait_sec", 180)
+        try:
+            wait_for_ssh(host, os_family=os_family, timeout_sec=reset_wait)
+        except TimeoutError as second_err:
+            logger.error(
+                "Host %s still unreachable after hard reset (waited %ds): %s",
+                host, reset_wait, second_err,
+            )
+            with session_factory() as s:
+                s.add(TestRunStageRetryORM(
+                    test_run_id=test_run_id, server_id=server_id,
+                    stage_name=stage_name, cycle_number=cycle_number,
+                    outcome="reset_ok_retry_failed",
+                    trigger_reason=trigger_reason,
+                    log_ref=f"post-reset wait_for_ssh failed: {second_err}",
+                ))
+                s.commit()
+            raise
+
+        # Revert to stage entry snapshot and re-wait (clean slate for stage retry)
+        try:
+            new_ip = restore_entry_snapshot()
+        except Exception as e:
+            logger.error("Entry-snapshot revert after reset failed: %s", e)
+            with session_factory() as s:
+                s.add(TestRunStageRetryORM(
+                    test_run_id=test_run_id, server_id=server_id,
+                    stage_name=stage_name, cycle_number=cycle_number,
+                    outcome="reset_ok_retry_failed",
+                    trigger_reason=trigger_reason,
+                    log_ref=f"entry-snapshot revert failed: {e}",
+                ))
+                s.commit()
+            raise first_err
+
+        post_host = new_ip or host
+        try:
+            wait_for_ssh(post_host, os_family=os_family, timeout_sec=reset_wait)
+        except TimeoutError as third_err:
+            logger.error(
+                "Host %s unreachable after entry-snapshot revert post-reset: %s",
+                post_host, third_err,
+            )
+            with session_factory() as s:
+                s.add(TestRunStageRetryORM(
+                    test_run_id=test_run_id, server_id=server_id,
+                    stage_name=stage_name, cycle_number=cycle_number,
+                    outcome="reset_ok_retry_failed",
+                    trigger_reason=trigger_reason,
+                    log_ref=f"post-revert wait_for_ssh failed: {third_err}",
+                ))
+                s.commit()
+            raise
+
+        with session_factory() as s:
+            s.add(TestRunStageRetryORM(
+                test_run_id=test_run_id, server_id=server_id,
+                stage_name=stage_name, cycle_number=cycle_number,
+                outcome="reset_ok_retry_succeeded",
+                trigger_reason=trigger_reason,
+                log_ref=f"wait_sec={reset_wait}; post_host={post_host}",
+            ))
+            s.commit()
+        logger.info(
+            "VM hard reset recovered server=%d stage=%s cycle=%d (new_host=%s)",
+            server_id, stage_name, cycle_number, post_host,
+        )
+        return post_host
+
+
 class BaselineExecutionEngine:
     """Executes baseline-compare tests with multi-target barrier pattern."""
 

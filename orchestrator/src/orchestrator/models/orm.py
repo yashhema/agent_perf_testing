@@ -887,3 +887,24 @@ class TestDraftORM(Base):
 
     # Relationships
     lab = relationship("LabORM")
+
+
+# ---------------------------------------------------------------------------
+# TestRunStageRetryORM — VM-reset retries per (run, server, stage, cycle)
+# ---------------------------------------------------------------------------
+class TestRunStageRetryORM(Base):
+    __tablename__ = "test_run_stage_retries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    test_run_id = Column(Integer, ForeignKey("baseline_test_runs.id"), nullable=False)
+    server_id = Column(Integer, ForeignKey("servers.id"), nullable=False)
+    stage_name = Column(String(64), nullable=False)
+    cycle_number = Column(Integer, nullable=False, default=1)
+    attempted_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    # outcome values: reset_ok_retry_succeeded | reset_ok_retry_failed | reset_failed
+    outcome = Column(String(40), nullable=False)
+    trigger_reason = Column(Text, nullable=True)
+    log_ref = Column(Text, nullable=True)
+
+    test_run = relationship("BaselineTestRunORM")
+    server = relationship("ServerORM")

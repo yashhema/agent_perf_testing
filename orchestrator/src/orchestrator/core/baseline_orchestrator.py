@@ -30,7 +30,9 @@ from sqlalchemy.orm import Session
 from orchestrator.config.credentials import CredentialsStore
 from orchestrator.config.settings import AppConfig
 from orchestrator.core import baseline_state_machine as sm
-from orchestrator.core.baseline_execution import ExecutionResult, wait_for_ssh
+from orchestrator.core.baseline_execution import (
+    ExecutionResult, wait_for_ssh, wait_for_ssh_with_reset_retry,
+)
 from orchestrator.core.baseline_validation import BaselinePreFlightValidator
 from orchestrator.core.calibration import CalibrationContext, CalibrationEngine
 from orchestrator.infra.emulator_client import EmulatorClient
@@ -941,7 +943,29 @@ class BaselineOrchestrator:
                                     loadgen.hostname, loadgen.ip_address, new_ip)
                         loadgen.ip_address = new_ip
                         session.commit()
-                    wait_for_ssh(loadgen.ip_address, os_family=loadgen.os_family.value, timeout_sec=120)
+
+                    def _re_revert_loadgen(_lg=loadgen, _snap=clean_snap):
+                        _ip = provider.restore_snapshot(_lg.server_infra_ref, _snap.provider_ref)
+                        provider.wait_for_vm_ready(_lg.server_infra_ref)
+                        return _ip
+
+                    new_host = wait_for_ssh_with_reset_retry(
+                        host=loadgen.ip_address,
+                        os_family=loadgen.os_family.value,
+                        timeout_sec=120,
+                        reset_retry_cfg=self._config.reset_retry,
+                        provider=provider,
+                        server_infra_ref=loadgen.server_infra_ref,
+                        test_run_id=test_run.id,
+                        server_id=loadgen.id,
+                        stage_name="deploying_loadgen",
+                        cycle_number=1,
+                        restore_entry_snapshot=_re_revert_loadgen,
+                        session_factory=SessionLocal,
+                    )
+                    if new_host and new_host != loadgen.ip_address:
+                        loadgen.ip_address = new_host
+                        session.commit()
                     logger.info("Loadgen %s reverted and reachable", loadgen.hostname)
                 else:
                     logger.warning("Loadgen %s has clean_snapshot_id=%d but record not found, skipping revert",
@@ -1237,6 +1261,8 @@ class BaselineOrchestrator:
         emulator_port = self._config.emulator.emulator_api_port
         emu_grp_id = lab.emulator_package_grp_id
         scenario_id = test_run.scenario_id
+        reset_retry_cfg = self._config.reset_retry
+        test_run_id = test_run.id
 
         def _deploy_one_cal_target(target_info):
             """Revert snapshot + deploy emulator on one target. Own DB session for discovery."""
@@ -1257,7 +1283,31 @@ class BaselineOrchestrator:
                     srv.ip_address = new_ip
                     thread_session.commit()
 
-                wait_for_ssh(actual_ip, os_family=server_os_family, timeout_sec=180)
+                def _re_revert_cal():
+                    return BaselineOrchestrator._restore_with_retry(
+                        provider, server_infra_ref, snap_provider_ref,
+                        snap_name, server_hostname,
+                    )
+
+                new_host = wait_for_ssh_with_reset_retry(
+                    host=actual_ip,
+                    os_family=server_os_family,
+                    timeout_sec=180,
+                    reset_retry_cfg=reset_retry_cfg,
+                    provider=provider,
+                    server_infra_ref=server_infra_ref,
+                    test_run_id=test_run_id,
+                    server_id=server_id,
+                    stage_name="deploying_calibration",
+                    cycle_number=1,
+                    restore_entry_snapshot=_re_revert_cal,
+                    session_factory=SessionLocal,
+                )
+                if new_host and new_host != actual_ip:
+                    actual_ip = new_host
+                    srv = thread_session.get(ServerORM, server_id)
+                    srv.ip_address = new_host
+                    thread_session.commit()
 
                 # Discovery (first LP only)
                 if is_first_lp:
@@ -1826,6 +1876,9 @@ class BaselineOrchestrator:
         # Revert + deploy emulator on each target — PARALLEL
         emulator_port = self._config.emulator.emulator_api_port
         emu_grp_id = lab.emulator_package_grp_id
+        reset_retry_cfg = self._config.reset_retry
+        test_run_id = test_run.id
+        cycle_number = current_cycle
 
         def _deploy_one_test_target(target_info):
             """Revert snapshot + deploy emulator on one target for testing."""
@@ -1846,7 +1899,31 @@ class BaselineOrchestrator:
                     srv.ip_address = new_ip
                     thread_session.commit()
 
-                wait_for_ssh(actual_ip, os_family=server_os_family, timeout_sec=180)
+                def _re_revert_test():
+                    return BaselineOrchestrator._restore_with_retry(
+                        provider, server_infra_ref, snap_provider_ref,
+                        snap_name, server_hostname,
+                    )
+
+                new_host = wait_for_ssh_with_reset_retry(
+                    host=actual_ip,
+                    os_family=server_os_family,
+                    timeout_sec=180,
+                    reset_retry_cfg=reset_retry_cfg,
+                    provider=provider,
+                    server_infra_ref=server_infra_ref,
+                    test_run_id=test_run_id,
+                    server_id=server_id,
+                    stage_name="deploying_testing",
+                    cycle_number=cycle_number,
+                    restore_entry_snapshot=_re_revert_test,
+                    session_factory=SessionLocal,
+                )
+                if new_host and new_host != actual_ip:
+                    actual_ip = new_host
+                    srv = thread_session.get(ServerORM, server_id)
+                    srv.ip_address = new_host
+                    thread_session.commit()
 
                 target_cred = self._credentials.get_server_credential(server_id, server_os_family)
                 target_exec = create_executor(
