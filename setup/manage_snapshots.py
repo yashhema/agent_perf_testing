@@ -85,6 +85,35 @@ def _resolve_db_url(config: SetupConfig) -> str:
             f"@{config.postgres_host}:{config.postgres_port}/{config.postgres_db}")
 
 
+class _ServerShim:
+    """Lightweight adapter so call sites that used CSV's ServerEntry fields
+    (.hostname, .ip) keep working against ServerORM rows from the DB."""
+    __slots__ = ("hostname", "ip")
+
+    def __init__(self, hostname: str, ip: str):
+        self.hostname = hostname
+        self.ip = ip
+
+
+def _db_servers(config: SetupConfig):
+    """Return servers from the orchestrator DB (authoritative), not CSV.
+
+    The CSV is only used by the initial provisioning tools — once the
+    orchestrator is running, ServerORM is the source of truth for what
+    servers exist and what their IPs are. Reading from CSV here leads to
+    drift (servers renamed / re-IP'd / added in the UI never land in the
+    CSV, so snapshot sync skips them).
+    """
+    session, engine = _get_db_session(config)
+    try:
+        from orchestrator.models.orm import ServerORM
+        rows = session.query(ServerORM).order_by(ServerORM.hostname).all()
+        return [_ServerShim(r.hostname, r.ip_address) for r in rows]
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def _get_db_session(config: SetupConfig):
     # Re-assert orchestrator/src on sys.path using the resolved repo root,
     # falling back to setup_config.repo_path if the auto-derived path is
@@ -211,10 +240,10 @@ def _wait_for_task(task, action=""):
 def cmd_list(config, hostname):
     """List vSphere snapshots for a server."""
     creds = load_credentials(config.credentials_file)
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
-        print(f"Server '{hostname}' not in servers.csv")
+        print(f"Server '{hostname}' not in the orchestrator DB (servers table)")
         sys.exit(1)
 
     si = _connect_vsphere(config, creds)
@@ -241,7 +270,7 @@ def cmd_list(config, hostname):
 
 def cmd_list_all(config):
     """List vSphere snapshots for all servers."""
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     for server in servers:
         cmd_list(config, server.hostname)
         print()
@@ -250,10 +279,10 @@ def cmd_list_all(config):
 def cmd_create(config, hostname, snapshot_name, description=""):
     """Create a VM snapshot in vSphere and register it in DB."""
     creds = load_credentials(config.credentials_file)
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
-        print(f"Server '{hostname}' not in servers.csv")
+        print(f"Server '{hostname}' not in the orchestrator DB (servers table)")
         sys.exit(1)
 
     # Create in vSphere
@@ -291,10 +320,10 @@ def cmd_create(config, hostname, snapshot_name, description=""):
 def cmd_delete(config, hostname, snapshot_name):
     """Delete a VM snapshot from vSphere and DB."""
     creds = load_credentials(config.credentials_file)
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
-        print(f"Server '{hostname}' not in servers.csv")
+        print(f"Server '{hostname}' not in the orchestrator DB (servers table)")
         sys.exit(1)
 
     # Delete from vSphere
@@ -325,10 +354,10 @@ def cmd_delete(config, hostname, snapshot_name):
 def cmd_sync(config, hostname):
     """Sync all vSphere snapshots to DB for a server."""
     creds = load_credentials(config.credentials_file)
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     server = next((s for s in servers if s.hostname.lower() == hostname.lower()), None)
     if not server:
-        print(f"Server '{hostname}' not in servers.csv")
+        print(f"Server '{hostname}' not in the orchestrator DB (servers table)")
         sys.exit(1)
 
     si = _connect_vsphere(config, creds)
@@ -356,7 +385,7 @@ def cmd_sync(config, hostname):
 
 def cmd_sync_all(config):
     """Sync all vSphere snapshots to DB for all servers."""
-    servers = load_servers(config.servers_file)
+    servers = _db_servers(config)
     for server in servers:
         cmd_sync(config, server.hostname)
 
