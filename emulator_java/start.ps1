@@ -2,7 +2,7 @@
 # Equivalent to Python emulator's start.ps1
 
 $ErrorActionPreference = "Continue"
-$emulatorDir = "C:\emulator"
+$emulatorDir = "D:\emulator"
 
 Set-Location $emulatorDir
 
