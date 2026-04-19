@@ -678,6 +678,17 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)-5s] %(message)s")
     config = load_config(CONFIG_FILE)
 
+    # Ignore whatever repo_path setup_config.yaml declares — that field is
+    # only meaningful on the initial-provisioning host. The real repo root
+    # is the one this script is running from (<repo>/setup/<this>), so
+    # override it to prevent any downstream code from reaching a stale
+    # /opt/agent_perf_testing path on a dev laptop where the repo lives
+    # somewhere else.
+    if config.repo_path != _AUTO_REPO_ROOT:
+        logger.info("Overriding repo_path '%s' -> '%s' (auto-detected from script location)",
+                    config.repo_path, _AUTO_REPO_ROOT)
+        config.repo_path = _AUTO_REPO_ROOT
+
     if args.command == "list":
         cmd_list(config, args.hostname)
     elif args.command == "list-all":
