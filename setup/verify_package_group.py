@@ -309,13 +309,31 @@ def _is_windows_path(p):
     return "\\" in (p or "")
 
 
+ORCH_DIR = os.path.join(REPO_ROOT, "orchestrator")
+
+
+def _resolve_local(path_str):
+    """Resolve a PackageGroupMember.path. Relative paths resolve against
+    orchestrator/ (same convention the main orchestrator uses at runtime).
+    """
+    if os.path.isabs(path_str):
+        return path_str
+    return os.path.normpath(os.path.join(ORCH_DIR, path_str))
+
+
 def _validate_local_path(label, local_path):
-    if not os.path.isfile(local_path):
-        raise CheckFailed(
-            f"{label} local file does not exist: {local_path}. "
-            f"Fix: correct PackageGroupMember.path, or build the artifact."
-        )
-    _ok(f"{label} local file exists: {local_path} ({os.path.getsize(local_path)} bytes)")
+    resolved = _resolve_local(local_path)
+    if not os.path.isfile(resolved):
+        # Also check raw (in case someone ran from a different dir)
+        if not os.path.isfile(local_path):
+            raise CheckFailed(
+                f"{label} local file does not exist. "
+                f"stored path: {local_path!r}  resolved: {resolved!r}. "
+                f"Fix: build the artifact, or correct PackageGroupMember.path."
+            )
+        resolved = local_path
+    _ok(f"{label} local file exists: {resolved} ({os.path.getsize(resolved)} bytes)")
+    return resolved
 
 
 def _run_remote(executor, label, cmd, timeout_sec=300):
@@ -349,7 +367,7 @@ def check_member(executor, server, member, group_name):
     _info(f"root_install:   {member.root_install_path}")
 
     # (a) local artifact exists
-    _validate_local_path("path", member.path)
+    resolved_pkg_path = _validate_local_path("path", member.path)
 
     # (b) prereq_script exists locally; upload + run (if set)
     if member.prereq_script:
@@ -379,9 +397,9 @@ def check_member(executor, server, member, group_name):
     has_file_placeholder = member.extraction_command and "{file}" in member.extraction_command
     if has_file_placeholder:
         if _is_windows_path(rip):
-            upload_to = f"C:\\Windows\\Temp\\_pkg_{Path(member.path).name}"
+            upload_to = f"C:\\Windows\\Temp\\_pkg_{Path(resolved_pkg_path).name}"
         else:
-            upload_to = f"/tmp/_pkg_{Path(member.path).name}"
+            upload_to = f"/tmp/_pkg_{Path(resolved_pkg_path).name}"
     else:
         upload_to = rip
         # Ensure parent dir exists
@@ -395,7 +413,7 @@ def check_member(executor, server, member, group_name):
                 f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{parent}\'"',
             )
     try:
-        executor.upload(member.path, upload_to)
+        executor.upload(resolved_pkg_path, upload_to)
     except Exception as e:
         raise CheckFailed(
             f"Upload to {upload_to} failed: {e}. Check permissions on "
