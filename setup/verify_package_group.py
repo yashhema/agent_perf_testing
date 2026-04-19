@@ -644,36 +644,54 @@ def check_member(executor, server, member, group_name):
             cmd = f"sudo bash -c {cmd!r}"
         _run_remote(executor, "install_command", cmd, timeout_sec=600)
 
-    # (f) status_command (must succeed now that install ran)
-    if member.status_command:
-        _run_remote(executor, "status_command", member.status_command)
+    # status_command is used ONLY as a post-run liveness probe here. Running
+    # it before run_command would fail for packages whose status_command is
+    # a health-endpoint check (e.g. the emulator's /api/v1/health), because
+    # nothing is running yet. Packages that wire status_command as an
+    # "is-installed?" check still get implicitly validated when extraction
+    # and install commands succeed above.
 
-    # (g) run_command — start, wait briefly, check alive, then kill
+    # (g) run_command — start; poll status_command for liveness up to 30s
     if member.run_command:
         _info(f"run_command: {member.run_command}")
-        _info("Starting run_command in background, waiting 5s for liveness...")
-        # Best-effort background start
         if server.os_family.value == "windows":
-            start = (
-                f'powershell -Command "Start-Process -FilePath cmd.exe '
-                f"-ArgumentList '/c',{member.run_command!r} -WindowStyle Hidden"
-                f'"'
-            )
+            # On Windows the run_command is expected to be self-backgrounding
+            # (typically powershell -Command "Start-Process -WindowStyle Hidden ...").
+            # Wrapping it in another Start-Process/cmd nest mangles the quoting
+            # and hides real errors — execute it directly instead.
+            start = member.run_command
         else:
             start = f"nohup bash -lc {member.run_command!r} >/tmp/_vpg_run.log 2>&1 &"
         executor.execute(start, timeout_sec=30)
-        time.sleep(5)
+
         if member.status_command:
-            result = executor.execute(member.status_command)
-            if not result.success:
+            liveness_budget_sec = 30
+            poll_every_sec = 3
+            deadline = time.time() + liveness_budget_sec
+            last_result = None
+            attempts = 0
+            while time.time() < deadline:
+                attempts += 1
+                last_result = executor.execute(member.status_command)
+                if last_result.success:
+                    _ok(
+                        f"run_command is alive per status_command "
+                        f"(after ~{attempts * poll_every_sec}s)"
+                    )
+                    break
+                time.sleep(poll_every_sec)
+            else:
+                stdout = (last_result.stdout if last_result else "").strip()
+                stderr = (last_result.stderr if last_result else "").strip()
                 raise CheckFailed(
-                    f"run_command started but status_command fails after "
-                    f"5s (exit={result.exit_code}). "
-                    f"stdout={result.stdout!r} stderr={result.stderr!r}"
+                    f"run_command started but status_command never succeeded "
+                    f"within {liveness_budget_sec}s "
+                    f"(last exit={last_result.exit_code if last_result else '?'}). "
+                    f"stdout={stdout!r} stderr={stderr!r}"
                 )
-            _ok("run_command is alive per status_command")
         else:
-            _info("No status_command — skipping liveness probe")
+            _info("No status_command — skipping liveness probe (5s settle)")
+            time.sleep(5)
 
     # (h) output_path exists after run_command (if both set)
     if member.run_command and member.output_path:
