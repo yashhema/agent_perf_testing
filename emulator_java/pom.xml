@@ -22,8 +22,10 @@
         <java.version>17</java.version>
         <oshi.version>6.6.5</oshi.version>
         <!-- Override Spring Boot 3.3.5 default (10.1.31) to pick up
-             CVE-2024-56337 fix. Org policy allows 10.1.34 (not .35). -->
-        <tomcat.version>10.1.34</tomcat.version>
+             CVE-2024-56337, CVE-2025-24813, and CVE-2026-29145 fixes.
+             Nexus range 10.1.50-10.1.54 available; .54 is latest and
+             clean of all currently published CVEs. -->
+        <tomcat.version>10.1.54</tomcat.version>
     </properties>
 
     <dependencies>
