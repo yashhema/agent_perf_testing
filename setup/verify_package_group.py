@@ -336,8 +336,16 @@ def revert_server(session, credentials, server):
     )
     _info(f"Post-revert current snapshot id: {post_current!r} (expected ~ {expected_id!r})")
 
+    def _normalize_snap_id(x):
+        """Reduce vSphere's id forms ('16' and 'snapshot-16') to the same
+        integer string for cross-API comparison."""
+        s = str(x)
+        if s.startswith("snapshot-"):
+            s = s[len("snapshot-"):]
+        return s
+
     if post_current is not None and expected_id is not None:
-        if str(post_current) == str(expected_id):
+        if _normalize_snap_id(post_current) == _normalize_snap_id(expected_id):
             _ok(f"Revert verified (id match) — current snapshot = {post_current}")
         else:
             # id-format fallback: look up the snapshot the hypervisor currently
@@ -345,7 +353,11 @@ def revert_server(session, credentials, server):
             # the id in a different string form than what the current-snapshot
             # getter returns (vSphere: .id vs ._moId). A name match means the
             # revert actually worked; only a name mismatch is a real failure.
-            hit = next((s for s in live if str(s.id) == str(post_current)), None)
+            hit = next(
+                (s for s in live
+                 if _normalize_snap_id(s.id) == _normalize_snap_id(post_current)),
+                None,
+            )
             if hit and hit.name == snap.name:
                 _ok(
                     f"Revert verified by name — hypervisor current id={post_current!r} "
