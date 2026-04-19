@@ -185,16 +185,67 @@ def _get_server_by_hostname(session, hostname: str):
 # vSphere connection
 # ---------------------------------------------------------------------------
 
+def _resolve_vsphere_endpoint(config: SetupConfig):
+    """Prefer LabORM.hypervisor_manager_url/port from the DB. Fall back
+    to setup_config.yaml only if no vSphere lab is registered. This is
+    the same data the main app uses, so the two stay in sync.
+    """
+    try:
+        session, engine = _get_db_session(config)
+    except Exception as e:
+        logger.warning("Could not open DB for vSphere endpoint lookup (%s); "
+                       "falling back to setup_config.yaml", e)
+        return config.vsphere_host, config.vsphere_port
+
+    try:
+        from orchestrator.models.orm import LabORM
+        labs = session.query(LabORM).all()
+        vsphere_labs = [l for l in labs if str(l.hypervisor_type.value) == "vsphere"]
+        if not vsphere_labs:
+            logger.info("No vSphere lab in DB; using setup_config.yaml vsphere host")
+            return config.vsphere_host, config.vsphere_port
+        if len(vsphere_labs) > 1:
+            logger.warning(
+                "Multiple vSphere labs in DB; using '%s' (id=%d). "
+                "Other labs: %s",
+                vsphere_labs[0].name, vsphere_labs[0].id,
+                [(l.name, l.id) for l in vsphere_labs[1:]],
+            )
+        lab = vsphere_labs[0]
+        url = lab.hypervisor_manager_url
+        port = lab.hypervisor_manager_port or 443
+        # URL in DB may be bare host or http(s)://host
+        host = url
+        for prefix in ("https://", "http://"):
+            if host.lower().startswith(prefix):
+                host = host[len(prefix):]
+        host = host.rstrip("/")
+        # strip embedded ":port" if present
+        if ":" in host and host.count(":") == 1:
+            host, _, maybe_port = host.partition(":")
+            try:
+                port = int(maybe_port) or port
+            except ValueError:
+                pass
+        logger.info("Using vSphere endpoint from DB lab '%s': %s:%s",
+                    lab.name, host, port)
+        return host, port
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def _connect_vsphere(config: SetupConfig, creds):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
 
+    host, port = _resolve_vsphere_endpoint(config)
     si = SmartConnect(
-        host=config.vsphere_host,
+        host=host,
         user=creds.vsphere_user,
         pwd=creds.vsphere_pass,
-        port=config.vsphere_port,
+        port=port,
         sslContext=context,
     )
     return si
