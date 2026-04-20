@@ -1,0 +1,573 @@
+{% extends "base.html" %}
+{% block title %}Agent Installers - Orchestrator{% endblock %}
+{% block page_header %}<strong>Agent Installers</strong> — Non-managed installer definitions{% endblock %}
+
+{% block content %}
+<div class="alert alert-light border mb-4" style="font-size:.9rem">
+  <i class="bi bi-info-circle me-1 text-primary"></i>
+  Each <strong>Agent Installer</strong> row is an (agent, OS regex) pair describing how to download,
+  extract, install, uninstall, and status-check a non-managed agent package on a target.
+  Pick an agent below, then manage its per-OS installers. Step commands run verbatim on the target
+  (dumb pipe — no sudo injection or shell wrapping).
+</div>
+
+<!-- Agent list -->
+<div class="card shadow-sm mb-4">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <h6 class="mb-0">Agents</h6>
+    <small class="text-muted">Click an agent to manage its installers</small>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover mb-0">
+        <thead><tr>
+          <th>ID</th><th>Name</th><th>Vendor</th><th>Type</th><th>Installers</th>
+        </tr></thead>
+        <tbody id="agents-body">
+          <tr><td colspan="5" class="text-center text-muted py-3">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Installers for selected agent -->
+<div class="card shadow-sm mb-4" id="installers-panel" style="display:none;">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <h6 class="mb-0" id="installers-panel-title">Installers</h6>
+    <button class="btn btn-sm btn-primary" onclick="showCreateInstaller()">
+      <i class="bi bi-plus me-1"></i>Add Installer for this Agent
+    </button>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover mb-0">
+        <thead><tr>
+          <th>ID</th><th>OS Regex</th><th>Package URL</th><th>Script?</th>
+          <th>Install Steps</th><th>Uninstall Steps</th><th>Timeout</th><th>Actions</th>
+        </tr></thead>
+        <tbody id="installers-body">
+          <tr><td colspan="8" class="text-center text-muted py-3">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Create/Edit Installer Modal -->
+<div class="modal fade" id="installer-modal" tabindex="-1">
+  <div class="modal-dialog modal-xl">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="installer-modal-title">Create Installer</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="installer-edit-id">
+        <input type="hidden" id="installer-agent-id">
+
+        <!-- Section 1: Identity -->
+        <div class="row g-3 mb-3">
+          <div class="col-md-4">
+            <label class="form-label">Agent</label>
+            <div><span class="badge bg-info" id="installer-agent-badge">-</span></div>
+          </div>
+          <div class="col-md-5">
+            <label class="form-label">OS Match Regex *</label>
+            <input type="text" class="form-control" id="installer-os-regex"
+                   placeholder="rhel|rocky|centos">
+            <small class="text-muted" id="installer-os-regex-help">Matched against server OS vendor.</small>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Command Timeout (sec)</label>
+            <input type="number" class="form-control" id="installer-timeout" placeholder="1800">
+            <small class="text-muted">Default 1800.</small>
+          </div>
+        </div>
+
+        <!-- Section 2: Agent Package -->
+        <div class="card mb-3">
+          <div class="card-header py-2"><strong>Agent Package</strong></div>
+          <div class="card-body">
+            <div class="row g-3">
+              <div class="col-md-12">
+                <label class="form-label">Package URL *</label>
+                <input type="text" class="form-control" id="installer-agent-url"
+                       placeholder="https://example.com/agent.tar.gz">
+              </div>
+              <div class="col-md-12">
+                <label class="form-label">Download Command *</label>
+                <textarea class="form-control font-monospace" id="installer-agent-dl" rows="2"
+                          placeholder="curl -fsSL {agent_package_url} -o /tmp/agent.tar.gz"></textarea>
+                <small class="text-muted">Placeholder: <code>{agent_package_url}</code>. Runs on target.</small>
+              </div>
+              <div class="col-md-5">
+                <label class="form-label">Extraction Path *</label>
+                <input type="text" class="form-control" id="installer-agent-extract-path"
+                       placeholder="/opt/agent">
+              </div>
+              <div class="col-md-7">
+                <label class="form-label">Extraction Command *</label>
+                <textarea class="form-control font-monospace" id="installer-agent-extract-cmd" rows="2"
+                          placeholder="tar -xzf /tmp/agent.tar.gz -C /opt/agent"></textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 3: Script Package (optional) -->
+        <div class="card mb-3">
+          <div class="card-header py-2 d-flex align-items-center">
+            <div class="form-check form-switch me-2 mb-0">
+              <input class="form-check-input" type="checkbox" id="installer-script-toggle"
+                     onchange="toggleScriptPackage()">
+            </div>
+            <strong>Script Package (optional)</strong>
+          </div>
+          <div class="card-body" id="installer-script-body" style="display:none;">
+            <div class="row g-3">
+              <div class="col-md-12">
+                <label class="form-label">Script Package URL</label>
+                <input type="text" class="form-control" id="installer-script-url">
+              </div>
+              <div class="col-md-12">
+                <label class="form-label">Download Command</label>
+                <textarea class="form-control font-monospace" id="installer-script-dl" rows="2"
+                          placeholder="curl -fsSL {script_package_url} -o /tmp/scripts.tar.gz"></textarea>
+                <small class="text-muted">Placeholder: <code>{script_package_url}</code>.</small>
+              </div>
+              <div class="col-md-5">
+                <label class="form-label">Extraction Path</label>
+                <input type="text" class="form-control" id="installer-script-extract-path">
+              </div>
+              <div class="col-md-7">
+                <label class="form-label">Extraction Command</label>
+                <textarea class="form-control font-monospace" id="installer-script-extract-cmd" rows="2"></textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Placeholder help -->
+        <div class="alert alert-light py-2 mb-3" style="font-size:.82rem">
+          <strong>Step placeholders:</strong>
+          <code>{agent_package}</code>,
+          <code>{agent_extract_dir}</code>,
+          <code>{script_package}</code>,
+          <code>{script_extract_dir}</code>
+          — resolved at execution time. Each step's <code>cmd</code> is substituted verbatim.
+        </div>
+
+        <!-- Section 4: Install Steps -->
+        <div class="card mb-3">
+          <div class="card-header py-2 d-flex justify-content-between align-items-center">
+            <strong>Install Steps *</strong>
+            <button class="btn btn-sm btn-outline-primary" onclick="addStep('install')">
+              <i class="bi bi-plus"></i> Add Step
+            </button>
+          </div>
+          <div class="card-body">
+            <div id="install-steps"></div>
+            <div id="install-steps-empty" class="text-muted small" style="display:none;">
+              At least one install step is required.
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 5: Uninstall Steps (optional) -->
+        <div class="card mb-3">
+          <div class="card-header py-2 d-flex justify-content-between align-items-center">
+            <strong>Uninstall Steps (optional)</strong>
+            <button class="btn btn-sm btn-outline-primary" onclick="addStep('uninstall')">
+              <i class="bi bi-plus"></i> Add Step
+            </button>
+          </div>
+          <div class="card-body">
+            <div id="uninstall-steps"></div>
+            <div id="uninstall-steps-empty" class="text-muted small">No uninstall steps (stored as null).</div>
+          </div>
+        </div>
+
+        <!-- Section 6: Status Command -->
+        <div class="mb-2">
+          <label class="form-label">Status Command *</label>
+          <textarea class="form-control font-monospace" id="installer-status-cmd" rows="2"
+                    placeholder="systemctl is-active agentd"></textarea>
+          <small class="text-muted">Single command run on target to check install health.</small>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="saveInstaller()">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let selectedAgentId = null;
+let agentsCache = [];
+let installerCounts = {};
+
+// ---------- Load agents ----------
+document.addEventListener('DOMContentLoaded', async () => {
+  await loadAgents();
+});
+
+async function loadAgents() {
+  try {
+    agentsCache = await API.get('/api/admin/agents');
+    const tbody = document.getElementById('agents-body');
+    if (agentsCache.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">No agents configured. Create one on the Agents page.</td></tr>';
+      return;
+    }
+    const allInstallers = await API.get('/api/admin/agent-installers');
+    installerCounts = {};
+    for (const i of allInstallers) {
+      installerCounts[i.agent_id] = (installerCounts[i.agent_id] || 0) + 1;
+    }
+    tbody.innerHTML = agentsCache.map(a => {
+      const count = installerCounts[a.id] || 0;
+      const badge = count > 0
+        ? `<span class="badge bg-success">${count}</span>`
+        : `<span class="badge bg-warning">none</span>`;
+      return `<tr class="${selectedAgentId === a.id ? 'table-active' : ''}">
+        <td>${a.id}</td>
+        <td><a href="#" onclick="selectAgent(${a.id}); return false;"><strong>${escHtml(a.name)}</strong></a></td>
+        <td>${escHtml(a.vendor || '-')}</td>
+        <td><span class="badge bg-info">${a.agent_type}</span></td>
+        <td>${badge}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function selectAgent(id) {
+  selectedAgentId = id;
+  const agent = agentsCache.find(a => a.id === id);
+  document.getElementById('installers-panel').style.display = '';
+  document.getElementById('installers-panel-title').textContent = 'Installers for ' + (agent ? agent.name : '');
+  await loadAgents();
+  await loadInstallers();
+}
+
+// ---------- Installers list ----------
+async function loadInstallers() {
+  if (!selectedAgentId) return;
+  try {
+    const rows = await API.get('/api/admin/agent-installers?agent_id=' + selectedAgentId);
+    const tbody = document.getElementById('installers-body');
+    if (rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-3">No installers for this agent yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => {
+      const scriptBadge = r.script_package_url
+        ? '<span class="badge bg-secondary">yes</span>'
+        : '<span class="badge bg-light text-dark border">no</span>';
+      const installN = Array.isArray(r.install_command) ? r.install_command.length : 0;
+      const uninstallN = Array.isArray(r.uninstall_command) ? r.uninstall_command.length : 0;
+      const url = r.agent_package_url || '';
+      const urlShort = url.length > 50 ? url.slice(0, 47) + '...' : url;
+      return `<tr>
+        <td>${r.id}</td>
+        <td><code>${escHtml(r.os_match_regex)}</code></td>
+        <td><small title="${escHtml(url)}">${escHtml(urlShort)}</small></td>
+        <td>${scriptBadge}</td>
+        <td><span class="badge bg-primary">${installN}</span></td>
+        <td>${uninstallN > 0 ? `<span class="badge bg-primary">${uninstallN}</span>` : '<span class="text-muted">-</span>'}</td>
+        <td>${r.command_timeout_sec != null ? r.command_timeout_sec + 's' : '<span class="text-muted">1800s</span>'}</td>
+        <td class="text-nowrap">
+          <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditInstaller(${r.id})" title="Edit"><i class="bi bi-pencil"></i></button>
+          <button class="btn btn-sm btn-outline-danger" onclick="deleteInstaller(${r.id})" title="Delete"><i class="bi bi-trash"></i></button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+// ---------- Modal open ----------
+function showCreateInstaller() {
+  if (!selectedAgentId) return;
+  const agent = agentsCache.find(a => a.id === selectedAgentId);
+  document.getElementById('installer-modal-title').textContent = 'Create Installer';
+  document.getElementById('installer-edit-id').value = '';
+  document.getElementById('installer-agent-id').value = selectedAgentId;
+  document.getElementById('installer-agent-badge').textContent = agent ? agent.name : '';
+  resetForm();
+  new bootstrap.Modal(document.getElementById('installer-modal')).show();
+}
+
+async function showEditInstaller(id) {
+  try {
+    const r = await API.get('/api/admin/agent-installers/' + id);
+    const agent = agentsCache.find(a => a.id === r.agent_id);
+    document.getElementById('installer-modal-title').textContent = 'Edit Installer #' + id;
+    document.getElementById('installer-edit-id').value = id;
+    document.getElementById('installer-agent-id').value = r.agent_id;
+    document.getElementById('installer-agent-badge').textContent = agent ? agent.name : ('agent #' + r.agent_id);
+    resetForm();
+    document.getElementById('installer-os-regex').value = r.os_match_regex || '';
+    document.getElementById('installer-timeout').value = r.command_timeout_sec != null ? r.command_timeout_sec : '';
+    document.getElementById('installer-agent-url').value = r.agent_package_url || '';
+    document.getElementById('installer-agent-dl').value = r.agent_package_download_command || '';
+    document.getElementById('installer-agent-extract-path').value = r.agent_package_extraction_path || '';
+    document.getElementById('installer-agent-extract-cmd').value = r.agent_package_extraction_command || '';
+    const hasScript = !!(r.script_package_url || r.script_package_download_command
+      || r.script_package_extraction_path || r.script_package_extraction_command);
+    document.getElementById('installer-script-toggle').checked = hasScript;
+    toggleScriptPackage();
+    document.getElementById('installer-script-url').value = r.script_package_url || '';
+    document.getElementById('installer-script-dl').value = r.script_package_download_command || '';
+    document.getElementById('installer-script-extract-path').value = r.script_package_extraction_path || '';
+    document.getElementById('installer-script-extract-cmd').value = r.script_package_extraction_command || '';
+    document.getElementById('installer-status-cmd').value = r.status_command || '';
+    renderSteps('install', r.install_command || []);
+    renderSteps('uninstall', r.uninstall_command || []);
+    new bootstrap.Modal(document.getElementById('installer-modal')).show();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+function resetForm() {
+  document.getElementById('installer-os-regex').value = '';
+  document.getElementById('installer-timeout').value = '';
+  document.getElementById('installer-agent-url').value = '';
+  document.getElementById('installer-agent-dl').value = '';
+  document.getElementById('installer-agent-extract-path').value = '';
+  document.getElementById('installer-agent-extract-cmd').value = '';
+  document.getElementById('installer-script-toggle').checked = false;
+  toggleScriptPackage();
+  document.getElementById('installer-script-url').value = '';
+  document.getElementById('installer-script-dl').value = '';
+  document.getElementById('installer-script-extract-path').value = '';
+  document.getElementById('installer-script-extract-cmd').value = '';
+  document.getElementById('installer-status-cmd').value = '';
+  renderSteps('install', []);
+  renderSteps('uninstall', []);
+}
+
+function toggleScriptPackage() {
+  const on = document.getElementById('installer-script-toggle').checked;
+  document.getElementById('installer-script-body').style.display = on ? '' : 'none';
+}
+
+// ---------- Step cards ----------
+// list: 'install' | 'uninstall'. State stored in hidden array on container dataset.
+function renderSteps(list, arr) {
+  const container = document.getElementById(list + '-steps');
+  const emptyEl = document.getElementById(list + '-steps-empty');
+  container.dataset.steps = JSON.stringify(arr);
+  if (!arr || arr.length === 0) {
+    container.innerHTML = '';
+    if (emptyEl) emptyEl.style.display = '';
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = 'none';
+  container.innerHTML = arr.map((s, i) => stepCardHtml(list, i, arr.length, s)).join('');
+}
+
+function stepCardHtml(list, idx, total, s) {
+  const where = s.where || 'target';
+  const cwdDisabled = where !== 'orchestrator' ? 'disabled' : '';
+  const logDisabled = where === 'orchestrator' ? 'disabled' : '';
+  const safeCmd = escHtml(s.cmd || '');
+  const safeCwd = escHtml(s.cwd || '');
+  const safeLog = escHtml(s.log_path || '');
+  const safeRegex = escHtml(s.success_regex || '');
+  const upBtn = idx > 0 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},-1)" title="Move up"><i class="bi bi-arrow-up"></i></button>` : '';
+  const downBtn = idx < total - 1 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},1)" title="Move down"><i class="bi bi-arrow-down"></i></button>` : '';
+  return `
+    <div class="card mb-2 border">
+      <div class="card-header py-1 px-2 d-flex justify-content-between align-items-center bg-light">
+        <strong class="small">Step ${idx + 1}</strong>
+        <div class="btn-group btn-group-sm">
+          ${upBtn}${downBtn}
+          <button class="btn btn-sm btn-outline-danger" onclick="removeStep('${list}',${idx})" title="Delete"><i class="bi bi-trash"></i></button>
+        </div>
+      </div>
+      <div class="card-body py-2 px-2">
+        <div class="mb-2">
+          <label class="form-label small mb-1">Command *</label>
+          <textarea class="form-control form-control-sm font-monospace step-cmd" rows="2"
+                    data-list="${list}" data-idx="${idx}" data-field="cmd"
+                    onchange="updateStepField(this)">${safeCmd}</textarea>
+        </div>
+        <div class="row g-2">
+          <div class="col-md-3">
+            <label class="form-label small mb-1">Where</label>
+            <select class="form-select form-select-sm"
+                    data-list="${list}" data-idx="${idx}" data-field="where"
+                    onchange="updateStepField(this); renderSteps('${list}', getSteps('${list}'))">
+              <option value="target" ${where === 'target' ? 'selected' : ''}>target</option>
+              <option value="orchestrator" ${where === 'orchestrator' ? 'selected' : ''}>orchestrator</option>
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small mb-1">CWD <small class="text-muted">(orchestrator only)</small></label>
+            <input type="text" class="form-control form-control-sm" ${cwdDisabled} value="${safeCwd}"
+                   data-list="${list}" data-idx="${idx}" data-field="cwd"
+                   onchange="updateStepField(this)">
+          </div>
+          <div class="col-md-5">
+            <label class="form-label small mb-1">Log Path <small class="text-muted">(target only)</small></label>
+            <input type="text" class="form-control form-control-sm" ${logDisabled} value="${safeLog}"
+                   data-list="${list}" data-idx="${idx}" data-field="log_path"
+                   onchange="updateStepField(this)">
+          </div>
+        </div>
+        <div class="mt-2">
+          <label class="form-label small mb-1">Success Regex <small class="text-muted">(optional)</small></label>
+          <input type="text" class="form-control form-control-sm font-monospace" value="${safeRegex}"
+                 data-list="${list}" data-idx="${idx}" data-field="success_regex"
+                 onchange="updateStepField(this); validateRegex(this)">
+        </div>
+      </div>
+    </div>`;
+}
+
+function getSteps(list) {
+  const c = document.getElementById(list + '-steps');
+  try { return JSON.parse(c.dataset.steps || '[]'); } catch { return []; }
+}
+
+function setSteps(list, arr) {
+  document.getElementById(list + '-steps').dataset.steps = JSON.stringify(arr);
+}
+
+function updateStepField(el) {
+  const list = el.dataset.list;
+  const idx = parseInt(el.dataset.idx, 10);
+  const field = el.dataset.field;
+  const arr = getSteps(list);
+  if (!arr[idx]) arr[idx] = { cmd: '', where: 'target' };
+  let val = el.value;
+  if (field === 'cwd' || field === 'log_path' || field === 'success_regex') {
+    val = val.trim() === '' ? null : val;
+  }
+  arr[idx][field] = val;
+  setSteps(list, arr);
+}
+
+function addStep(list) {
+  const arr = getSteps(list);
+  arr.push({ cmd: '', where: 'target' });
+  renderSteps(list, arr);
+}
+
+function removeStep(list, idx) {
+  if (!confirm('Remove step ' + (idx + 1) + '?')) return;
+  const arr = getSteps(list);
+  arr.splice(idx, 1);
+  renderSteps(list, arr);
+}
+
+function moveStep(list, idx, dir) {
+  const arr = getSteps(list);
+  const j = idx + dir;
+  if (j < 0 || j >= arr.length) return;
+  [arr[idx], arr[j]] = [arr[j], arr[idx]];
+  renderSteps(list, arr);
+}
+
+function validateRegex(el) {
+  const v = el.value;
+  if (!v) { el.classList.remove('is-invalid'); return; }
+  try { new RegExp(v); el.classList.remove('is-invalid'); }
+  catch { el.classList.add('is-invalid'); }
+}
+
+// ---------- Save ----------
+async function saveInstaller() {
+  const editId = document.getElementById('installer-edit-id').value;
+  const agentId = parseInt(document.getElementById('installer-agent-id').value, 10);
+
+  const osRegex = document.getElementById('installer-os-regex').value.trim();
+  if (!osRegex) { showToast('OS Match Regex is required', 'warning'); return; }
+  try { new RegExp(osRegex); }
+  catch { showToast('OS Match Regex is not a valid regex', 'warning'); return; }
+
+  const installSteps = getSteps('install');
+  if (installSteps.length === 0) {
+    showToast('At least one install step is required', 'warning'); return;
+  }
+  const stepError = validateStepList(installSteps, 'install');
+  if (stepError) { showToast(stepError, 'warning'); return; }
+  const uninstallSteps = getSteps('uninstall');
+  const unError = validateStepList(uninstallSteps, 'uninstall');
+  if (unError) { showToast(unError, 'warning'); return; }
+
+  const scriptOn = document.getElementById('installer-script-toggle').checked;
+  const tmo = document.getElementById('installer-timeout').value;
+
+  const body = {
+    agent_id: agentId,
+    os_match_regex: osRegex,
+    agent_package_url: document.getElementById('installer-agent-url').value.trim(),
+    agent_package_download_command: document.getElementById('installer-agent-dl').value,
+    agent_package_extraction_path: document.getElementById('installer-agent-extract-path').value.trim(),
+    agent_package_extraction_command: document.getElementById('installer-agent-extract-cmd').value,
+    script_package_url: scriptOn ? (document.getElementById('installer-script-url').value.trim() || null) : null,
+    script_package_download_command: scriptOn ? (document.getElementById('installer-script-dl').value || null) : null,
+    script_package_extraction_path: scriptOn ? (document.getElementById('installer-script-extract-path').value.trim() || null) : null,
+    script_package_extraction_command: scriptOn ? (document.getElementById('installer-script-extract-cmd').value || null) : null,
+    install_command: installSteps.map(cleanStep),
+    uninstall_command: uninstallSteps.length ? uninstallSteps.map(cleanStep) : null,
+    status_command: document.getElementById('installer-status-cmd').value,
+    command_timeout_sec: tmo ? parseInt(tmo, 10) : null,
+  };
+
+  if (!body.agent_package_url) { showToast('Agent Package URL is required', 'warning'); return; }
+  if (!body.agent_package_download_command.trim()) { showToast('Agent Download Command is required', 'warning'); return; }
+  if (!body.agent_package_extraction_path) { showToast('Agent Extraction Path is required', 'warning'); return; }
+  if (!body.agent_package_extraction_command.trim()) { showToast('Agent Extraction Command is required', 'warning'); return; }
+  if (!body.status_command.trim()) { showToast('Status Command is required', 'warning'); return; }
+
+  try {
+    if (editId) {
+      await API.put('/api/admin/agent-installers/' + editId, body);
+      showToast('Installer updated');
+    } else {
+      await API.post('/api/admin/agent-installers', body);
+      showToast('Installer created');
+    }
+    bootstrap.Modal.getInstance(document.getElementById('installer-modal')).hide();
+    await loadInstallers();
+    await loadAgents();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+function cleanStep(s) {
+  const out = { cmd: s.cmd, where: s.where || 'target' };
+  if (s.cwd) out.cwd = s.cwd;
+  if (s.log_path) out.log_path = s.log_path;
+  if (s.success_regex) out.success_regex = s.success_regex;
+  return out;
+}
+
+function validateStepList(arr, label) {
+  for (let i = 0; i < arr.length; i++) {
+    const s = arr[i];
+    if (!s.cmd || !s.cmd.trim()) return `${label} step ${i + 1}: command is required`;
+    if (s.where === 'orchestrator' && s.log_path) return `${label} step ${i + 1}: log_path not allowed when where=orchestrator`;
+    if (s.success_regex) {
+      try { new RegExp(s.success_regex); }
+      catch { return `${label} step ${i + 1}: success_regex is not a valid regex`; }
+    }
+  }
+  return null;
+}
+
+async function deleteInstaller(id) {
+  if (!confirm('Delete this installer?')) return;
+  try {
+    await API.delete('/api/admin/agent-installers/' + id);
+    showToast('Installer deleted');
+    await loadInstallers();
+    await loadAgents();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+</script>
+{% endblock %}

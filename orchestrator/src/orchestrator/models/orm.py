@@ -185,12 +185,12 @@ class PackageGroupMemberORM(Base):
     os_match_regex = Column(String(255), nullable=False)
     path = Column(String(1024), nullable=False)
     root_install_path = Column(String(1024), nullable=False)
-    extraction_command = Column(String(1024), nullable=True)
-    install_command = Column(String(1024), nullable=True)
-    run_command = Column(String(1024), nullable=True)
     output_path = Column(String(1024), nullable=True)
-    uninstall_command = Column(String(1024), nullable=True)
-    status_command = Column(String(1024), nullable=True)
+    extraction_command = Column(Text, nullable=True)
+    install_command = Column(Text, nullable=True)
+    run_command = Column(Text, nullable=True)
+    status_command = Column(Text, nullable=True)
+    uninstall_command = Column(Text, nullable=True)
     prereq_script = Column(String(1024), nullable=True)
 
     # Relationships
@@ -908,3 +908,149 @@ class TestRunStageRetryORM(Base):
 
     test_run = relationship("BaselineTestRunORM")
     server = relationship("ServerORM")
+
+
+# ---------------------------------------------------------------------------
+# Grouped Test feature (GROUPED_TEST_DESIGN.md)
+# ---------------------------------------------------------------------------
+class AgentInstallerORM(Base):
+    """Non-managed installer definition for an agent on a specific OS."""
+    __tablename__ = "agent_installers"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "os_match_regex", name="uq_agent_installers_agent_os"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    agent_id = Column(Integer, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
+    os_match_regex = Column(String(255), nullable=False)
+    agent_package_url = Column(String(2048), nullable=False)
+    agent_package_download_command = Column(Text, nullable=False)
+    agent_package_extraction_path = Column(String(1024), nullable=False)
+    agent_package_extraction_command = Column(Text, nullable=False)
+    script_package_url = Column(String(2048), nullable=True)
+    script_package_download_command = Column(Text, nullable=True)
+    script_package_extraction_path = Column(String(1024), nullable=True)
+    script_package_extraction_command = Column(Text, nullable=True)
+    install_command = Column(JSON, nullable=False)       # list of command objects
+    uninstall_command = Column(JSON, nullable=True)      # list of command objects
+    status_command = Column(Text, nullable=False)         # single command string
+    command_timeout_sec = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    agent = relationship("AgentORM")
+
+
+class TestBatchORM(Base):
+    """Operational entity driving a grouped test end-to-end (Phase A/B/C)."""
+    __tablename__ = "test_batches"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(255), nullable=True)
+    description = Column(Text, nullable=True)
+    lab_id = Column(Integer, ForeignKey("labs.id"), nullable=False)
+    os_parent_test_id = Column(Integer, ForeignKey("baseline_test_runs.id"), nullable=False)
+    os_baseline_snapshot_name = Column(String(255), nullable=False)
+    server_ids = Column(JSON, nullable=False)         # list of int
+    agent_set_ids = Column(JSON, nullable=False)      # list of int
+    # status values enforced by DB CHECK (ck_test_batches_status): pending,
+    # generating_snapshots, creating_tests, ready, running, completed, failed,
+    # cancelled.
+    status = Column(String(32), nullable=False, default="pending")
+    failure_reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    lab = relationship("LabORM")
+    os_parent_test = relationship("BaselineTestRunORM", foreign_keys=[os_parent_test_id])
+    snapshot_statuses = relationship(
+        "TestBatchServerSnapshotStatusORM", back_populates="batch",
+        cascade="all, delete-orphan",
+    )
+    child_runs = relationship(
+        "TestBatchChildRunORM", back_populates="batch", cascade="all, delete-orphan",
+    )
+
+
+class TestBatchServerSnapshotStatusORM(Base):
+    """Per-(batch, server, agent_set) snapshot generation state (Phase A)."""
+    __tablename__ = "test_batch_server_snapshot_status"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "server_id", "agent_set_id", name="uq_tbsss_batch_server_set"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(Integer, ForeignKey("test_batches.id", ondelete="CASCADE"), nullable=False)
+    server_id = Column(Integer, ForeignKey("servers.id"), nullable=False)
+    agent_set_id = Column(Integer, ForeignKey("subgroup_definitions.id"), nullable=False)
+    # status values enforced by DB CHECK (ck_tbsss_status): pending, reverting,
+    # installing, snapshotting, completed, failed.
+    status = Column(String(32), nullable=False, default="pending")
+    snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)
+    current_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    failure_reason = Column(Text, nullable=True)
+
+    batch = relationship("TestBatchORM", back_populates="snapshot_statuses")
+    server = relationship("ServerORM")
+    agent_set = relationship("SubgroupDefinitionORM")
+    snapshot = relationship("SnapshotORM", foreign_keys=[snapshot_id])
+    current_agent = relationship("AgentORM", foreign_keys=[current_agent_id])
+
+
+class TestBatchChildRunORM(Base):
+    """Junction: batch → child baseline test run, with denormalized agent_set_name."""
+    __tablename__ = "test_batch_child_runs"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "agent_set_id", name="uq_tbcr_batch_agent_set"),
+        UniqueConstraint("batch_id", "baseline_test_run_id", name="uq_tbcr_batch_run"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(Integer, ForeignKey("test_batches.id", ondelete="CASCADE"), nullable=False)
+    agent_set_id = Column(Integer, ForeignKey("subgroup_definitions.id"), nullable=False)
+    agent_set_name = Column(String(255), nullable=False)
+    baseline_test_run_id = Column(Integer, ForeignKey("baseline_test_runs.id"), nullable=False)
+    execution_order = Column(Integer, nullable=False)
+
+    batch = relationship("TestBatchORM", back_populates="child_runs")
+    agent_set = relationship("SubgroupDefinitionORM")
+    baseline_test_run = relationship("BaselineTestRunORM")
+
+
+class TestBatchAgentStepStatusORM(Base):
+    """Per-(batch, server, agent_set, agent, step, attempt) drill-down status.
+
+    Populated by the Phase A worker for UI diagnostics. Log files live on
+    disk under artifacts/batch_logs/ (not stored here). error_message is a
+    short summary; the full stdout/stderr/downloaded-log lives in a path
+    predictable from the tuple: batch_logs/{batch_id}/{server_id}/
+    {agent_set_id}/{agent_id}/{step}/attempt{N}/.
+    """
+    __tablename__ = "test_batch_agent_step_status"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id", "server_id", "agent_set_id", "agent_id", "step", "attempt",
+            name="uq_tbass_row",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(Integer, ForeignKey("test_batches.id", ondelete="CASCADE"), nullable=False)
+    server_id = Column(Integer, ForeignKey("servers.id"), nullable=False)
+    agent_set_id = Column(Integer, ForeignKey("subgroup_definitions.id"), nullable=False)
+    agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False)
+    # step: download_agent, extract_agent, download_script, extract_script, install, status_check
+    step = Column(String(32), nullable=False)
+    attempt = Column(Integer, nullable=False, default=1)
+    # status: pending, running, succeeded, failed, skipped
+    status = Column(String(16), nullable=False, default="pending")
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    error_message = Column(Text, nullable=True)
+
+    batch = relationship("TestBatchORM")
+    server = relationship("ServerORM")
+    agent_set = relationship("SubgroupDefinitionORM")
+    agent = relationship("AgentORM")

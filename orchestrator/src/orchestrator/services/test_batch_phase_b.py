@@ -1,0 +1,150 @@
+"""Phase B for Test Batches (GROUPED_TEST_DESIGN.md section 6).
+
+Public API:
+    run_phase_b(session, batch_id) -> None
+
+Pure-DB step that creates one child BaselineTestRunORM per agent_set,
+with target rows pointing at the snapshots produced by Phase A and
+load-profile links copied from the parent run. Junction rows in
+test_batch_child_runs expose ordering for Phase C.
+
+Raises RuntimeError on any validation/consistency failure. The caller
+is responsible for rolling back the session and transitioning the
+batch to 'failed' with a descriptive failure_reason.
+"""
+
+from typing import Dict, List
+
+from sqlalchemy.orm import Session
+
+from orchestrator.models.orm import (
+    BaselineTestRunLoadProfileORM,
+    BaselineTestRunORM,
+    BaselineTestRunTargetORM,
+    SubgroupDefinitionORM,
+    TestBatchChildRunORM,
+    TestBatchORM,
+    TestBatchServerSnapshotStatusORM,
+)
+
+
+def run_phase_b(session: Session, batch_id: int) -> None:
+    """Create child test runs for a batch that finished Phase A.
+
+    Precondition: batch.status == 'creating_tests' and every
+    test_batch_server_snapshot_status row is 'completed' with a
+    non-null snapshot_id.
+
+    Does not commit; caller owns the transaction.
+    """
+    batch = session.get(TestBatchORM, batch_id)
+    if batch is None:
+        raise RuntimeError(f"batch {batch_id} not found")
+
+    parent = session.get(BaselineTestRunORM, batch.os_parent_test_id)
+    if parent is None:
+        raise RuntimeError(
+            f"parent baseline_test_run {batch.os_parent_test_id} not found",
+        )
+
+    parent_targets = (
+        session.query(BaselineTestRunTargetORM)
+        .filter(BaselineTestRunTargetORM.baseline_test_run_id == parent.id)
+        .all()
+    )
+    parent_target_map: Dict[int, BaselineTestRunTargetORM] = {
+        t.target_id: t for t in parent_targets
+    }
+    for sid in batch.server_ids:
+        if sid not in parent_target_map:
+            raise RuntimeError(
+                f"parent run {parent.id} has no target row for server_id={sid}",
+            )
+
+    parent_lps = (
+        session.query(BaselineTestRunLoadProfileORM)
+        .filter(BaselineTestRunLoadProfileORM.baseline_test_run_id == parent.id)
+        .all()
+    )
+
+    snap_rows = (
+        session.query(TestBatchServerSnapshotStatusORM)
+        .filter(TestBatchServerSnapshotStatusORM.batch_id == batch_id)
+        .all()
+    )
+    snap_map: Dict[tuple, TestBatchServerSnapshotStatusORM] = {
+        (r.server_id, r.agent_set_id): r for r in snap_rows
+    }
+
+    agent_sets: List[SubgroupDefinitionORM] = (
+        session.query(SubgroupDefinitionORM)
+        .filter(SubgroupDefinitionORM.id.in_(list(batch.agent_set_ids)))
+        .all()
+    )
+    if len(agent_sets) != len(batch.agent_set_ids):
+        found = {a.id for a in agent_sets}
+        missing = [aid for aid in batch.agent_set_ids if aid not in found]
+        raise RuntimeError(f"agent_set ids not found: {missing}")
+
+    # Order by ascending agent count, tie-broken by agent_set_id asc.
+    agent_sets.sort(key=lambda a: (len(a.agents), a.id))
+
+    batch_label = batch.name or f"batch{batch.id}"
+
+    for order, agent_set in enumerate(agent_sets, start=1):
+        child = BaselineTestRunORM(
+            name=f"{batch_label}/{agent_set.name}",
+            description=parent.description,
+            lab_id=parent.lab_id,
+            scenario_id=parent.scenario_id,
+            test_type=parent.test_type,
+            parent_run_id=parent.id,
+            cycle_count=parent.cycle_count,
+        )
+        session.add(child)
+        session.flush()  # populate child.id for FKs below
+
+        for server_id in batch.server_ids:
+            key = (server_id, agent_set.id)
+            snap_row = snap_map.get(key)
+            if snap_row is None:
+                raise RuntimeError(
+                    f"missing snapshot_status row for server_id={server_id} "
+                    f"agent_set_id={agent_set.id}",
+                )
+            if snap_row.status != "completed" or snap_row.snapshot_id is None:
+                raise RuntimeError(
+                    f"snapshot_status not completed for server_id={server_id} "
+                    f"agent_set_id={agent_set.id} "
+                    f"(status={snap_row.status}, snapshot_id={snap_row.snapshot_id})",
+                )
+
+            parent_tgt = parent_target_map[server_id]
+            session.add(BaselineTestRunTargetORM(
+                baseline_test_run_id=child.id,
+                target_id=server_id,
+                loadgenerator_id=parent_tgt.loadgenerator_id,
+                partner_id=parent_tgt.partner_id,
+                test_snapshot_id=snap_row.snapshot_id,
+                compare_snapshot_id=parent_tgt.compare_snapshot_id,
+                prev_run_snapshot_id=parent_tgt.prev_run_snapshot_id,
+                tested_agent_id=parent_tgt.tested_agent_id,
+                service_monitor_patterns=parent_tgt.service_monitor_patterns,
+                output_folders=parent_tgt.output_folders,
+            ))
+
+        for lp in parent_lps:
+            session.add(BaselineTestRunLoadProfileORM(
+                baseline_test_run_id=child.id,
+                load_profile_id=lp.load_profile_id,
+                duration_sec=lp.duration_sec,
+                ramp_up_sec=lp.ramp_up_sec,
+            ))
+
+        session.add(TestBatchChildRunORM(
+            batch_id=batch.id,
+            agent_set_id=agent_set.id,
+            agent_set_name=agent_set.name,
+            baseline_test_run_id=child.id,
+            execution_order=order,
+        ))

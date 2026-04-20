@@ -210,6 +210,27 @@ async def admin_agents(request: Request):
     return templates.TemplateResponse("admin/agents.html", {"request": request})
 
 
+@router.get("/admin/agent-installers", response_class=HTMLResponse)
+async def admin_agent_installers(request: Request):
+    return templates.TemplateResponse("admin/agent_installers.html", {"request": request})
+
+
+@router.get("/admin/test-batches/new", response_class=HTMLResponse)
+async def admin_test_batch_new(request: Request, parent_id: int):
+    """Grouped Test submit form page (pre-bound to an OS-parent test)."""
+    return templates.TemplateResponse("admin/test_batch_form.html", {
+        "request": request, "parent_id": parent_id,
+    })
+
+
+@router.get("/admin/test-batches/{batch_id}", response_class=HTMLResponse)
+async def admin_test_batch_detail(request: Request, batch_id: int):
+    """Complete-status page for one Grouped Test (OS -> AgentSet -> Agent)."""
+    return templates.TemplateResponse("admin/test_batch_detail.html", {
+        "request": request, "batch_id": batch_id,
+    })
+
+
 @router.get("/admin/load-profiles", response_class=HTMLResponse)
 async def admin_load_profiles(request: Request):
     return templates.TemplateResponse("admin/crud.html", {

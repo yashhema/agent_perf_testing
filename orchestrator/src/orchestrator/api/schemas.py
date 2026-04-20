@@ -1072,3 +1072,154 @@ class TestDraftResponse(BaseModel):
     draft_data: Dict[str, Any]
     created_at: datetime
     updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Grouped Test feature -- Agent Installers (GROUPED_TEST_DESIGN.md 2.1)
+# ---------------------------------------------------------------------------
+
+class AgentInstallerCreate(BaseModel):
+    agent_id: int
+    os_match_regex: str = Field(max_length=255)
+    agent_package_url: str = Field(max_length=2048)
+    agent_package_download_command: str
+    agent_package_extraction_path: str = Field(max_length=1024)
+    agent_package_extraction_command: str
+    script_package_url: Optional[str] = Field(default=None, max_length=2048)
+    script_package_download_command: Optional[str] = None
+    script_package_extraction_path: Optional[str] = Field(default=None, max_length=1024)
+    script_package_extraction_command: Optional[str] = None
+    install_command: List[Dict[str, Any]]
+    uninstall_command: Optional[List[Dict[str, Any]]] = None
+    status_command: str
+    command_timeout_sec: Optional[int] = None
+
+
+class AgentInstallerUpdate(BaseModel):
+    agent_id: Optional[int] = None
+    os_match_regex: Optional[str] = Field(default=None, max_length=255)
+    agent_package_url: Optional[str] = Field(default=None, max_length=2048)
+    agent_package_download_command: Optional[str] = None
+    agent_package_extraction_path: Optional[str] = Field(default=None, max_length=1024)
+    agent_package_extraction_command: Optional[str] = None
+    script_package_url: Optional[str] = Field(default=None, max_length=2048)
+    script_package_download_command: Optional[str] = None
+    script_package_extraction_path: Optional[str] = Field(default=None, max_length=1024)
+    script_package_extraction_command: Optional[str] = None
+    install_command: Optional[List[Dict[str, Any]]] = None
+    uninstall_command: Optional[List[Dict[str, Any]]] = None
+    status_command: Optional[str] = None
+    command_timeout_sec: Optional[int] = None
+
+
+class AgentInstallerResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    agent_id: int
+    os_match_regex: str
+    agent_package_url: str
+    agent_package_download_command: str
+    agent_package_extraction_path: str
+    agent_package_extraction_command: str
+    script_package_url: Optional[str]
+    script_package_download_command: Optional[str]
+    script_package_extraction_path: Optional[str]
+    script_package_extraction_command: Optional[str]
+    install_command: List[Dict[str, Any]]
+    uninstall_command: Optional[List[Dict[str, Any]]]
+    status_command: str
+    command_timeout_sec: Optional[int]
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Grouped Test feature -- Test Batches (GROUPED_TEST_DESIGN.md 2.2-2.4)
+# ---------------------------------------------------------------------------
+
+class TestBatchSubmitRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = None
+    lab_id: int
+    os_parent_test_id: int
+    os_baseline_snapshot_name: str = Field(max_length=255)
+    server_ids: List[int]
+    agent_set_ids: List[int]
+    confirm_cleanup_non_os_snapshots: bool = False
+
+
+class TestBatchResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: Optional[str]
+    description: Optional[str]
+    lab_id: int
+    os_parent_test_id: int
+    os_baseline_snapshot_name: str
+    server_ids: List[int]
+    agent_set_ids: List[int]
+    status: str
+    failure_reason: Optional[str]
+    created_at: datetime
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+
+
+class TestBatchSnapshotStatusResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    server_id: int
+    agent_set_id: int
+    status: str
+    snapshot_id: Optional[int]
+    current_agent_id: Optional[int]
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+    failure_reason: Optional[str]
+
+
+class TestBatchChildRunResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    agent_set_id: int
+    agent_set_name: str
+    baseline_test_run_id: int
+    execution_order: int
+
+
+class TestBatchDetailResponse(BaseModel):
+    batch: TestBatchResponse
+    snapshot_statuses: List[TestBatchSnapshotStatusResponse]
+    child_runs: List[TestBatchChildRunResponse]
+
+
+class TestBatchPrecheckError(BaseModel):
+    code: str
+    message: str
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TestBatchLogEntry(BaseModel):
+    path: str
+    size_bytes: int
+
+
+class TestBatchAgentStepResponse(BaseModel):
+    """Per-(batch, server, agent_set, agent, step, attempt) drill-down row.
+
+    Used by the Grouped Test detail UI to render the OS -> AgentSet ->
+    Agent tree. Row order and grouping is done on the client.
+    """
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    batch_id: int
+    server_id: int
+    agent_set_id: int
+    agent_id: int
+    step: str
+    attempt: int
+    status: str
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+    error_message: Optional[str]

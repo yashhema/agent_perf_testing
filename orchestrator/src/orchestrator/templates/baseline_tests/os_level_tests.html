@@ -174,7 +174,7 @@
 
 {% block scripts %}
 <script>
-let _labs = [], _allServers = [], _loadProfiles = [], _osTests = [];
+let _labs = [], _allServers = [], _loadProfiles = [], _osTests = [], _allBatches = [];
 let _targets = [], _loadgens = [];
 let _allTests = [], _agentSets = [];
 let _parentTest = null, _snapServerId = null;
@@ -215,6 +215,9 @@ async function loadOsTests() {
   try {
     _allTests = await API.get('/api/baseline-tests');
     _osTests = _allTests.filter(t => t.test_type === 'new_baseline');
+    try {
+      _allBatches = await API.get('/api/admin/test-batches');
+    } catch { _allBatches = []; }
     renderOsTests();
   } catch (e) { showToast('Failed to load tests: ' + e.message, 'danger'); }
 }
@@ -232,9 +235,16 @@ async function renderOsTests() {
     childMap[t.parent_run_id].push(t);
   });
 
+  const batchMap = {};
+  _allBatches.forEach(b => {
+    if (!batchMap[b.os_parent_test_id]) batchMap[b.os_parent_test_id] = [];
+    batchMap[b.os_parent_test_id].push(b);
+  });
+
   let html = '';
   for (const t of _osTests) {
     const children = childMap[t.id] || [];
+    const batches = batchMap[t.id] || [];
     const stateClass = t.state === 'completed' ? 'success' : t.state === 'failed' ? 'danger' : t.state === 'cancelled' ? 'secondary' : 'primary';
     const serverNames = (t.targets || []).map(tgt => {
       const s = _allServers.find(x => x.id === tgt.target_id);
@@ -250,6 +260,7 @@ async function renderOsTests() {
           <strong>${escHtml(t.name || 'Test #' + t.id)}</strong>
           <span class="badge bg-${stateClass} ms-2">${t.state}</span>
           <span class="badge bg-info ms-1">${children.length} agent set test${children.length !== 1 ? 's' : ''}</span>
+          ${batches.length > 0 ? `<span class="badge bg-dark ms-1">${batches.length} grouped test${batches.length !== 1 ? 's' : ''}</span>` : ''}
           <br>
           <small class="text-muted ms-4">
             Servers: ${escHtml(serverNames)} | LPs: ${escHtml(lpNames)} | Cycles: ${t.cycle_count || '-'}
@@ -258,6 +269,7 @@ async function renderOsTests() {
         </div>
         <div class="text-nowrap" onclick="event.stopPropagation()">
           ${t.state === 'completed' ? `<button class="btn btn-sm btn-success me-1" onclick="showCreateAgentTest(${t.id})" title="Create Agent Set Test using this baseline"><i class="bi bi-plus me-1"></i>Agent Set Test</button>` : ''}
+          ${t.state === 'completed' ? `<a class="btn btn-sm btn-dark me-1" href="/admin/test-batches/new?parent_id=${t.id}" title="Create Grouped Test using this baseline"><i class="bi bi-collection me-1"></i>Grouped Test</a>` : ''}
           <a href="/baseline-tests/${t.id}/dashboard" class="btn btn-sm btn-outline-primary me-1" title="View Dashboard"><i class="bi bi-speedometer2"></i></a>
           ${t.state === 'completed' ? `<a href="/baseline-tests/${t.id}/results" class="btn btn-sm btn-outline-secondary" title="View Results"><i class="bi bi-bar-chart"></i></a>` : ''}
         </div>
@@ -281,6 +293,26 @@ async function renderOsTests() {
               </div>`;
             }).join('')
         }
+        ${batches.length > 0 ? `
+          <div class="px-4 py-1 border-top bg-white" style="font-size:.75rem; text-transform:uppercase; color:#666">
+            <i class="bi bi-collection me-1"></i>Grouped Tests
+          </div>
+          ${batches.map(b => {
+            const bCls = b.status === 'completed' ? 'success' : (b.status === 'failed' || b.status === 'cancelled') ? 'danger' : 'primary';
+            return `<div class="px-4 py-2 border-top d-flex justify-content-between align-items-center" style="font-size:.9rem">
+              <div>
+                <i class="bi bi-collection text-dark me-1"></i>
+                <strong>${escHtml(b.name || 'Grouped Test #' + b.id)}</strong>
+                <span class="badge bg-${bCls} ms-1">${b.status}</span>
+                <small class="text-muted ms-2">${fmtDate(b.created_at)}</small>
+                <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
+              </div>
+              <div class="text-nowrap">
+                <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
+              </div>
+            </div>`;
+          }).join('')}
+        ` : ''}
       </div>
     </div>`;
   }

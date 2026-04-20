@@ -1,0 +1,272 @@
+{% extends "base.html" %}
+{% block title %}New Grouped Test - Orchestrator{% endblock %}
+{% block page_header %}<strong>New Grouped Test</strong> — against OS baseline #{{ parent_id }}{% endblock %}
+
+{% block content %}
+<div class="alert alert-light border mb-3" style="font-size:.9rem">
+  <i class="bi bi-info-circle me-1 text-primary"></i>
+  A <strong>Grouped Test</strong> installs agent-set combinations on targets from a completed OS baseline,
+  snapshots each slot, and then executes one child baseline test per agent set. Pick servers and agent sets,
+  verify installer URLs, submit.
+</div>
+
+<!-- Parent banner -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2"><strong>Parent OS Baseline</strong></div>
+  <div class="card-body py-2" id="parent-banner">
+    <div class="text-muted">Loading parent test…</div>
+  </div>
+</div>
+
+<!-- Identity -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2"><strong>Identity</strong></div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-6">
+        <label class="form-label">Name</label>
+        <input type="text" class="form-control" id="inp-name" maxlength="255"
+               placeholder="e.g. CS + Qualys on Win2022 (grouped)">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Description</label>
+        <input type="text" class="form-control" id="inp-desc" placeholder="Optional">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">OS Baseline Snapshot Name *</label>
+        <input type="text" class="form-control" id="inp-snapshot" maxlength="255"
+               placeholder="Populated from parent test">
+        <small class="text-muted">Pre-filled from parent test's first target snapshot. Editable.</small>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Lab</label>
+        <input type="text" class="form-control" id="inp-lab" disabled>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Servers -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center">
+    <strong>Servers</strong>
+    <small class="text-muted">Multi-select. Must be targets from the parent test's lab.</small>
+  </div>
+  <div class="card-body" id="servers-body">
+    <div class="text-muted">Loading…</div>
+  </div>
+</div>
+
+<!-- Agent Sets -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center">
+    <strong>Agent Sets</strong>
+    <small class="text-muted">Each selected set becomes one child test.</small>
+  </div>
+  <div class="card-body" id="agent-sets-body">
+    <div class="text-muted">Loading…</div>
+  </div>
+</div>
+
+<!-- Installer summary -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2"><strong>Installer Coverage</strong></div>
+  <div class="card-body" id="installer-summary-body">
+    <div class="text-muted small">Pick servers and agent sets above to see installer coverage.</div>
+  </div>
+</div>
+
+<!-- Actions -->
+<div class="d-flex justify-content-end gap-2 mb-5">
+  <a class="btn btn-secondary" href="/os-level-tests">Cancel</a>
+  <button type="button" class="btn btn-primary" id="btn-submit" onclick="submitBatch()">
+    <i class="bi bi-send me-1"></i>Submit Grouped Test
+  </button>
+</div>
+
+<script>
+const PARENT_ID = {{ parent_id }};
+let _parent = null;
+let _servers = [];
+let _subgroups = [];
+let _agents = [];
+let _installers = [];
+
+document.addEventListener('DOMContentLoaded', async () => {
+  try {
+    _parent = await API.get('/api/baseline-tests/' + PARENT_ID);
+    if (_parent.test_type !== 'new_baseline') {
+      showToast('Parent test is not an OS baseline', 'danger');
+    }
+    renderParentBanner();
+
+    const [allServers, labs, subgroups, agents, installers] = await Promise.all([
+      API.get('/api/admin/servers'),
+      API.get('/api/admin/labs'),
+      API.get('/api/admin/subgroup-definitions'),
+      API.get('/api/admin/agents'),
+      API.get('/api/admin/agent-installers'),
+    ]);
+    _servers = allServers.filter(s => s.lab_id === _parent.lab_id && s.role === 'target');
+    _subgroups = subgroups;
+    _agents = agents;
+    _installers = installers;
+
+    const lab = labs.find(l => l.id === _parent.lab_id);
+    document.getElementById('inp-lab').value = lab ? `${lab.name} (ID: ${lab.id})` : ('ID: ' + _parent.lab_id);
+
+    const firstSnap = (_parent.targets || []).map(t => t.test_snapshot_name || t.snapshot_name).find(x => x);
+    if (firstSnap) document.getElementById('inp-snapshot').value = firstSnap;
+
+    renderServers();
+    renderAgentSets();
+  } catch (e) { showToast('Failed to load form data: ' + e.message, 'danger'); }
+});
+
+function renderParentBanner() {
+  const el = document.getElementById('parent-banner');
+  const stateCls = _parent.state === 'completed' ? 'success' : (_parent.state === 'failed' ? 'danger' : 'secondary');
+  el.innerHTML = `
+    <div class="d-flex flex-wrap gap-3 align-items-center">
+      <div><strong>#${_parent.id}</strong> ${escHtml(_parent.name || 'unnamed')}</div>
+      <span class="badge bg-${stateCls}">${_parent.state}</span>
+      <small class="text-muted">type: ${_parent.test_type}</small>
+      <small class="text-muted">cycles: ${_parent.cycle_count || '-'}</small>
+      <small class="text-muted">targets: ${(_parent.targets || []).length}</small>
+    </div>`;
+}
+
+function renderServers() {
+  const body = document.getElementById('servers-body');
+  if (_servers.length === 0) {
+    body.innerHTML = '<div class="text-muted small">No target servers in this lab.</div>';
+    return;
+  }
+  body.innerHTML = _servers.map(s => `
+    <div class="form-check">
+      <input class="form-check-input server-cb" type="checkbox" id="srv-${s.id}" value="${s.id}"
+             data-os="${escHtml(s.os_vendor || '')}" onchange="updateInstallerSummary()">
+      <label class="form-check-label" for="srv-${s.id}">
+        <strong>${escHtml(s.hostname)}</strong>
+        <small class="text-muted ms-2">${escHtml(s.os_vendor || '?')} · ${escHtml(s.ip_address || '')}</small>
+      </label>
+    </div>`).join('');
+}
+
+function renderAgentSets() {
+  const body = document.getElementById('agent-sets-body');
+  if (_subgroups.length === 0) {
+    body.innerHTML = '<div class="text-muted small">No agent sets defined.</div>';
+    return;
+  }
+  body.innerHTML = _subgroups.map(g => {
+    const agentNames = (g.agents || []).map(a => {
+      const ag = _agents.find(x => x.id === (a.agent_id || a.id));
+      return ag ? ag.name : '#' + (a.agent_id || a.id);
+    }).join(', ');
+    return `<div class="form-check">
+      <input class="form-check-input aset-cb" type="checkbox" id="aset-${g.id}" value="${g.id}"
+             onchange="updateInstallerSummary()">
+      <label class="form-check-label" for="aset-${g.id}">
+        <strong>${escHtml(g.name)}</strong>
+        <small class="text-muted ms-2">agents: ${escHtml(agentNames || '(empty)')}</small>
+      </label>
+    </div>`;
+  }).join('');
+}
+
+function getSelectedServerIds() {
+  return Array.from(document.querySelectorAll('.server-cb:checked')).map(c => parseInt(c.value, 10));
+}
+function getSelectedAgentSetIds() {
+  return Array.from(document.querySelectorAll('.aset-cb:checked')).map(c => parseInt(c.value, 10));
+}
+
+function updateInstallerSummary() {
+  const serverIds = getSelectedServerIds();
+  const setIds = getSelectedAgentSetIds();
+  const body = document.getElementById('installer-summary-body');
+  if (serverIds.length === 0 || setIds.length === 0) {
+    body.innerHTML = '<div class="text-muted small">Pick servers and agent sets above to see installer coverage.</div>';
+    return;
+  }
+
+  const agentIdsFromSets = new Set();
+  for (const sid of setIds) {
+    const g = _subgroups.find(x => x.id === sid);
+    if (!g) continue;
+    for (const a of (g.agents || [])) agentIdsFromSets.add(a.agent_id || a.id);
+  }
+
+  const rows = [];
+  for (const srvId of serverIds) {
+    const srv = _servers.find(s => s.id === srvId);
+    const osVendor = (srv && srv.os_vendor) || '';
+    for (const aid of agentIdsFromSets) {
+      const agent = _agents.find(x => x.id === aid);
+      const match = _installers.find(i => {
+        if (i.agent_id !== aid) return false;
+        try { return new RegExp(i.os_match_regex, 'i').test(osVendor); }
+        catch { return false; }
+      });
+      rows.push({ srv, agent, osVendor, match });
+    }
+  }
+
+  const missing = rows.filter(r => !r.match).length;
+  const badge = missing === 0
+    ? '<span class="badge bg-success">All combinations covered</span>'
+    : `<span class="badge bg-danger">${missing} missing installer${missing === 1 ? '' : 's'}</span>`;
+
+  body.innerHTML = `
+    <div class="mb-2">${badge}</div>
+    <div class="table-responsive">
+      <table class="table table-sm mb-0">
+        <thead><tr><th>Server</th><th>OS</th><th>Agent</th><th>Installer</th></tr></thead>
+        <tbody>
+          ${rows.map(r => `
+            <tr class="${r.match ? '' : 'table-danger'}">
+              <td>${escHtml(r.srv ? r.srv.hostname : '-')}</td>
+              <td><code>${escHtml(r.osVendor || '?')}</code></td>
+              <td>${escHtml(r.agent ? r.agent.name : '-')}</td>
+              <td>${r.match ? `#${r.match.id} <code>${escHtml(r.match.os_match_regex)}</code>` : '<span class="text-danger">no installer matches</span>'}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function submitBatch() {
+  const name = document.getElementById('inp-name').value.trim() || null;
+  const desc = document.getElementById('inp-desc').value.trim() || null;
+  const snap = document.getElementById('inp-snapshot').value.trim();
+  const serverIds = getSelectedServerIds();
+  const agentSetIds = getSelectedAgentSetIds();
+
+  if (!snap) { showToast('OS Baseline Snapshot Name is required', 'warning'); return; }
+  if (serverIds.length === 0) { showToast('Pick at least one server', 'warning'); return; }
+  if (agentSetIds.length === 0) { showToast('Pick at least one agent set', 'warning'); return; }
+
+  const body = {
+    name, description: desc,
+    lab_id: _parent.lab_id,
+    os_parent_test_id: PARENT_ID,
+    os_baseline_snapshot_name: snap,
+    server_ids: serverIds,
+    agent_set_ids: agentSetIds,
+    confirm_cleanup_non_os_snapshots: false,
+  };
+
+  const btn = document.getElementById('btn-submit');
+  btn.disabled = true;
+  try {
+    const r = await API.post('/api/admin/test-batches', body);
+    showToast('Grouped Test #' + r.id + ' submitted');
+    window.location.href = '/admin/test-batches/' + r.id;
+  } catch (e) {
+    btn.disabled = false;
+    showToast(e.message, 'danger');
+  }
+}
+</script>
+{% endblock %}

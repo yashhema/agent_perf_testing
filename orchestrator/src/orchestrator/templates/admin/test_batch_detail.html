@@ -1,0 +1,367 @@
+{% extends "base.html" %}
+{% block title %}Grouped Test #{{ batch_id }} - Orchestrator{% endblock %}
+{% block page_header %}<strong>Grouped Test #{{ batch_id }}</strong> — status & drill-down{% endblock %}
+
+{% block content %}
+<!-- Header -->
+<div class="card shadow-sm mb-3">
+  <div class="card-body" id="header-body">
+    <div class="text-muted">Loading…</div>
+  </div>
+</div>
+
+<!-- Action buttons -->
+<div class="d-flex flex-wrap gap-2 mb-3" id="action-buttons" style="display:none !important;">
+  <button class="btn btn-sm btn-warning" id="btn-create-tests" onclick="actCreateTests()">
+    <i class="bi bi-layers me-1"></i>Create Child Tests
+  </button>
+  <button class="btn btn-sm btn-success" id="btn-run" onclick="actRun()">
+    <i class="bi bi-play-fill me-1"></i>Run
+  </button>
+  <button class="btn btn-sm btn-info" id="btn-retry-snapshots" onclick="actRetrySnapshots()"
+          title="Retry failed snapshot slots (Phase A). Only when no children exist yet.">
+    <i class="bi bi-arrow-repeat me-1"></i>Retry Snapshots
+  </button>
+  <button class="btn btn-sm btn-primary" id="btn-resume" onclick="actResume()">
+    <i class="bi bi-arrow-clockwise me-1"></i>Resume
+  </button>
+  <button class="btn btn-sm btn-outline-danger" id="btn-cancel" onclick="actCancel()">
+    <i class="bi bi-x-circle me-1"></i>Cancel
+  </button>
+  <a class="btn btn-sm btn-outline-secondary" id="btn-logs" href="#" onclick="loadLogs(event)">
+    <i class="bi bi-journal-text me-1"></i>View Logs
+  </a>
+  <button class="btn btn-sm btn-outline-dark" onclick="refreshAll()">
+    <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+  </button>
+</div>
+
+<!-- OS -> AgentSet -> Agent tree -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center" style="cursor:pointer"
+       onclick="toggleSection('os-body','os-chevron')">
+    <div>
+      <i class="bi bi-chevron-down me-1" id="os-chevron"></i>
+      <strong>OS Layer</strong>
+      <span id="os-summary" class="ms-2"></span>
+    </div>
+    <small class="text-muted">Phase A — snapshot slot creation</small>
+  </div>
+  <div class="card-body py-2" id="os-body">
+    <div id="agent-sets-tree" class="text-muted small">Loading…</div>
+  </div>
+</div>
+
+<!-- Child runs -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center" style="cursor:pointer"
+       onclick="toggleSection('children-body','children-chevron')">
+    <div>
+      <i class="bi bi-chevron-down me-1" id="children-chevron"></i>
+      <strong>Phase B — Child Test Runs</strong>
+      <span id="children-summary" class="ms-2"></span>
+    </div>
+    <small class="text-muted">Created after Phase A succeeds</small>
+  </div>
+  <div class="card-body py-2" id="children-body">
+    <div id="children-tree" class="text-muted small">No child runs yet.</div>
+  </div>
+</div>
+
+<!-- Logs panel (lazy) -->
+<div class="card shadow-sm mb-3" id="logs-card" style="display:none;">
+  <div class="card-header py-2"><strong>Batch Log Files</strong></div>
+  <div class="card-body py-2" id="logs-body"></div>
+</div>
+
+<script>
+const BATCH_ID = {{ batch_id }};
+const ACTIVE_STATUSES = new Set(['pending','generating_snapshots','creating_tests','ready','running']);
+const TERMINAL_STATUSES = new Set(['completed','failed','cancelled']);
+let _detail = null;
+let _steps = [];
+let _agents = [];
+let _subgroups = [];
+let _servers = [];
+let _refreshTimer = null;
+
+document.addEventListener('DOMContentLoaded', async () => {
+  try {
+    const [agents, subgroups, servers] = await Promise.all([
+      API.get('/api/admin/agents'),
+      API.get('/api/admin/subgroup-definitions'),
+      API.get('/api/admin/servers'),
+    ]);
+    _agents = agents;
+    _subgroups = subgroups;
+    _servers = servers;
+    await refreshAll();
+    scheduleAutoRefresh();
+  } catch (e) { showToast('Failed to load detail: ' + e.message, 'danger'); }
+});
+
+function scheduleAutoRefresh() {
+  if (_refreshTimer) clearInterval(_refreshTimer);
+  _refreshTimer = setInterval(async () => {
+    if (_detail && ACTIVE_STATUSES.has(_detail.batch.status)) {
+      await refreshAll();
+    }
+  }, 5000);
+}
+
+async function refreshAll() {
+  try {
+    _detail = await API.get('/api/admin/test-batches/' + BATCH_ID);
+    try { _steps = await API.get('/api/admin/test-batches/' + BATCH_ID + '/agent-steps'); }
+    catch { _steps = []; }
+    renderHeader();
+    renderActionButtons();
+    renderTree();
+    renderChildren();
+  } catch (e) { showToast('Refresh failed: ' + e.message, 'danger'); }
+}
+
+function renderHeader() {
+  const b = _detail.batch;
+  const cls = b.status === 'completed' ? 'success'
+    : (b.status === 'failed' || b.status === 'cancelled') ? 'danger'
+    : 'primary';
+  const snapTotal = _detail.snapshot_statuses.length;
+  const snapDone = _detail.snapshot_statuses.filter(s => s.status === 'completed').length;
+  const childTotal = _detail.child_runs.length;
+  document.getElementById('header-body').innerHTML = `
+    <div class="d-flex flex-wrap gap-3 align-items-center mb-2">
+      <h5 class="mb-0">${escHtml(b.name || 'Grouped Test #' + b.id)}</h5>
+      <span class="badge bg-${cls}">${b.status}</span>
+      <small class="text-muted">parent OS test: <a href="/baseline-tests/${b.os_parent_test_id}/view">#${b.os_parent_test_id}</a></small>
+    </div>
+    <div class="row small">
+      <div class="col-md-3"><strong>Servers:</strong> ${(b.server_ids || []).length}</div>
+      <div class="col-md-3"><strong>Agent Sets:</strong> ${(b.agent_set_ids || []).length}</div>
+      <div class="col-md-3"><strong>Snapshots:</strong> ${snapDone}/${snapTotal}</div>
+      <div class="col-md-3"><strong>Children:</strong> ${childTotal}</div>
+      <div class="col-md-3 mt-1"><strong>Created:</strong> ${fmtDate(b.created_at)}</div>
+      <div class="col-md-3 mt-1"><strong>Started:</strong> ${b.started_at ? fmtDate(b.started_at) : '-'}</div>
+      <div class="col-md-3 mt-1"><strong>Completed:</strong> ${b.completed_at ? fmtDate(b.completed_at) : '-'}</div>
+      ${b.failure_reason ? `<div class="col-12 mt-2"><div class="alert alert-danger py-2 mb-0 small"><strong>Failure:</strong> ${escHtml(b.failure_reason)}</div></div>` : ''}
+    </div>`;
+  const osSummary = document.getElementById('os-summary');
+  osSummary.innerHTML = `<span class="badge bg-secondary">${snapDone}/${snapTotal} slots done</span>`;
+  const childSummary = document.getElementById('children-summary');
+  childSummary.innerHTML = `<span class="badge bg-secondary">${childTotal} child run${childTotal === 1 ? '' : 's'}</span>`;
+}
+
+function renderActionButtons() {
+  const b = _detail.batch;
+  const bar = document.getElementById('action-buttons');
+  bar.style.cssText = '';
+  // Enable/disable based on status
+  document.getElementById('btn-create-tests').disabled = b.status !== 'creating_tests';
+  document.getElementById('btn-run').disabled = b.status !== 'ready';
+  const childCount = (_detail.child_runs || []).length;
+  // Retry Snapshots: Phase A retry. Only valid when failed AND no children created.
+  document.getElementById('btn-retry-snapshots').disabled = !(b.status === 'failed' && childCount === 0);
+  // Resume: Phase C recovery. Only valid when failed AND children exist.
+  document.getElementById('btn-resume').disabled = !(b.status === 'failed' && childCount > 0);
+  document.getElementById('btn-cancel').disabled = TERMINAL_STATUSES.has(b.status);
+}
+
+// ---------- Tree: OS -> AgentSet -> Agent ----------
+function renderTree() {
+  const container = document.getElementById('agent-sets-tree');
+  const b = _detail.batch;
+  if (!b.agent_set_ids || b.agent_set_ids.length === 0) {
+    container.innerHTML = '<div class="text-muted small">No agent sets bound.</div>';
+    return;
+  }
+  let html = '';
+  for (const setId of b.agent_set_ids) {
+    const grp = _subgroups.find(g => g.id === setId);
+    const setName = grp ? grp.name : 'Agent Set #' + setId;
+    const slotsForSet = _detail.snapshot_statuses.filter(s => s.agent_set_id === setId);
+    const slotDone = slotsForSet.filter(s => s.status === 'completed').length;
+    const slotTotal = slotsForSet.length;
+    const setBadge = slotTotal > 0 && slotDone === slotTotal
+      ? `<span class="badge bg-success">done ${slotDone}/${slotTotal}</span>`
+      : `<span class="badge bg-secondary">${slotDone}/${slotTotal}</span>`;
+    const agentIds = (grp && grp.agents) ? grp.agents.map(a => a.agent_id || a.id) : [];
+
+    html += `
+      <div class="border rounded mb-2">
+        <div class="p-2 d-flex justify-content-between align-items-center bg-light" style="cursor:pointer"
+             onclick="toggleSection('set-${setId}-body','set-${setId}-chev')">
+          <div>
+            <i class="bi bi-chevron-right me-1" id="set-${setId}-chev"></i>
+            <strong>${escHtml(setName)}</strong>
+            <small class="text-muted ms-2">(${agentIds.length} agent${agentIds.length === 1 ? '' : 's'})</small>
+          </div>
+          ${setBadge}
+        </div>
+        <div class="p-2" id="set-${setId}-body" style="display:none">
+          ${renderAgents(setId, agentIds)}
+        </div>
+      </div>`;
+  }
+  container.innerHTML = html;
+}
+
+function renderAgents(setId, agentIds) {
+  if (agentIds.length === 0) {
+    return '<div class="text-muted small">Agent set is empty.</div>';
+  }
+  const b = _detail.batch;
+  return agentIds.map(aid => {
+    const agent = _agents.find(a => a.id === aid);
+    const name = agent ? agent.name : 'Agent #' + aid;
+    const agentSteps = _steps.filter(s => s.agent_set_id === setId && s.agent_id === aid);
+    const succ = agentSteps.filter(s => s.status === 'succeeded').length;
+    const fail = agentSteps.filter(s => s.status === 'failed').length;
+    const running = agentSteps.filter(s => s.status === 'running').length;
+    const total = agentSteps.length;
+    let badge = '<span class="badge bg-light text-dark border">pending</span>';
+    if (fail > 0) badge = `<span class="badge bg-danger">${fail} failed</span>`;
+    else if (running > 0) badge = `<span class="badge bg-warning text-dark">${running} running</span>`;
+    else if (total > 0 && succ === total) badge = `<span class="badge bg-success">all ${total} steps ok</span>`;
+    else if (total > 0) badge = `<span class="badge bg-secondary">${succ}/${total}</span>`;
+    const key = `agent-${setId}-${aid}`;
+    return `
+      <div class="border rounded mb-2">
+        <div class="px-2 py-1 d-flex justify-content-between align-items-center" style="cursor:pointer"
+             onclick="toggleSection('${key}-body','${key}-chev')">
+          <div>
+            <i class="bi bi-chevron-right me-1" id="${key}-chev"></i>
+            <i class="bi bi-shield-check text-info me-1"></i>
+            <strong>${escHtml(name)}</strong>
+          </div>
+          ${badge}
+        </div>
+        <div class="px-2 pb-2" id="${key}-body" style="display:none">
+          ${renderStepTable(agentSteps)}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderStepTable(rows) {
+  if (rows.length === 0) {
+    return '<div class="text-muted small py-1">No step status rows yet (Phase A has not reached this agent).</div>';
+  }
+  return `<div class="table-responsive"><table class="table table-sm mb-0 small">
+    <thead><tr>
+      <th>Server</th><th>Step</th><th>Attempt</th><th>Status</th>
+      <th>Started</th><th>Duration</th><th>Error</th>
+    </tr></thead>
+    <tbody>
+      ${rows.map(r => {
+        const srv = _servers.find(s => s.id === r.server_id);
+        const srvName = srv ? srv.hostname : '#' + r.server_id;
+        const statusCls = r.status === 'succeeded' ? 'success'
+          : r.status === 'failed' ? 'danger'
+          : r.status === 'running' ? 'warning text-dark'
+          : r.status === 'skipped' ? 'secondary'
+          : 'light text-dark border';
+        const duration = (r.started_at && r.completed_at)
+          ? ((new Date(r.completed_at) - new Date(r.started_at)) / 1000).toFixed(1) + 's'
+          : (r.started_at ? 'in progress' : '-');
+        return `<tr>
+          <td>${escHtml(srvName)}</td>
+          <td><code>${escHtml(r.step)}</code></td>
+          <td>${r.attempt}</td>
+          <td><span class="badge bg-${statusCls}">${r.status}</span></td>
+          <td>${r.started_at ? fmtDate(r.started_at) : '-'}</td>
+          <td>${duration}</td>
+          <td>${r.error_message ? `<code class="small text-danger">${escHtml(r.error_message)}</code>` : '-'}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>
+  </table></div>`;
+}
+
+// ---------- Children ----------
+function renderChildren() {
+  const body = document.getElementById('children-tree');
+  const list = _detail.child_runs || [];
+  if (list.length === 0) {
+    body.innerHTML = '<div class="text-muted small">No child runs yet. They are created in Phase B.</div>';
+    return;
+  }
+  body.innerHTML = `<div class="table-responsive"><table class="table table-sm mb-0">
+    <thead><tr><th>#</th><th>Agent Set</th><th>Baseline Run</th><th></th></tr></thead>
+    <tbody>
+      ${list.map(c => `<tr>
+        <td>${c.execution_order}</td>
+        <td>${escHtml(c.agent_set_name)}</td>
+        <td>#${c.baseline_test_run_id}</td>
+        <td class="text-nowrap">
+          <a class="btn btn-sm btn-outline-primary" href="/baseline-tests/${c.baseline_test_run_id}/dashboard"><i class="bi bi-speedometer2"></i></a>
+          <a class="btn btn-sm btn-outline-secondary" href="/baseline-tests/${c.baseline_test_run_id}/view"><i class="bi bi-eye"></i></a>
+        </td>
+      </tr>`).join('')}
+    </tbody>
+  </table></div>`;
+}
+
+function toggleSection(bodyId, chevId) {
+  const el = document.getElementById(bodyId);
+  const ch = document.getElementById(chevId);
+  if (!el) return;
+  const showing = el.style.display !== 'none';
+  el.style.display = showing ? 'none' : '';
+  if (ch) {
+    ch.classList.toggle('bi-chevron-right', showing);
+    ch.classList.toggle('bi-chevron-down', !showing);
+  }
+}
+
+// ---------- Actions ----------
+async function actCreateTests() {
+  if (!confirm('Create child test runs now?')) return;
+  try { await API.post('/api/admin/test-batches/' + BATCH_ID + '/create-tests', {}); showToast('Child tests created'); await refreshAll(); }
+  catch (e) { showToast(e.message, 'danger'); }
+}
+async function actRun() {
+  if (!confirm('Start running child tests serially?')) return;
+  try { await API.post('/api/admin/test-batches/' + BATCH_ID + '/run', {}); showToast('Run started'); await refreshAll(); }
+  catch (e) { showToast(e.message, 'danger'); }
+}
+async function actResume() {
+  if (!confirm('Resume from the next created child?')) return;
+  try { await API.post('/api/admin/test-batches/' + BATCH_ID + '/resume', {}); showToast('Resumed'); await refreshAll(); }
+  catch (e) { showToast(e.message, 'danger'); }
+}
+async function actRetrySnapshots() {
+  if (!confirm('Retry Phase A snapshot creation for all non-completed slots? Completed slots are skipped.')) return;
+  try { await API.post('/api/admin/test-batches/' + BATCH_ID + '/retry-snapshots', {}); showToast('Phase A retry started'); await refreshAll(); }
+  catch (e) { showToast(e.message, 'danger'); }
+}
+async function actCancel() {
+  if (!confirm('Cancel this grouped test?')) return;
+  try { await API.delete('/api/admin/test-batches/' + BATCH_ID); showToast('Cancelled'); await refreshAll(); }
+  catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function loadLogs(ev) {
+  ev.preventDefault();
+  const card = document.getElementById('logs-card');
+  const body = document.getElementById('logs-body');
+  card.style.display = '';
+  body.innerHTML = '<div class="text-muted small">Loading…</div>';
+  try {
+    const entries = await API.get('/api/admin/test-batches/' + BATCH_ID + '/logs');
+    if (entries.length === 0) {
+      body.innerHTML = '<div class="text-muted small">No log files yet.</div>';
+      return;
+    }
+    body.innerHTML = `<div class="table-responsive"><table class="table table-sm mb-0 small">
+      <thead><tr><th>Path</th><th class="text-end">Size</th></tr></thead>
+      <tbody>
+        ${entries.map(e => `<tr>
+          <td><code>${escHtml(e.path)}</code></td>
+          <td class="text-end">${e.size_bytes} B</td>
+        </tr>`).join('')}
+      </tbody>
+    </table></div>`;
+  } catch (e) { body.innerHTML = `<div class="text-danger small">${escHtml(e.message)}</div>`; }
+}
+</script>
+{% endblock %}

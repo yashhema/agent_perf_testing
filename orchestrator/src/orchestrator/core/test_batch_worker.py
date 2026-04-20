@@ -1,0 +1,511 @@
+"""Phase A worker for Test Batches (GROUPED_TEST_DESIGN.md section 4).
+
+Public API:
+    run_phase_a(batch_id: int) -> None
+
+Spawned as a daemon thread by POST /test-batches. Uses its own DB
+session. Never raises — terminal errors translate to batch.status=
+'failed' + failure_reason.
+
+Outer loop: agent_sets (submission order).
+Inner loop: servers (parallel via ThreadPoolExecutor).
+Per (server, agent_set):
+    1. revert server to OS baseline (reuse _restore_with_retry)
+    2. for each agent (ordered by agent_id): one install attempt;
+       on failure, one full retry; on retry failure, row + batch fail
+    3. take snapshot via SnapshotManager; update row.snapshot_id
+
+Any failure -> batch fails -> cancel pending work. Cancellation check
+runs between agent_sets.
+"""
+
+import logging
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Tuple
+from urllib.parse import urlparse
+
+from sqlalchemy.orm import Session
+
+from orchestrator.core.agent_installer_runner import run_command_list, run_single
+from orchestrator.core.baseline_orchestrator import BaselineOrchestrator
+from orchestrator.infra.hypervisor import create_hypervisor_provider
+from orchestrator.infra.remote_executor import create_executor
+from orchestrator.models.database import SessionLocal
+from orchestrator.models.orm import (
+    AgentInstallerORM,
+    LabORM,
+    ServerORM,
+    SnapshotORM,
+    SubgroupDefinitionORM,
+    TestBatchAgentStepStatusORM,
+    TestBatchORM,
+    TestBatchServerSnapshotStatusORM,
+)
+from orchestrator.services.snapshot_manager import SnapshotManager
+
+logger = logging.getLogger(__name__)
+
+_LOG_ROOT = Path("artifacts") / "batch_logs"
+_MAX_SNAPSHOT_NAME_LEN = 80
+_STEP_TIMEOUT_SEC = 1800
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+def run_phase_a(batch_id: int) -> None:
+    """Daemon-thread entry point. Opens own session. Never raises."""
+    session = SessionLocal()
+    try:
+        _run(session, batch_id)
+    except Exception as e:
+        logger.exception("phase_a worker crashed for batch %s", batch_id)
+        try:
+            _mark_batch_failed(session, batch_id, f"worker crashed: {e}")
+        except Exception:
+            logger.exception("failed to mark batch %s failed after crash", batch_id)
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Main orchestration
+# ---------------------------------------------------------------------------
+
+def _run(session: Session, batch_id: int) -> None:
+    from orchestrator import app as _app  # late import avoids circular
+    creds = _app.credentials
+
+    batch = session.get(TestBatchORM, batch_id)
+    if batch is None:
+        logger.error("batch %s not found", batch_id)
+        return
+    if batch.status != "pending":
+        logger.warning(
+            "batch %s not pending (status=%s) - skipping", batch_id, batch.status,
+        )
+        return
+
+    batch.status = "generating_snapshots"
+    batch.started_at = datetime.utcnow()
+    session.commit()
+
+    lab = session.get(LabORM, batch.lab_id)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=creds.get_hypervisor_credential(lab.hypervisor_type.value),
+    )
+    snap_mgr = SnapshotManager(creds)
+
+    for agent_set_id in batch.agent_set_ids:
+        if _is_cancelled(session, batch_id):
+            logger.info("batch %s cancelled - stopping", batch_id)
+            return
+
+        agent_set = session.get(SubgroupDefinitionORM, agent_set_id)
+        server_ids = list(batch.server_ids)
+
+        results: dict = {}
+        with ThreadPoolExecutor(max_workers=max(1, len(server_ids))) as pool:
+            futures = {
+                pool.submit(
+                    _process_server,
+                    batch_id, agent_set_id, sid,
+                    lab_id=lab.id, provider=provider, snap_mgr=snap_mgr,
+                ): sid for sid in server_ids
+            }
+            for fut in as_completed(futures):
+                sid = futures[fut]
+                try:
+                    results[sid] = fut.result()
+                except Exception as e:
+                    logger.exception(
+                        "server %s crashed in agent_set %s", sid, agent_set_id,
+                    )
+                    results[sid] = (False, f"server worker crashed: {e}")
+
+        failures = [(sid, err) for sid, (ok, err) in results.items() if not ok]
+        if failures:
+            reason = f"agent_set={agent_set.name}: " + "; ".join(
+                f"server_id={sid}: {err}" for sid, err in failures
+            )
+            _mark_batch_failed(session, batch_id, reason)
+            return
+
+    batch = session.get(TestBatchORM, batch_id)
+    batch.status = "creating_tests"
+    session.commit()
+    logger.info("batch %s phase A complete; awaiting Phase B", batch_id)
+
+
+# ---------------------------------------------------------------------------
+# Per-(server, agent_set) inner loop
+# ---------------------------------------------------------------------------
+
+def _process_server(
+    batch_id: int,
+    agent_set_id: int,
+    server_id: int,
+    *,
+    lab_id: int,
+    provider,
+    snap_mgr: SnapshotManager,
+) -> Tuple[bool, Optional[str]]:
+    """One thread per server. Opens own session. Returns (ok, error)."""
+    from orchestrator import app as _app
+    creds = _app.credentials
+
+    session = SessionLocal()
+    try:
+        row = (
+            session.query(TestBatchServerSnapshotStatusORM)
+            .filter_by(
+                batch_id=batch_id, server_id=server_id,
+                agent_set_id=agent_set_id,
+            )
+            .one()
+        )
+        # Phase A retry: skip slots already completed in a prior attempt.
+        if row.status == "completed":
+            logger.info(
+                "batch %s server %s agent_set %s already completed - skipping",
+                batch_id, server_id, agent_set_id,
+            )
+            return (True, None)
+
+        batch = session.get(TestBatchORM, batch_id)
+        server = session.get(ServerORM, server_id)
+        lab = session.get(LabORM, lab_id)
+        agent_set = session.get(SubgroupDefinitionORM, agent_set_id)
+
+        # --- revert ---
+        row.status = "reverting"
+        row.started_at = datetime.utcnow()
+        session.commit()
+
+        os_baseline = _resolve_os_baseline(
+            session, server_id, batch.os_baseline_snapshot_name,
+        )
+        if os_baseline is None:
+            return _row_fail(
+                session, row,
+                "OS baseline snapshot not found (precheck should have caught)",
+            )
+
+        try:
+            BaselineOrchestrator._restore_with_retry(
+                provider,
+                server.server_infra_ref,
+                os_baseline.provider_ref,
+                os_baseline.name,
+                server.hostname,
+                expected_snapshot_id=os_baseline.provider_snapshot_id,
+            )
+        except RuntimeError as e:
+            return _row_fail(session, row, f"revert failed: {e}")
+
+        session.refresh(server)  # picks up Vultr IP change if any
+        cred = creds.get_server_credential(server.id, server.os_family.value)
+        executor = create_executor(
+            os_family=server.os_family.value,
+            host=server.ip_address,
+            username=cred.username,
+            password=cred.password,
+        )
+
+        # --- install each agent in order ---
+        row.status = "installing"
+        session.commit()
+
+        agent_ids = sorted(a.agent_id for a in agent_set.agents)
+        try:
+            for agent_id in agent_ids:
+                row.current_agent_id = agent_id
+                session.commit()
+                installer = _pick_installer(session, agent_id, server)
+                if installer is None:
+                    return _row_fail(
+                        session, row, f"no installer for agent {agent_id}",
+                    )
+                ok, reason = _install_agent_with_retry(
+                    session, batch_id, server_id, agent_set_id, agent_id,
+                    installer=installer, executor=executor,
+                )
+                if not ok:
+                    return _row_fail(session, row, f"agent {agent_id}: {reason}")
+        finally:
+            try:
+                executor.close()
+            except Exception:
+                pass
+
+        # --- snapshot ---
+        row.status = "snapshotting"
+        row.current_agent_id = None
+        session.commit()
+
+        snap_name = _build_snapshot_name(batch_id, server.hostname, agent_set.name)
+        try:
+            snap = snap_mgr.take_snapshot(
+                session, server, lab, snap_name,
+                description=f"batch {batch_id} / {agent_set.name}",
+            )
+        except Exception as e:
+            return _row_fail(session, row, f"snapshot failed: {e}")
+
+        row.snapshot_id = snap.id
+        row.status = "completed"
+        row.completed_at = datetime.utcnow()
+        session.commit()
+        return (True, None)
+    finally:
+        session.close()
+
+
+# ---------------------------------------------------------------------------
+# Per-agent install with one retry
+# ---------------------------------------------------------------------------
+
+def _install_agent_with_retry(
+    session: Session,
+    batch_id: int,
+    server_id: int,
+    agent_set_id: int,
+    agent_id: int,
+    *,
+    installer: AgentInstallerORM,
+    executor,
+) -> Tuple[bool, Optional[str]]:
+    for attempt in (1, 2):
+        ok, step, err = _install_agent_once(
+            session, batch_id, server_id, agent_set_id, agent_id,
+            installer=installer, executor=executor, attempt=attempt,
+        )
+        if ok:
+            return (True, None)
+        if attempt == 2:
+            return (False, f"step='{step}' failed after retry: {err}")
+    return (False, "unreachable")
+
+
+def _install_agent_once(
+    session,
+    batch_id: int,
+    server_id: int,
+    agent_set_id: int,
+    agent_id: int,
+    *,
+    installer: AgentInstallerORM,
+    executor,
+    attempt: int,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Returns (ok, failed_step_or_None, error_or_None)."""
+    timeout = installer.command_timeout_sec or _STEP_TIMEOUT_SEC
+    has_script = bool(installer.script_package_url)
+
+    agent_pkg_path = (
+        installer.agent_package_extraction_path.rstrip("/")
+        + "/" + _url_basename(installer.agent_package_url)
+    )
+    placeholders = {
+        "agent_package_url": installer.agent_package_url,
+        "agent_package": agent_pkg_path,
+        "agent_extract_dir": installer.agent_package_extraction_path,
+    }
+    if has_script:
+        script_pkg_path = (
+            installer.script_package_extraction_path.rstrip("/")
+            + "/" + _url_basename(installer.script_package_url)
+        )
+        placeholders.update({
+            "script_package_url": installer.script_package_url,
+            "script_package": script_pkg_path,
+            "script_extract_dir": installer.script_package_extraction_path,
+        })
+
+    ctx = (batch_id, server_id, agent_set_id, agent_id, attempt)
+
+    r = _do_step(
+        session, ctx, "download_agent",
+        lambda d: run_single(
+            installer.agent_package_download_command,
+            executor=executor, placeholders=placeholders,
+            log_dir=d, timeout_sec=timeout,
+        ),
+    )
+    if not r.success:
+        return (False, "download_agent", r.failure_reason)
+
+    r = _do_step(
+        session, ctx, "extract_agent",
+        lambda d: run_single(
+            installer.agent_package_extraction_command,
+            executor=executor, placeholders=placeholders,
+            log_dir=d, timeout_sec=timeout,
+        ),
+    )
+    if not r.success:
+        return (False, "extract_agent", r.failure_reason)
+
+    if has_script:
+        r = _do_step(
+            session, ctx, "download_script",
+            lambda d: run_single(
+                installer.script_package_download_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+        if not r.success:
+            return (False, "download_script", r.failure_reason)
+        r = _do_step(
+            session, ctx, "extract_script",
+            lambda d: run_single(
+                installer.script_package_extraction_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+        if not r.success:
+            return (False, "extract_script", r.failure_reason)
+    else:
+        _record_skipped(session, ctx, "download_script")
+        _record_skipped(session, ctx, "extract_script")
+
+    r = _do_step(
+        session, ctx, "install",
+        lambda d: run_command_list(
+            installer.install_command,
+            executor=executor, placeholders=placeholders,
+            log_dir=d, timeout_sec=timeout,
+        ),
+    )
+    if not r.success:
+        return (False, "install", r.failure_reason)
+
+    r = _do_step(
+        session, ctx, "status_check",
+        lambda d: run_single(
+            installer.status_command,
+            executor=executor, placeholders=placeholders,
+            log_dir=d, timeout_sec=timeout,
+        ),
+    )
+    if not r.success:
+        return (False, "status_check", r.failure_reason)
+
+    return (True, None, None)
+
+
+def _do_step(session, ctx, step: str, run_fn):
+    batch_id, server_id, agent_set_id, agent_id, attempt = ctx
+    log_dir = _log_dir(batch_id, server_id, agent_set_id, agent_id, step, attempt)
+    row = TestBatchAgentStepStatusORM(
+        batch_id=batch_id, server_id=server_id, agent_set_id=agent_set_id,
+        agent_id=agent_id, step=step, attempt=attempt,
+        status="running", started_at=datetime.utcnow(),
+    )
+    session.add(row)
+    session.commit()
+    try:
+        result = run_fn(log_dir)
+    except Exception as e:
+        row.status = "failed"
+        row.error_message = f"exception: {e}"
+        row.completed_at = datetime.utcnow()
+        session.commit()
+        raise
+    row.status = "succeeded" if result.success else "failed"
+    row.completed_at = datetime.utcnow()
+    if not result.success:
+        row.error_message = result.failure_reason
+    session.commit()
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _pick_installer(session, agent_id: int, server: ServerORM):
+    os_str = (
+        f"{(server.os_vendor_family or '').strip()}"
+        f"/{(server.os_major_ver or '').strip()}"
+    )
+    for inst in session.query(AgentInstallerORM).filter_by(agent_id=agent_id).all():
+        try:
+            if re.search(inst.os_match_regex, os_str):
+                return inst
+        except re.error:
+            continue
+    return None
+
+
+def _resolve_os_baseline(session, server_id: int, name: str):
+    return (
+        session.query(SnapshotORM)
+        .filter(
+            SnapshotORM.server_id == server_id,
+            SnapshotORM.name == name,
+            SnapshotORM.parent_id.is_(None),
+        )
+        .first()
+    )
+
+
+def _url_basename(url: str) -> str:
+    return os.path.basename(urlparse(url).path) or "pkg"
+
+
+def _log_dir(batch_id, server_id, agent_set_id, agent_id, step, attempt) -> Path:
+    return (
+        _LOG_ROOT / str(batch_id) / str(server_id) / str(agent_set_id)
+        / str(agent_id) / step / f"attempt{attempt}"
+    )
+
+
+def _build_snapshot_name(batch_id: int, hostname: str, agent_set_name: str) -> str:
+    name = f"batch{batch_id}-{hostname}-{agent_set_name}"
+    return name[:_MAX_SNAPSHOT_NAME_LEN]
+
+
+def _is_cancelled(session: Session, batch_id: int) -> bool:
+    session.expire_all()
+    b = session.get(TestBatchORM, batch_id)
+    return b is not None and b.status == "cancelled"
+
+
+def _mark_batch_failed(session: Session, batch_id: int, reason: str) -> None:
+    b = session.get(TestBatchORM, batch_id)
+    if b is None or b.status in {"completed", "failed", "cancelled"}:
+        return
+    b.status = "failed"
+    b.failure_reason = reason
+    b.completed_at = datetime.utcnow()
+    session.commit()
+
+
+def _row_fail(session: Session, row, reason: str) -> Tuple[bool, str]:
+    row.status = "failed"
+    row.failure_reason = reason
+    row.completed_at = datetime.utcnow()
+    session.commit()
+    return (False, reason)
+
+
+def _record_skipped(session: Session, ctx, step: str) -> None:
+    batch_id, server_id, agent_set_id, agent_id, attempt = ctx
+    now = datetime.utcnow()
+    session.add(TestBatchAgentStepStatusORM(
+        batch_id=batch_id, server_id=server_id, agent_set_id=agent_set_id,
+        agent_id=agent_id, step=step, attempt=attempt, status="skipped",
+        started_at=now, completed_at=now,
+    ))
+    session.commit()

@@ -11,6 +11,7 @@ All endpoints require admin role. Standard pattern:
 import logging
 import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -37,6 +38,11 @@ from orchestrator.api.schemas import (
     SubgroupDefinitionCreate, SubgroupDefinitionResponse, SubgroupDefinitionUpdate,
     TestDraftCreate, TestDraftResponse, TestDraftUpdate,
     UserCreate, UserResponse, UserUpdate,
+    AgentInstallerCreate, AgentInstallerUpdate, AgentInstallerResponse,
+    TestBatchSubmitRequest, TestBatchResponse,
+    TestBatchSnapshotStatusResponse, TestBatchChildRunResponse,
+    TestBatchDetailResponse, TestBatchPrecheckError, TestBatchLogEntry,
+    TestBatchAgentStepResponse,
 )
 from orchestrator.models.database import SessionLocal, get_session
 from orchestrator.models.orm import (
@@ -47,8 +53,15 @@ from orchestrator.models.orm import (
     ScenarioAgentORM, ScenarioORM, ServerORM,
     SnapshotBaselineORM, SnapshotGroupORM, SnapshotORM,
     SubgroupAgentORM, SubgroupDefinitionORM, TestDraftORM, UserORM,
+    AgentInstallerORM, TestBatchORM,
+    TestBatchServerSnapshotStatusORM, TestBatchChildRunORM,
+    TestBatchAgentStepStatusORM,
 )
 from orchestrator.models.enums import ServerRole
+from orchestrator.services.test_batch_precheck import run_precheck
+from orchestrator.services.test_batch_phase_b import run_phase_b
+from orchestrator.core.test_batch_phase_c import run_phase_c
+from orchestrator.core.test_batch_worker import run_phase_a
 
 logger = logging.getLogger(__name__)
 
@@ -2029,4 +2042,485 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
     if not draft:
         raise HTTPException(status_code=404, detail="Test draft not found")
     session.delete(draft)
+    session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Agent Installers CRUD (GROUPED_TEST_DESIGN.md section 2.1)
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/agent-installers",
+    response_model=AgentInstallerResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_agent_installer(
+    data: AgentInstallerCreate, session: Session = Depends(get_session),
+):
+    obj = AgentInstallerORM(**data.model_dump())
+    session.add(obj)
+    session.commit()
+    session.refresh(obj)
+    return obj
+
+
+@router.get("/agent-installers", response_model=List[AgentInstallerResponse])
+def list_agent_installers(
+    agent_id: Optional[int] = None,
+    session: Session = Depends(get_session),
+):
+    q = session.query(AgentInstallerORM)
+    if agent_id is not None:
+        q = q.filter(AgentInstallerORM.agent_id == agent_id)
+    return q.all()
+
+
+@router.get("/agent-installers/{installer_id}", response_model=AgentInstallerResponse)
+def get_agent_installer(installer_id: int, session: Session = Depends(get_session)):
+    obj = session.get(AgentInstallerORM, installer_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Agent installer not found")
+    return obj
+
+
+@router.put("/agent-installers/{installer_id}", response_model=AgentInstallerResponse)
+def update_agent_installer(
+    installer_id: int,
+    data: AgentInstallerUpdate,
+    session: Session = Depends(get_session),
+):
+    obj = session.get(AgentInstallerORM, installer_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Agent installer not found")
+    _apply_update(obj, data)
+    session.commit()
+    session.refresh(obj)
+    return obj
+
+
+@router.delete(
+    "/agent-installers/{installer_id}", status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_agent_installer(installer_id: int, session: Session = Depends(get_session)):
+    obj = session.get(AgentInstallerORM, installer_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Agent installer not found")
+    session.delete(obj)
+    session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Test Batches (GROUPED_TEST_DESIGN.md sections 2.2-2.4, 9)
+# ---------------------------------------------------------------------------
+
+_BATCH_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+_BATCH_LOG_ROOT = Path("artifacts") / "batch_logs"
+
+
+@router.post(
+    "/test-batches",
+    response_model=TestBatchResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_test_batch(
+    data: TestBatchSubmitRequest, session: Session = Depends(get_session),
+):
+    errors = run_precheck(session, data)
+    if errors:
+        raise HTTPException(
+            status_code=400,
+            detail={"errors": [e.model_dump() for e in errors]},
+        )
+
+    batch = TestBatchORM(
+        name=data.name,
+        description=data.description,
+        lab_id=data.lab_id,
+        os_parent_test_id=data.os_parent_test_id,
+        os_baseline_snapshot_name=data.os_baseline_snapshot_name,
+        server_ids=data.server_ids,
+        agent_set_ids=data.agent_set_ids,
+        status="pending",
+    )
+    session.add(batch)
+    session.flush()  # populate batch.id for FK below
+
+    for server_id in data.server_ids:
+        for agent_set_id in data.agent_set_ids:
+            session.add(TestBatchServerSnapshotStatusORM(
+                batch_id=batch.id,
+                server_id=server_id,
+                agent_set_id=agent_set_id,
+                status="pending",
+            ))
+
+    session.commit()
+    session.refresh(batch)
+    threading.Thread(
+        target=run_phase_a, args=(batch.id,), daemon=True,
+        name=f"phase_a_batch_{batch.id}",
+    ).start()
+    return batch
+
+
+@router.get("/test-batches", response_model=List[TestBatchResponse])
+def list_test_batches(
+    lab_id: Optional[int] = None,
+    status_filter: Optional[str] = None,
+    session: Session = Depends(get_session),
+):
+    q = session.query(TestBatchORM)
+    if lab_id is not None:
+        q = q.filter(TestBatchORM.lab_id == lab_id)
+    if status_filter is not None:
+        q = q.filter(TestBatchORM.status == status_filter)
+    return q.order_by(TestBatchORM.created_at.desc()).all()
+
+
+@router.get("/test-batches/{batch_id}", response_model=TestBatchDetailResponse)
+def get_test_batch(batch_id: int, session: Session = Depends(get_session)):
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    statuses = (
+        session.query(TestBatchServerSnapshotStatusORM)
+        .filter(TestBatchServerSnapshotStatusORM.batch_id == batch_id)
+        .all()
+    )
+    children = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .order_by(TestBatchChildRunORM.execution_order)
+        .all()
+    )
+    return TestBatchDetailResponse(
+        batch=TestBatchResponse.model_validate(batch),
+        snapshot_statuses=[
+            TestBatchSnapshotStatusResponse.model_validate(s) for s in statuses
+        ],
+        child_runs=[
+            TestBatchChildRunResponse.model_validate(c) for c in children
+        ],
+    )
+
+
+@router.post(
+    "/test-batches/{batch_id}/create-tests",
+    response_model=TestBatchDetailResponse,
+)
+def create_test_batch_children(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Phase B trigger. Creates child baseline test runs for a batch
+    that finished Phase A. Idempotent when already 'ready' (returns
+    current state). Transitions 'creating_tests' -> 'ready', or
+    -> 'failed' on error.
+    """
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+
+    if batch.status == "ready":
+        pass  # idempotent: fall through to return current detail
+    elif batch.status != "creating_tests":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Batch is in status '{batch.status}'; Phase B requires "
+                f"'creating_tests'"
+            ),
+        )
+    else:
+        try:
+            run_phase_b(session, batch_id)
+        except Exception as e:
+            session.rollback()
+            batch = session.get(TestBatchORM, batch_id)
+            batch.status = "failed"
+            batch.failure_reason = f"phase B failed: {e}"
+            batch.completed_at = datetime.utcnow()
+            session.commit()
+            raise HTTPException(
+                status_code=500, detail=f"Phase B failed: {e}",
+            )
+        batch.status = "ready"
+        session.commit()
+
+    statuses = (
+        session.query(TestBatchServerSnapshotStatusORM)
+        .filter(TestBatchServerSnapshotStatusORM.batch_id == batch_id)
+        .all()
+    )
+    children = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .order_by(TestBatchChildRunORM.execution_order)
+        .all()
+    )
+    return TestBatchDetailResponse(
+        batch=TestBatchResponse.model_validate(batch),
+        snapshot_statuses=[
+            TestBatchSnapshotStatusResponse.model_validate(s) for s in statuses
+        ],
+        child_runs=[
+            TestBatchChildRunResponse.model_validate(c) for c in children
+        ],
+    )
+
+
+@router.post(
+    "/test-batches/{batch_id}/retry-snapshots",
+    response_model=TestBatchResponse,
+)
+def retry_test_batch_snapshots(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Phase A retry for a batch that failed during snapshot creation.
+
+    Strict preconditions (differentiates from Phase C /resume flow):
+      * batch.status == 'failed'
+      * zero child runs exist (Phase B has not created any)
+      * at least one server_snapshot_status row is not 'completed'
+    Actions:
+      * Reset non-completed snapshot rows to 'pending' (clear timings,
+        failure_reason, snapshot_id, current_agent_id).
+      * Delete agent_step_status rows for those non-completed slots so
+        the UI drill-down does not carry stale state.
+      * batch.status = 'pending', clear failure_reason + completed_at.
+      * Re-spawn run_phase_a worker thread.
+    Already-completed slots are preserved; the worker skips them.
+    """
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status != "failed":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Batch is in status '{batch.status}'; /retry-snapshots "
+                "requires 'failed'"
+            ),
+        )
+    child_count = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .count()
+    )
+    if child_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Batch has child test runs - Phase A already succeeded. "
+                "Use /baseline-test-runs/{id}/retry + /test-batches/{id}/"
+                "resume for Phase C recovery."
+            ),
+        )
+    pending_slots = (
+        session.query(TestBatchServerSnapshotStatusORM)
+        .filter(
+            TestBatchServerSnapshotStatusORM.batch_id == batch_id,
+            TestBatchServerSnapshotStatusORM.status != "completed",
+        )
+        .all()
+    )
+    if not pending_slots:
+        raise HTTPException(
+            status_code=400,
+            detail="No non-completed snapshot slots to retry",
+        )
+
+    now = datetime.utcnow()
+    for row in pending_slots:
+        session.query(TestBatchAgentStepStatusORM).filter(
+            TestBatchAgentStepStatusORM.batch_id == batch_id,
+            TestBatchAgentStepStatusORM.server_id == row.server_id,
+            TestBatchAgentStepStatusORM.agent_set_id == row.agent_set_id,
+        ).delete(synchronize_session=False)
+        row.status = "pending"
+        row.started_at = None
+        row.completed_at = None
+        row.failure_reason = None
+        row.snapshot_id = None
+        row.current_agent_id = None
+
+    batch.status = "pending"
+    batch.failure_reason = None
+    batch.completed_at = None
+    session.commit()
+    session.refresh(batch)
+
+    threading.Thread(
+        target=run_phase_a, args=(batch.id,), daemon=True,
+        name=f"phase_a_retry_batch_{batch.id}",
+    ).start()
+    logger.info(
+        "batch %s phase A retry spawned (reset %d slot(s), retried at %s)",
+        batch.id, len(pending_slots), now.isoformat(),
+    )
+    return batch
+
+
+@router.post(
+    "/test-batches/{batch_id}/run",
+    response_model=TestBatchResponse,
+)
+def run_test_batch(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Phase C trigger. Executes child baseline test runs serially.
+    Requires batch.status == 'ready'. Stop-on-first-failure.
+    """
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status != "ready":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch is in status '{batch.status}'; /run requires 'ready'",
+        )
+
+    batch.status = "running"
+    batch.started_at = batch.started_at or datetime.utcnow()
+    session.commit()
+    session.refresh(batch)
+
+    threading.Thread(
+        target=run_phase_c, args=(batch.id, 1), daemon=True,
+        name=f"phase_c_batch_{batch.id}",
+    ).start()
+    return batch
+
+
+@router.post(
+    "/test-batches/{batch_id}/resume",
+    response_model=TestBatchResponse,
+)
+def resume_test_batch(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Resume a failed batch. Requires the first non-completed child
+    to be in state 'completed' (admin already retried it out-of-band).
+    Picks up Phase C from the next child.
+    """
+    from orchestrator.models.orm import BaselineTestRunORM
+    from orchestrator.models.enums import BaselineTestState
+
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status != "failed":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Batch is in status '{batch.status}'; /resume requires 'failed'"
+            ),
+        )
+
+    children = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .order_by(TestBatchChildRunORM.execution_order)
+        .all()
+    )
+    if not children:
+        raise HTTPException(
+            status_code=400, detail="Batch has no child runs to resume",
+        )
+
+    next_order = None
+    for child in children:
+        run = session.get(BaselineTestRunORM, child.baseline_test_run_id)
+        if run.state == BaselineTestState.completed:
+            continue
+        # First non-completed child.
+        if run.state == BaselineTestState.created:
+            next_order = child.execution_order
+            break
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Child {run.id} ({child.agent_set_name}) is in state "
+                f"'{run.state.value}' - retry it via "
+                f"POST /baseline-test-runs/{run.id}/retry first, then resume"
+            ),
+        )
+
+    if next_order is None:
+        # Every child already completed -> flip batch to completed.
+        batch.status = "completed"
+        batch.failure_reason = None
+        batch.completed_at = datetime.utcnow()
+        session.commit()
+        session.refresh(batch)
+        return batch
+
+    batch.status = "running"
+    batch.failure_reason = None
+    batch.completed_at = None
+    session.commit()
+    session.refresh(batch)
+
+    threading.Thread(
+        target=run_phase_c, args=(batch.id, next_order), daemon=True,
+        name=f"phase_c_batch_{batch.id}_resume",
+    ).start()
+    return batch
+
+
+@router.get("/test-batches/{batch_id}/logs", response_model=List[TestBatchLogEntry])
+def list_test_batch_logs(batch_id: int, session: Session = Depends(get_session)):
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    batch_dir = _BATCH_LOG_ROOT / str(batch_id)
+    if not batch_dir.exists():
+        return []
+    entries: List[TestBatchLogEntry] = []
+    for path in batch_dir.rglob("*"):
+        if path.is_file():
+            entries.append(TestBatchLogEntry(
+                path=str(path.relative_to(_BATCH_LOG_ROOT.parent)),
+                size_bytes=path.stat().st_size,
+            ))
+    return entries
+
+
+@router.get(
+    "/test-batches/{batch_id}/agent-steps",
+    response_model=List[TestBatchAgentStepResponse],
+)
+def list_test_batch_agent_steps(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Per-(server, agent_set, agent, step, attempt) drill-down for Phase 7 UI."""
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    rows = (
+        session.query(TestBatchAgentStepStatusORM)
+        .filter(TestBatchAgentStepStatusORM.batch_id == batch_id)
+        .order_by(
+            TestBatchAgentStepStatusORM.server_id,
+            TestBatchAgentStepStatusORM.agent_set_id,
+            TestBatchAgentStepStatusORM.agent_id,
+            TestBatchAgentStepStatusORM.step,
+            TestBatchAgentStepStatusORM.attempt,
+        )
+        .all()
+    )
+    return rows
+
+
+@router.delete("/test-batches/{batch_id}", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_test_batch(batch_id: int, session: Session = Depends(get_session)):
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status in _BATCH_TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch already in terminal state '{batch.status}'",
+        )
+    batch.status = "cancelled"
+    batch.completed_at = datetime.utcnow()
     session.commit()

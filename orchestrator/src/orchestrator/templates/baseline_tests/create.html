@@ -12,6 +12,14 @@
   <li class="nav-item"><a class="nav-link" href="#" data-step="5">5. Review</a></li>
 </ul>
 
+<!-- Grouped Test entry (populated by JS when viewing a completed OS-level test) -->
+<div id="grouped-test-entry" class="alert alert-light border mb-3 d-flex justify-content-between align-items-center" style="display:none !important;">
+  <div><i class="bi bi-collection me-1"></i> You can create a <strong>Grouped Test</strong> against this OS baseline.</div>
+  <a id="grouped-test-entry-btn" class="btn btn-sm btn-dark" href="#">
+    <i class="bi bi-plus me-1"></i>New Grouped Test
+  </a>
+</div>
+
 <!-- Step 1: Basics -->
 <div class="wizard-step active" id="step-1">
   <div class="card shadow-sm">
@@ -325,6 +333,16 @@ async function loadViewMode(runId) {
     _editRunId = runId;
 
     document.getElementById('page-title').innerHTML = '<strong>View Baseline Test #' + runId + '</strong>';
+
+    // Phase 7: show "New Grouped Test" entry for completed OS-level tests
+    if (run.test_type === 'new_baseline' && run.state === 'completed') {
+      const entry = document.getElementById('grouped-test-entry');
+      const btn = document.getElementById('grouped-test-entry-btn');
+      if (entry && btn) {
+        btn.href = '/admin/test-batches/new?parent_id=' + runId;
+        entry.style.cssText = '';
+      }
+    }
 
     // Pre-fill basics
     document.getElementById('inp-name').value = run.name || '';

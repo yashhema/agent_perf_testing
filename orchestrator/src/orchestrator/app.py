@@ -98,6 +98,82 @@ def _cleanup_orphaned_runs():
         session.close()
 
 
+def _cleanup_orphaned_batches():
+    """Mark any test batches left in active states as failed (Grouped Test
+    crash recovery per GROUPED_TEST_DESIGN.md section 8).
+
+    Any batch in generating_snapshots / creating_tests / running has a
+    worker thread that died with the orchestrator process. Mark the batch
+    failed and fail any non-terminal per-(server, agent_set) status rows
+    and stale 'running' per-step status rows.
+    """
+    from datetime import datetime
+
+    from orchestrator.models.database import SessionLocal
+    from orchestrator.models.orm import (
+        TestBatchAgentStepStatusORM,
+        TestBatchORM,
+        TestBatchServerSnapshotStatusORM,
+    )
+
+    active_batch_statuses = {"generating_snapshots", "creating_tests", "running"}
+    active_row_statuses = {"reverting", "installing", "snapshotting"}
+    reason = "orchestrator restart while batch in-flight"
+
+    session = SessionLocal()
+    try:
+        orphans = (
+            session.query(TestBatchORM)
+            .filter(TestBatchORM.status.in_(active_batch_statuses))
+            .all()
+        )
+        for batch in orphans:
+            logger.warning(
+                "Orphaned test batch #%d found in status '%s' -- marking as failed",
+                batch.id, batch.status,
+            )
+            batch.status = "failed"
+            batch.failure_reason = reason
+            batch.completed_at = datetime.utcnow()
+
+            stale_rows = (
+                session.query(TestBatchServerSnapshotStatusORM)
+                .filter(
+                    TestBatchServerSnapshotStatusORM.batch_id == batch.id,
+                    TestBatchServerSnapshotStatusORM.status.in_(active_row_statuses),
+                )
+                .all()
+            )
+            for r in stale_rows:
+                r.status = "failed"
+                r.failure_reason = reason
+                r.completed_at = datetime.utcnow()
+
+            stale_steps = (
+                session.query(TestBatchAgentStepStatusORM)
+                .filter(
+                    TestBatchAgentStepStatusORM.batch_id == batch.id,
+                    TestBatchAgentStepStatusORM.status == "running",
+                )
+                .all()
+            )
+            for s in stale_steps:
+                s.status = "failed"
+                s.error_message = reason
+                s.completed_at = datetime.utcnow()
+
+        if orphans:
+            session.commit()
+            logger.info("Cleaned up %d orphaned test batch(es)", len(orphans))
+        else:
+            logger.info("No orphaned test batches found")
+    except Exception as e:
+        logger.error("Failed to clean up orphaned batches: %s", e)
+        session.rollback()
+    finally:
+        session.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
@@ -115,6 +191,7 @@ async def lifespan(app: FastAPI):
 
     # Detect orphaned test runs from previous orchestrator instance
     _cleanup_orphaned_runs()
+    _cleanup_orphaned_batches()
 
     logger.info("Orchestrator startup complete")
     yield
