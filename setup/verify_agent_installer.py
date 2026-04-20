@@ -246,10 +246,22 @@ def resolve_installer(session, agent, server):
         )
 
     target_os = os_match_str(server)
+    _info(f"Matching against server OS string: {target_os!r}")
+    _info(
+        f"  (os_vendor_family={server.os_vendor_family!r}, "
+        f"os_family={server.os_family.value if server.os_family else None!r}, "
+        f"os_major_ver={server.os_major_ver!r})"
+    )
     matches = []
     for inst in candidates:
         try:
-            if re.search(inst.os_match_regex, target_os, re.IGNORECASE):
+            hit = re.search(inst.os_match_regex, target_os, re.IGNORECASE)
+            verdict = "MATCH" if hit else "no match"
+            _emit(
+                f"    installer #{inst.id}  os_match_regex="
+                f"{inst.os_match_regex!r}  ->  {verdict}"
+            )
+            if hit:
                 matches.append(inst)
         except re.error as e:
             _warn(
@@ -260,14 +272,17 @@ def resolve_installer(session, agent, server):
     if not matches:
         raise CheckFailed(
             f"No installer for agent '{agent.name}' matches OS "
-            f"'{target_os}'. Candidate regexes on this agent: "
-            f"{[i.os_match_regex for i in candidates]}"
+            f"string {target_os!r}. Tried regexes: "
+            f"{[i.os_match_regex for i in candidates]}. See per-regex "
+            f"verdicts above. Fix by updating os_match_regex on the "
+            f"intended installer so it matches {target_os!r}."
         )
     if len(matches) > 1:
         raise CheckFailed(
             f"Multiple installers for agent '{agent.name}' match OS "
-            f"'{target_os}': ids={[i.id for i in matches]}. Tighten "
-            f"os_match_regex so exactly one applies."
+            f"string {target_os!r}: ids={[i.id for i in matches]} "
+            f"with regexes {[i.os_match_regex for i in matches]}. "
+            f"Tighten so exactly one applies."
         )
     inst = matches[0]
     _ok(
@@ -374,15 +389,29 @@ def _run_detection_rules(session, executor, server, agent):
     )
     matched = []
     os_str = os_match_str(server)
+    _info(f"Agent '{agent.name}' has {len(rules)} detection rule(s); OS string: {os_str!r}")
     for r in rules:
         try:
-            if re.search(r.os_regex, os_str, re.IGNORECASE):
+            hit = re.search(r.os_regex, os_str, re.IGNORECASE)
+            verdict = "MATCH" if hit else "no match"
+            _emit(
+                f"    rule #{r.id}  os_regex={r.os_regex!r}  "
+                f"service_regex={r.service_regex!r}  ->  {verdict}"
+            )
+            if hit:
                 matched.append(r)
-        except re.error:
-            continue
+        except re.error as e:
+            _warn(
+                f"rule #{r.id} has invalid os_regex "
+                f"{r.os_regex!r}: {e}"
+            )
 
     if not matched:
-        return (None, "no detection rule matches this OS")
+        return (
+            None,
+            f"no detection rule's os_regex matched OS string {os_str!r} "
+            f"(see per-rule verdicts above)",
+        )
 
     evidence_parts = []
     present = False
