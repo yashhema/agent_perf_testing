@@ -5,25 +5,36 @@ Sibling of verify_package_group.py. Lets an admin dry-run the exact
 sequence the Phase A worker would run, against a real target, so broken
 command lists are caught BEFORE a Grouped Test is submitted.
 
-Flow:
-  1. Pick server     -- only servers with role=target are shown
-  2. Pick agent      -- from agents table
-  3. Auto-resolve installer -- exactly one agent_installers row must
-                              have agent_id=<agent> and os_match_regex
-                              that matches the server's OS. 0 or >1 -> fail.
-  4. Auto-find OS snapshot -- SnapshotORM row with server_id=<server>
-                              and parent_id IS NULL. Exactly one expected.
-  5. Revert the server to that OS snapshot.
-  6. Round-trip verify, stop-on-first-failure:
-       a) pre-check detection     -- expect CLEAN (no agent present)
-       b) download_agent
-       c) extract_agent
-       d) download_script / extract_script  (if installer has script package)
-       e) install_command
-       f) status_command          -- expect success
-       g) post-install detection  -- expect DETECTED
-       h) uninstall_command       -- if installer defines one
-       i) post-uninstall detection -- expect CLEAN
+Two modes:
+
+  MODE 1 -- full round-trip:
+    1. Pick server     -- only servers with role=target are shown
+    2. Pick agent      -- from agents table
+    3. Auto-resolve installer -- exactly one agent_installers row must
+                                have agent_id=<agent> and os_match_regex
+                                that matches the server's OS. 0 or >1 -> fail.
+    4. Auto-find OS snapshot -- SnapshotORM row with server_id=<server>
+                                and parent_id IS NULL. Exactly one expected.
+    5. Revert the server to that OS snapshot.
+    6. Round-trip verify, stop-on-first-failure:
+         a) pre-check detection     -- expect CLEAN (no agent present)
+         b) download_agent
+         c) extract_agent           -- skipped when extraction_command empty
+         d) download_script / extract_script (if installer has script package)
+         e) install_command
+         f) status_command          -- expect success
+         g) post-install detection  -- expect DETECTED
+         h) uninstall_command       -- if installer defines one
+         i) post-uninstall detection -- expect CLEAN
+
+  MODE 2 -- uninstall only (target must already have the agent installed):
+    1. Pick server
+    2. Pick agent
+    3. Auto-resolve installer (must define uninstall_command)
+    4. NO revert (revert would undo what we're testing)
+    5. Pre-check detection -- expect DETECTED (warn if clean)
+    6. Run uninstall_command with verbose logs
+    7. Post-uninstall detection -- expect CLEAN
 
 No DB writes at any point.
 
@@ -554,11 +565,87 @@ def main():
 
     executor = None
     try:
+        # -------- Mode --------
+        _section("Step 0 - Mode")
+        _emit("  1. Full round-trip  (install -> verify -> uninstall -> verify clean)")
+        _emit("  2. Uninstall only   (assumes agent is already installed on target)")
+        mode = _ask_int("  Select (1-2): ", 1, 2)
+        uninstall_only = (mode == 2)
+
         server = choose_server(session)
         agent = choose_agent(session)
 
-        _section("Step 3 - Resolve installer and OS snapshot")
+        _section("Step 3 - Resolve installer")
         installer = resolve_installer(session, agent, server)
+        if uninstall_only and not installer.uninstall_command:
+            raise CheckFailed(
+                f"Installer #{installer.id} has no uninstall_command - "
+                f"nothing to verify in uninstall-only mode."
+            )
+
+        if uninstall_only:
+            # Skip OS revert in uninstall-only mode -- reverting would wipe
+            # the very agent we are trying to verify we can uninstall.
+            _info(
+                "Uninstall-only mode: skipping OS revert. Target server "
+                "is assumed to already have the agent installed."
+            )
+            session.refresh(server)
+            cred = credentials.get_server_credential(
+                server.id, server.os_family.value,
+            )
+            executor = create_executor(
+                os_family=server.os_family.value,
+                host=server.ip_address,
+                username=cred.username,
+                password=cred.password,
+            )
+
+            timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
+            placeholders = build_placeholders(installer)
+
+            # Pre-check: warn (but do not fail) if nothing is there to
+            # uninstall -- the admin may still want to confirm the
+            # uninstall command is a safe no-op.
+            _section("Detection - pre-uninstall")
+            rule_present, rule_ev = _run_detection_rules(
+                session, executor, server, agent,
+            )
+            _emit(f"  detection rules: {rule_ev}")
+            status_ok, status_ev = _run_status_command(executor, installer)
+            _emit(f"  status_command exit {'OK' if status_ok else 'FAIL'}:")
+            for line in status_ev.splitlines():
+                _emit(f"    {line}")
+            if not (rule_present or status_ok):
+                _warn(
+                    "Agent does not appear present. Uninstall command "
+                    "will still run but there may be nothing to remove."
+                )
+                if not _ask_yes_no("Continue anyway?", default_yes=False):
+                    _info("User aborted.")
+                    return 0
+            else:
+                _ok("Agent detected - proceeding to uninstall.")
+
+            run_step(
+                "uninstall_command", run_root / "01_uninstall",
+                lambda d: run_command_list(
+                    installer.uninstall_command,
+                    executor=executor, placeholders=placeholders,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+            detection_stage(
+                session, executor, server, agent, installer,
+                expect_clean=True, label="post-uninstall",
+            )
+
+            _section("RESULT")
+            _ok("Uninstall verified. Agent no longer detected on target.")
+            _info(f"Transcript: {run_root / 'transcript.log'}")
+            return 0
+
+        # -------- Full round-trip (mode 1) --------
         snap = resolve_os_snapshot(session, server)
 
         _section("Step 4 - Confirm and revert")
