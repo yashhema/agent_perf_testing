@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Interactive AgentInstaller validator (non-managed agent flow).
+
+Sibling of verify_package_group.py. Lets an admin dry-run the exact
+sequence the Phase A worker would run, against a real target, so broken
+command lists are caught BEFORE a Grouped Test is submitted.
+
+Flow:
+  1. Pick server     -- only servers with role=target are shown
+  2. Pick agent      -- from agents table
+  3. Auto-resolve installer -- exactly one agent_installers row must
+                              have agent_id=<agent> and os_match_regex
+                              that matches the server's OS. 0 or >1 -> fail.
+  4. Auto-find OS snapshot -- SnapshotORM row with server_id=<server>
+                              and parent_id IS NULL. Exactly one expected.
+  5. Revert the server to that OS snapshot.
+  6. Round-trip verify, stop-on-first-failure:
+       a) pre-check detection     -- expect CLEAN (no agent present)
+       b) download_agent
+       c) extract_agent
+       d) download_script / extract_script  (if installer has script package)
+       e) install_command
+       f) status_command          -- expect success
+       g) post-install detection  -- expect DETECTED
+       h) uninstall_command       -- if installer defines one
+       i) post-uninstall detection -- expect CLEAN
+
+No DB writes at any point.
+
+Every command prints its full stdout, stderr, downloaded log file (if
+log_path is set on the step), exit code, duration, and regex-match
+verdict. A full transcript plus per-step log artifacts are persisted
+under setup/verify_agent_installer_runs/<timestamp>/.
+
+Usage:
+    python verify_agent_installer.py
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+ORCH_SRC = os.path.join(REPO_ROOT, "orchestrator", "src")
+if ORCH_SRC not in sys.path:
+    sys.path.insert(0, ORCH_SRC)
+
+
+# ---------------------------------------------------------------------------
+# Transcript + pretty printing
+# ---------------------------------------------------------------------------
+class Transcript:
+    """Mirrors everything printed to stdout into a log file."""
+
+    def __init__(self, root: Path):
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root
+        self.fp = (root / "transcript.log").open("w", encoding="utf-8")
+
+    def emit(self, line: str) -> None:
+        print(line)
+        self.fp.write(line + "\n")
+        self.fp.flush()
+
+    def close(self) -> None:
+        try:
+            self.fp.close()
+        except Exception:
+            pass
+
+
+T: Optional[Transcript] = None
+
+
+def _emit(line: str = "") -> None:
+    if T is not None:
+        T.emit(line)
+    else:
+        print(line)
+
+
+def _section(title: str) -> None:
+    _emit("")
+    _emit("=" * 78)
+    _emit(title)
+    _emit("=" * 78)
+
+
+def _ok(msg: str) -> None:
+    _emit(f"  [OK]   {msg}")
+
+
+def _info(msg: str) -> None:
+    _emit(f"  [INFO] {msg}")
+
+
+def _warn(msg: str) -> None:
+    _emit(f"  [WARN] {msg}")
+
+
+def _fail(msg: str, detail=None, hint=None) -> None:
+    _emit(f"  [FAIL] {msg}")
+    if detail:
+        for line in str(detail).rstrip().splitlines():
+            _emit(f"         {line}")
+    if hint:
+        _emit(f"  >>>    fix: {hint}")
+
+
+def _ask_int(prompt: str, low: int, high: int) -> int:
+    while True:
+        raw = input(prompt).strip()
+        try:
+            n = int(raw)
+        except ValueError:
+            print(f"  invalid input - enter a number between {low} and {high}")
+            continue
+        if n < low or n > high:
+            print(f"  out of range - enter {low}..{high}")
+            continue
+        return n
+
+
+def _ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
+    suffix = "[Y/n]" if default_yes else "[y/N]"
+    while True:
+        raw = input(f"{prompt} {suffix} ").strip().lower()
+        if not raw:
+            return default_yes
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("  please answer yes or no")
+
+
+class CheckFailed(Exception):
+    """Stops the script on first problem with a clear message."""
+
+
+# ---------------------------------------------------------------------------
+# OS-string helper (same shape as verify_package_group.build_os_string)
+# ---------------------------------------------------------------------------
+def build_os_string(server) -> str:
+    if not server.os_vendor_family:
+        raise CheckFailed(
+            f"Server '{server.hostname}' has no os_vendor_family discovered. "
+            "Run discovery before validating an installer."
+        )
+    parts = [server.os_vendor_family]
+    if server.os_major_ver:
+        parts.append(server.os_major_ver)
+    if server.os_minor_ver:
+        parts.append(server.os_minor_ver)
+    return "/".join(parts)
+
+
+def os_match_str(server) -> str:
+    """String used to match against agent_installer.os_match_regex and
+    agent_detection_rule.os_regex. Mirrors existing helpers in the code
+    base: vendor + family, lower-cased."""
+    os_family = server.os_family.value if server.os_family else ""
+    os_vendor = server.os_vendor_family or ""
+    return f"{os_vendor} {os_family}".strip().lower()
+
+
+# ---------------------------------------------------------------------------
+# Menu steps
+# ---------------------------------------------------------------------------
+def choose_server(session):
+    from orchestrator.models.enums import ServerRole
+    from orchestrator.models.orm import ServerORM
+
+    servers = (
+        session.query(ServerORM)
+        .filter(ServerORM.role == ServerRole.target)
+        .order_by(ServerORM.hostname)
+        .all()
+    )
+    if not servers:
+        raise CheckFailed("No servers with role=target in DB")
+
+    _section("Step 1 - Choose target server")
+    for i, s in enumerate(servers, start=1):
+        os_tag = (
+            f"{s.os_vendor_family}/{s.os_major_ver}"
+            if s.os_vendor_family else "<os undiscovered>"
+        )
+        _emit(
+            f"  {i}. {s.hostname}  ({s.ip_address}, "
+            f"{s.os_family.value if s.os_family else '?'}, {os_tag})"
+        )
+    n = _ask_int(f"  Select (1-{len(servers)}): ", 1, len(servers))
+    return servers[n - 1]
+
+
+def choose_agent(session):
+    from orchestrator.models.orm import AgentORM
+
+    agents = session.query(AgentORM).order_by(AgentORM.name).all()
+    if not agents:
+        raise CheckFailed("No agents configured in DB")
+
+    _section("Step 2 - Choose agent")
+    for i, a in enumerate(agents, start=1):
+        active = "" if getattr(a, "is_active", True) else " [inactive]"
+        vendor = f" / {a.vendor}" if a.vendor else ""
+        _emit(f"  {i}. {a.name}{vendor}  ({a.agent_type}){active}")
+    n = _ask_int(f"  Select (1-{len(agents)}): ", 1, len(agents))
+    return agents[n - 1]
+
+
+def resolve_installer(session, agent, server):
+    """Return the single agent_installers row matching (agent, server OS).
+    Fails if 0 or >1 match."""
+    from orchestrator.models.orm import AgentInstallerORM
+
+    candidates = (
+        session.query(AgentInstallerORM)
+        .filter(AgentInstallerORM.agent_id == agent.id)
+        .all()
+    )
+    if not candidates:
+        raise CheckFailed(
+            f"No agent_installers row for agent '{agent.name}'. "
+            f"Configure one at /admin/agent-installers first."
+        )
+
+    target_os = os_match_str(server)
+    matches = []
+    for inst in candidates:
+        try:
+            if re.search(inst.os_match_regex, target_os, re.IGNORECASE):
+                matches.append(inst)
+        except re.error as e:
+            _warn(
+                f"installer #{inst.id} has invalid os_match_regex "
+                f"{inst.os_match_regex!r}: {e}"
+            )
+
+    if not matches:
+        raise CheckFailed(
+            f"No installer for agent '{agent.name}' matches OS "
+            f"'{target_os}'. Candidate regexes on this agent: "
+            f"{[i.os_match_regex for i in candidates]}"
+        )
+    if len(matches) > 1:
+        raise CheckFailed(
+            f"Multiple installers for agent '{agent.name}' match OS "
+            f"'{target_os}': ids={[i.id for i in matches]}. Tighten "
+            f"os_match_regex so exactly one applies."
+        )
+    inst = matches[0]
+    _ok(
+        f"Installer resolved: #{inst.id} os_match_regex="
+        f"{inst.os_match_regex!r}"
+    )
+    _info(f"agent_package_url = {inst.agent_package_url}")
+    if inst.script_package_url:
+        _info(f"script_package_url = {inst.script_package_url}")
+    _info(
+        f"install_command has {len(inst.install_command or [])} step(s); "
+        f"uninstall_command has "
+        f"{len(inst.uninstall_command or []) if inst.uninstall_command else 0} "
+        f"step(s)"
+    )
+    return inst
+
+
+def resolve_os_snapshot(session, server):
+    """Return the single OS baseline snapshot for the server (parent_id
+    is NULL). Fails if 0 or >1 exist."""
+    from orchestrator.models.orm import SnapshotORM
+
+    rows = (
+        session.query(SnapshotORM)
+        .filter(
+            SnapshotORM.server_id == server.id,
+            SnapshotORM.parent_id.is_(None),
+        )
+        .all()
+    )
+    if not rows:
+        raise CheckFailed(
+            f"No OS baseline snapshot (parent_id IS NULL) for server "
+            f"'{server.hostname}'. Take one first."
+        )
+    if len(rows) > 1:
+        raise CheckFailed(
+            f"Server '{server.hostname}' has {len(rows)} root snapshots "
+            f"(ids={[r.id for r in rows]}); expected exactly 1. Clean "
+            f"up so only the OS baseline remains rooted."
+        )
+    snap = rows[0]
+    _ok(f"OS snapshot: #{snap.id} name={snap.name!r}")
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# Revert
+# ---------------------------------------------------------------------------
+def revert_to_os(session, credentials, server, snap):
+    from orchestrator.core.baseline_execution import wait_for_ssh
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+    from orchestrator.models.orm import LabORM
+
+    lab = session.get(LabORM, server.lab_id)
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=hyp_cred,
+    )
+
+    _info(
+        f"Reverting '{server.hostname}' to OS snapshot "
+        f"'{snap.name}' (provider_ref={snap.provider_ref!r})"
+    )
+    try:
+        new_ip = provider.restore_snapshot(
+            server.server_infra_ref, snap.provider_ref,
+        )
+        provider.wait_for_vm_ready(server.server_infra_ref)
+    except Exception as e:
+        raise CheckFailed(f"Snapshot revert failed: {e}")
+    if new_ip and new_ip != server.ip_address:
+        _info(f"IP changed on revert: {server.ip_address} -> {new_ip}")
+        server.ip_address = new_ip
+    try:
+        wait_for_ssh(
+            server.ip_address,
+            os_family=server.os_family.value,
+            timeout_sec=180,
+        )
+    except Exception as e:
+        raise CheckFailed(
+            f"Server unreachable after revert: {e}. Check hypervisor console."
+        )
+    _ok("Revert complete, server reachable.")
+
+
+# ---------------------------------------------------------------------------
+# Detection (service_regex rule + installer.status_command)
+# ---------------------------------------------------------------------------
+def _run_detection_rules(session, executor, server, agent):
+    """Run all AgentDetectionRuleORM rows for this agent whose os_regex
+    matches the server OS. Returns (present_bool, evidence_str)."""
+    from orchestrator.models.orm import AgentDetectionRuleORM
+
+    rules = (
+        session.query(AgentDetectionRuleORM)
+        .filter(AgentDetectionRuleORM.agent_id == agent.id)
+        .all()
+    )
+    matched = []
+    os_str = os_match_str(server)
+    for r in rules:
+        try:
+            if re.search(r.os_regex, os_str, re.IGNORECASE):
+                matched.append(r)
+        except re.error:
+            continue
+
+    if not matched:
+        return (None, "no detection rule matches this OS")
+
+    evidence_parts = []
+    present = False
+    for rule in matched:
+        if rule.cmd_type == "bash":
+            check_cmd = (
+                f"systemctl list-units --type=service --all --no-pager "
+                f"2>/dev/null | grep -iE '{rule.service_regex}' || true"
+            )
+        else:
+            check_cmd = (
+                "Get-Service | Where-Object {{ $_.Name -match "
+                f"'{rule.service_regex}' }} | Format-Table -AutoSize"
+            )
+        try:
+            res = executor.execute(check_cmd, timeout_sec=30)
+            out = (res.stdout or "").strip()
+            if out:
+                present = True
+                evidence_parts.append(
+                    f"service_regex={rule.service_regex!r} -> matched"
+                )
+            else:
+                evidence_parts.append(
+                    f"service_regex={rule.service_regex!r} -> no match"
+                )
+        except Exception as e:
+            evidence_parts.append(
+                f"service_regex={rule.service_regex!r} -> check error: {e}"
+            )
+    return (present, "; ".join(evidence_parts))
+
+
+def _run_status_command(executor, installer):
+    """Run installer.status_command. Return (success_bool, stdout+stderr)."""
+    try:
+        res = executor.execute(installer.status_command, timeout_sec=60)
+        combined = (
+            f"exit={res.exit_code}\n--- stdout ---\n"
+            f"{res.stdout or ''}\n--- stderr ---\n{res.stderr or ''}"
+        )
+        return (res.exit_code == 0, combined)
+    except Exception as e:
+        return (False, f"exception: {e}")
+
+
+def detection_stage(session, executor, server, agent, installer, *, expect_clean: bool, label: str):
+    """Run both detection signals and assert the expected state."""
+    _section(f"Detection - {label}")
+    rule_present, rule_ev = _run_detection_rules(session, executor, server, agent)
+    _emit(f"  detection rules: {rule_ev}")
+    status_ok, status_ev = _run_status_command(executor, installer)
+    _emit(f"  status_command exit {'OK' if status_ok else 'FAIL'}:")
+    for line in status_ev.splitlines():
+        _emit(f"    {line}")
+
+    # Combined verdict:
+    #   detected  = (rule_present is True) OR (status_command success)
+    #   rule_present None means 'no rule configured' -- fall back to status only
+    detected = bool(rule_present) or status_ok
+
+    if expect_clean and detected:
+        raise CheckFailed(
+            f"{label}: agent is present on server (detection rule or "
+            f"status_command returned positive). Clean the server before "
+            f"running the script."
+        )
+    if not expect_clean and not detected:
+        raise CheckFailed(
+            f"{label}: agent NOT detected after install. Either the "
+            f"install command list did not actually install it, the "
+            f"detection rule's service_regex is wrong, or status_command "
+            f"is broken."
+        )
+    _ok(f"{label}: state matches expectation (detected={detected}, expected_clean={expect_clean})")
+
+
+# ---------------------------------------------------------------------------
+# Running a step with verbose output
+# ---------------------------------------------------------------------------
+def _render_executions(executions, step_label: str):
+    """Pretty-print every CommandExecution in a CommandListResult."""
+    for ex in executions:
+        _emit("")
+        _emit(f"  --- {step_label} [step {ex.index}] ---")
+        _emit(f"    [CMD]     {ex.cmd_redacted}")
+        _emit(f"    [WHERE]   {ex.where}")
+        _emit(f"    [EXIT]    {ex.exit_code}")
+        _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
+        if ex.regex_matched is not None:
+            _emit(f"    [REGEX]   matched={ex.regex_matched}")
+        _emit("    --- stdout ---")
+        for line in (ex.stdout or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        _emit("    --- stderr ---")
+        for line in (ex.stderr or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        if ex.log_content is not None:
+            _emit(f"    --- log file ({ex.log_local_path}) ---")
+            for line in ex.log_content.splitlines() or ["(empty)"]:
+                _emit(f"      {line}")
+        if ex.failure_reason:
+            _emit(f"    [FAIL]    {ex.failure_reason}")
+
+
+def run_step(label: str, log_dir: Path, fn):
+    """Run one stage; render outputs; raise CheckFailed on failure."""
+    _section(f"Stage: {label}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    result = fn(log_dir)
+    _render_executions(result.executions, label)
+    if not result.success:
+        raise CheckFailed(
+            f"Stage '{label}' failed: {result.failure_reason} "
+            f"(failed_index={result.failed_index})"
+        )
+    _ok(f"Stage '{label}' passed ({len(result.executions)} command(s))")
+
+
+# ---------------------------------------------------------------------------
+# Placeholders (mirror test_batch_worker._install_agent_once)
+# ---------------------------------------------------------------------------
+def _url_basename(url: str) -> str:
+    from urllib.parse import urlparse
+    return os.path.basename(urlparse(url).path) or "pkg"
+
+
+def build_placeholders(installer):
+    agent_pkg_path = (
+        installer.agent_package_extraction_path.rstrip("/")
+        + "/" + _url_basename(installer.agent_package_url)
+    )
+    ph = {
+        "agent_package_url": installer.agent_package_url,
+        "agent_package": agent_pkg_path,
+        "agent_extract_dir": installer.agent_package_extraction_path,
+    }
+    if installer.script_package_url:
+        script_pkg_path = (
+            installer.script_package_extraction_path.rstrip("/")
+            + "/" + _url_basename(installer.script_package_url)
+        )
+        ph.update({
+            "script_package_url": installer.script_package_url,
+            "script_package": script_pkg_path,
+            "script_extract_dir": installer.script_package_extraction_path,
+        })
+    return ph
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    global T
+    from orchestrator.config.credentials import CredentialsStore
+    from orchestrator.config.settings import load_config
+    from orchestrator.core.agent_installer_runner import (
+        run_command_list, run_single, DEFAULT_TIMEOUT_SEC,
+    )
+    from orchestrator.infra.remote_executor import create_executor
+    from orchestrator.models.database import SessionLocal, init_db
+
+    config_path = os.path.join(
+        REPO_ROOT, "orchestrator", "config", "orchestrator.yaml",
+    )
+    config = load_config(config_path)
+    init_db(config.database.url)
+    cred_path = os.path.join(
+        REPO_ROOT, "orchestrator", "config", "credentials.json",
+    )
+    credentials = CredentialsStore(cred_path)
+    session = SessionLocal()
+
+    ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    run_root = Path(SCRIPT_DIR) / "verify_agent_installer_runs" / ts
+    T = Transcript(run_root)
+    _section(f"verify_agent_installer.py  run={ts}")
+    _info(f"Transcript and per-stage logs: {run_root}")
+
+    executor = None
+    try:
+        server = choose_server(session)
+        agent = choose_agent(session)
+
+        _section("Step 3 - Resolve installer and OS snapshot")
+        installer = resolve_installer(session, agent, server)
+        snap = resolve_os_snapshot(session, server)
+
+        _section("Step 4 - Confirm and revert")
+        _info(f"About to revert '{server.hostname}' to OS snapshot '{snap.name}'.")
+        if not _ask_yes_no("Proceed?", default_yes=True):
+            _info("User declined. Exiting.")
+            return 0
+        revert_to_os(session, credentials, server, snap)
+
+        # Fresh executor AFTER revert (IP may have changed).
+        session.refresh(server)
+        cred = credentials.get_server_credential(
+            server.id, server.os_family.value,
+        )
+        executor = create_executor(
+            os_family=server.os_family.value,
+            host=server.ip_address,
+            username=cred.username,
+            password=cred.password,
+        )
+
+        timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
+        placeholders = build_placeholders(installer)
+
+        # -------- (a) pre-check detection: should be clean --------
+        detection_stage(
+            session, executor, server, agent, installer,
+            expect_clean=True, label="pre-install (post-revert)",
+        )
+
+        # -------- (b,c) download + extract agent --------
+        run_step(
+            "download_agent", run_root / "01_download_agent",
+            lambda d: run_single(
+                installer.agent_package_download_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+        if installer.agent_package_extraction_command and installer.agent_package_extraction_command.strip():
+            run_step(
+                "extract_agent", run_root / "02_extract_agent",
+                lambda d: run_single(
+                    installer.agent_package_extraction_command,
+                    executor=executor, placeholders=placeholders,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+        else:
+            _info(
+                "Installer has no extraction command - skipping stage 02 "
+                "(RPM/DEB/MSI package: install_command installs directly)"
+            )
+
+        # -------- (d) script package (optional) --------
+        if installer.script_package_url:
+            run_step(
+                "download_script", run_root / "03_download_script",
+                lambda d: run_single(
+                    installer.script_package_download_command,
+                    executor=executor, placeholders=placeholders,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+            run_step(
+                "extract_script", run_root / "04_extract_script",
+                lambda d: run_single(
+                    installer.script_package_extraction_command,
+                    executor=executor, placeholders=placeholders,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+        else:
+            _info("Installer has no script package - skipping 03/04 stages")
+
+        # -------- (e) install command list --------
+        run_step(
+            "install_command", run_root / "05_install",
+            lambda d: run_command_list(
+                installer.install_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+
+        # -------- (f) status_command --------
+        run_step(
+            "status_command", run_root / "06_status_check",
+            lambda d: run_single(
+                installer.status_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+
+        # -------- (g) post-install detection --------
+        detection_stage(
+            session, executor, server, agent, installer,
+            expect_clean=False, label="post-install",
+        )
+
+        # -------- (h,i) uninstall and re-detect --------
+        if installer.uninstall_command:
+            run_step(
+                "uninstall_command", run_root / "07_uninstall",
+                lambda d: run_command_list(
+                    installer.uninstall_command,
+                    executor=executor, placeholders=placeholders,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+            detection_stage(
+                session, executor, server, agent, installer,
+                expect_clean=True, label="post-uninstall",
+            )
+        else:
+            _warn(
+                "Installer has no uninstall_command - skipping uninstall "
+                "round-trip. Agent remains installed on this target."
+            )
+
+        _section("RESULT")
+        _ok("All stages passed. Installer round-trip verified.")
+        _info(f"Transcript: {run_root / 'transcript.log'}")
+        return 0
+
+    except CheckFailed as e:
+        _section("RESULT")
+        _fail("Validation stopped on first failure", detail=str(e))
+        return 1
+    except KeyboardInterrupt:
+        _emit("")
+        _emit("Interrupted.")
+        return 130
+    except Exception as e:
+        _section("RESULT")
+        _fail("Unexpected error", detail=f"{e}\n{traceback.format_exc()}")
+        return 2
+    finally:
+        if executor is not None:
+            try:
+                executor.close()
+            except Exception:
+                pass
+        try:
+            session.close()
+        except Exception:
+            pass
+        if T is not None:
+            T.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

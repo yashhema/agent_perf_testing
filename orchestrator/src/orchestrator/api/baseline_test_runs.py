@@ -772,6 +772,30 @@ def take_snapshot(
                 detail="Snapshot group does not belong to this server",
             )
 
+    # Clean-OS gate: if require_clean_os, ensure the target has no agent
+    # present before snapshotting. Returns 409 with detection details on
+    # dirty state so the UI can offer per-agent uninstall.
+    if getattr(data, "require_clean_os", False):
+        from orchestrator.services.clean_os_check import check_os_clean
+
+        result = check_os_clean(session, server)
+        if not result["clean"]:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "os_not_clean",
+                    "message": (
+                        "Target has agents installed. Uninstall them before "
+                        "taking this snapshot."
+                    ),
+                    "result": {
+                        "clean": result["clean"],
+                        "checked_at": result["checked_at"].isoformat(),
+                        "detected": result["detected"],
+                    },
+                },
+            )
+
     # Run agent verification before taking snapshot if requested
     agent_metadata = None
     if data.verify_agents and data.group_id is not None:
@@ -909,6 +933,41 @@ def get_current_snapshot(
             "created_at": snap.created_at.isoformat() if snap.created_at else None,
         } if snap else None,
     }
+
+
+@snapshot_router.get("/{server_id}/clean-os-check")
+def clean_os_check_endpoint(
+    server_id: int, session: Session = Depends(get_session),
+):
+    """Run clean-OS detection (service rules + installer.status_command)
+    for every known agent on the target. Returns CleanOsResult. Safe to
+    call anytime -- no mutation."""
+    from orchestrator.services.clean_os_check import check_os_clean
+
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+    return check_os_clean(session, server)
+
+
+@snapshot_router.post("/{server_id}/agent-cleanup/{agent_id}")
+def clean_os_uninstall(
+    server_id: int, agent_id: int,
+    session: Session = Depends(get_session),
+):
+    """Uninstall a single detected agent using the matching
+    agent_installers.uninstall_command. Re-runs detection and returns
+    AgentCleanupResult so the UI can decide whether the snapshot can
+    now proceed."""
+    from orchestrator.services.clean_os_check import run_agent_uninstall
+
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+    try:
+        return run_agent_uninstall(session, server, agent_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @snapshot_router.post("/{server_id}/verify-agents")
@@ -1315,6 +1374,30 @@ def create_snapshot_baseline(
 
     mgr = SnapshotManager(credentials)
     provider = mgr._get_provider(lab)
+
+    # Clean-OS gate (only when taking a fresh snapshot; skipped for
+    # existing_snapshot_id because the caller is attesting to an already
+    # verified snapshot).
+    if getattr(data, "require_clean_os", True) and not data.existing_snapshot_id:
+        from orchestrator.services.clean_os_check import check_os_clean
+
+        result = check_os_clean(session, server)
+        if not result["clean"]:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "os_not_clean",
+                    "message": (
+                        "Target has agents installed. Uninstall them before "
+                        "taking this OS baseline."
+                    ),
+                    "result": {
+                        "clean": result["clean"],
+                        "checked_at": result["checked_at"].isoformat(),
+                        "detected": result["detected"],
+                    },
+                },
+            )
 
     if data.existing_snapshot_id:
         # Link to existing snapshot

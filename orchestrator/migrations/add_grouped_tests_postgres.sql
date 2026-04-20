@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS agent_installers (
     agent_package_url                   VARCHAR(2048) NOT NULL,
     agent_package_download_command      TEXT NOT NULL,
     agent_package_extraction_path       VARCHAR(1024) NOT NULL,
-    agent_package_extraction_command    TEXT NOT NULL,
+    agent_package_extraction_command    TEXT NULL,
     script_package_url                  VARCHAR(2048) NULL,
     script_package_download_command     TEXT NULL,
     script_package_extraction_path      VARCHAR(1024) NULL,

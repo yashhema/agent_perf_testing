@@ -343,16 +343,21 @@ def _install_agent_once(
     if not r.success:
         return (False, "download_agent", r.failure_reason)
 
-    r = _do_step(
-        session, ctx, "extract_agent",
-        lambda d: run_single(
-            installer.agent_package_extraction_command,
-            executor=executor, placeholders=placeholders,
-            log_dir=d, timeout_sec=timeout,
-        ),
-    )
-    if not r.success:
-        return (False, "extract_agent", r.failure_reason)
+    if installer.agent_package_extraction_command and installer.agent_package_extraction_command.strip():
+        r = _do_step(
+            session, ctx, "extract_agent",
+            lambda d: run_single(
+                installer.agent_package_extraction_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=d, timeout_sec=timeout,
+            ),
+        )
+        if not r.success:
+            return (False, "extract_agent", r.failure_reason)
+    else:
+        # RPM/DEB/MSI packages install directly from the downloaded file;
+        # nothing to extract. install_command handles installation.
+        _record_skipped(session, ctx, "extract_agent")
 
     if has_script:
         r = _do_step(

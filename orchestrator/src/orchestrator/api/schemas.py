@@ -802,6 +802,14 @@ class SnapshotBaselineCreate(BaseModel):
         default=None,
         description="Link to an existing DB snapshot instead of creating a new one.",
     )
+    require_clean_os: bool = Field(
+        default=True,
+        description=(
+            "Verify no agent is present on the target before snapshotting. "
+            "Returns HTTP 409 with a list of detected agents when dirty. "
+            "Default True for OS-baseline creation."
+        ),
+    )
 
 
 class SnapshotBaselineResponse(BaseModel):
@@ -919,6 +927,37 @@ class TakeSnapshotRequest(BaseModel):
     description: Optional[str] = None
     group_id: Optional[int] = None
     verify_agents: bool = Field(default=False, description="Run agent verification via SSH before taking snapshot")
+    require_clean_os: bool = Field(
+        default=False,
+        description=(
+            "For OS baseline snapshots: block the snapshot if any agent "
+            "is detected on the target (via detection rules OR matching "
+            "agent_installer.status_command). Returns HTTP 409 with a "
+            "list of detected agents so the admin can clean them first."
+        ),
+    )
+
+
+class CleanOsAgentDetection(BaseModel):
+    agent_id: int
+    name: str
+    via: List[str] = Field(description="Sources: 'service_regex', 'status_command'")
+    evidence: Optional[str] = None
+    installer_id: Optional[int] = None
+    has_uninstaller: bool = False
+
+
+class CleanOsResult(BaseModel):
+    clean: bool
+    checked_at: datetime
+    detected: List[CleanOsAgentDetection]
+
+
+class AgentCleanupResult(BaseModel):
+    agent_id: int
+    uninstall_success: bool
+    message: str
+    recheck: CleanOsResult
 
 
 class DeleteSnapshotRequest(BaseModel):
@@ -1084,7 +1123,7 @@ class AgentInstallerCreate(BaseModel):
     agent_package_url: str = Field(max_length=2048)
     agent_package_download_command: str
     agent_package_extraction_path: str = Field(max_length=1024)
-    agent_package_extraction_command: str
+    agent_package_extraction_command: Optional[str] = None
     script_package_url: Optional[str] = Field(default=None, max_length=2048)
     script_package_download_command: Optional[str] = None
     script_package_extraction_path: Optional[str] = Field(default=None, max_length=1024)
@@ -1120,7 +1159,7 @@ class AgentInstallerResponse(BaseModel):
     agent_package_url: str
     agent_package_download_command: str
     agent_package_extraction_path: str
-    agent_package_extraction_command: str
+    agent_package_extraction_command: Optional[str]
     script_package_url: Optional[str]
     script_package_download_command: Optional[str]
     script_package_extraction_path: Optional[str]

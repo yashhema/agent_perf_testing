@@ -926,7 +926,7 @@ class AgentInstallerORM(Base):
     agent_package_url = Column(String(2048), nullable=False)
     agent_package_download_command = Column(Text, nullable=False)
     agent_package_extraction_path = Column(String(1024), nullable=False)
-    agent_package_extraction_command = Column(Text, nullable=False)
+    agent_package_extraction_command = Column(Text, nullable=True)
     script_package_url = Column(String(2048), nullable=True)
     script_package_download_command = Column(Text, nullable=True)
     script_package_extraction_path = Column(String(1024), nullable=True)

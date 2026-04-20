@@ -107,9 +107,10 @@
                        placeholder="/opt/agent">
               </div>
               <div class="col-md-7">
-                <label class="form-label">Extraction Command *</label>
+                <label class="form-label">Extraction Command</label>
                 <textarea class="form-control font-monospace" id="installer-agent-extract-cmd" rows="2"
-                          placeholder="tar -xzf /tmp/agent.tar.gz -C /opt/agent"></textarea>
+                          placeholder="tar -xzf /tmp/agent.tar.gz -C /opt/agent  (leave blank for RPM/DEB/MSI)"></textarea>
+                <small class="text-muted">Leave blank for RPM/DEB/MSI packages that install directly (e.g. <code>sudo dnf install -y {agent_package}</code>). The install_command list handles installation.</small>
               </div>
             </div>
           </div>
@@ -508,7 +509,7 @@ async function saveInstaller() {
     agent_package_url: document.getElementById('installer-agent-url').value.trim(),
     agent_package_download_command: document.getElementById('installer-agent-dl').value,
     agent_package_extraction_path: document.getElementById('installer-agent-extract-path').value.trim(),
-    agent_package_extraction_command: document.getElementById('installer-agent-extract-cmd').value,
+    agent_package_extraction_command: document.getElementById('installer-agent-extract-cmd').value.trim() || null,
     script_package_url: scriptOn ? (document.getElementById('installer-script-url').value.trim() || null) : null,
     script_package_download_command: scriptOn ? (document.getElementById('installer-script-dl').value || null) : null,
     script_package_extraction_path: scriptOn ? (document.getElementById('installer-script-extract-path').value.trim() || null) : null,
@@ -522,7 +523,7 @@ async function saveInstaller() {
   if (!body.agent_package_url) { showToast('Agent Package URL is required', 'warning'); return; }
   if (!body.agent_package_download_command.trim()) { showToast('Agent Download Command is required', 'warning'); return; }
   if (!body.agent_package_extraction_path) { showToast('Agent Extraction Path is required', 'warning'); return; }
-  if (!body.agent_package_extraction_command.trim()) { showToast('Agent Extraction Command is required', 'warning'); return; }
+  // agent_package_extraction_command is optional (blank OK for RPM/DEB/MSI)
   if (!body.status_command.trim()) { showToast('Status Command is required', 'warning'); return; }
 
   try {

@@ -28,6 +28,21 @@
   </div>
 </div>
 
+<!-- OS-clean check panel (shown when server selected) -->
+<div class="card shadow-sm mb-3" id="clean-os-card" style="display:none">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center">
+    <div>
+      <i class="bi bi-shield-check me-1"></i>
+      <strong>OS Clean Check</strong>
+      <small class="text-muted ms-2">verifies no agent is present before taking an OS baseline</small>
+    </div>
+    <button class="btn btn-sm btn-outline-primary" id="btn-clean-check" onclick="runCleanOsCheck()">
+      <i class="bi bi-search me-1"></i>Check OS is Clean
+    </button>
+  </div>
+  <div class="card-body py-2" id="clean-os-body" style="display:none"></div>
+</div>
+
 <!-- Placeholder -->
 <div id="no-server-msg" class="text-center text-muted py-5">
   <i class="bi bi-hdd-rack" style="font-size:3rem"></i>
@@ -96,6 +111,9 @@ document.getElementById('sel-server').addEventListener('change', async (e) => {
   document.getElementById('main-panel').style.display = _selectedServerId ? '' : 'none';
   document.getElementById('toolbar-sync').style.display = _selectedServerId ? '' : 'none';
   document.getElementById('vm-state-banner').style.display = _selectedServerId ? '' : 'none';
+  document.getElementById('clean-os-card').style.display = _selectedServerId ? '' : 'none';
+  document.getElementById('clean-os-body').style.display = 'none';
+  document.getElementById('clean-os-body').innerHTML = '';
   resetDetail();
 
   if (_selectedServerId) {
@@ -573,6 +591,83 @@ async function syncSnapshots() {
     showToast('Sync complete');
     await loadAll();
   } catch (e) { showToast('Sync failed: ' + e.message, 'danger'); }
+}
+
+// ===========================================================================
+// OS Clean Check (pre-OS-baseline guard)
+// ===========================================================================
+
+async function runCleanOsCheck() {
+  if (!_selectedServerId) return;
+  const btn = document.getElementById('btn-clean-check');
+  const body = document.getElementById('clean-os-body');
+  body.style.display = '';
+  body.innerHTML = '<div class="text-muted small py-2"><span class="spinner-border spinner-border-sm me-1"></span>Checking target...</div>';
+  btn.disabled = true;
+  try {
+    const result = await API.get(`/api/servers/${_selectedServerId}/clean-os-check`);
+    renderCleanOsResult(result);
+  } catch (e) {
+    body.innerHTML = `<div class="alert alert-danger py-2 mb-0 small">${escHtml(e.message)}</div>`;
+  } finally { btn.disabled = false; }
+}
+
+function renderCleanOsResult(result) {
+  const body = document.getElementById('clean-os-body');
+  if (result.clean) {
+    body.innerHTML = `
+      <div class="alert alert-success py-2 mb-0 small">
+        <i class="bi bi-check-circle me-1"></i>
+        <strong>OS is clean.</strong> No agents detected. Safe to take an OS baseline snapshot.
+        <small class="text-muted ms-2">checked ${escHtml(result.checked_at)}</small>
+      </div>`;
+    return;
+  }
+  const rows = (result.detected || []).map(d => {
+    const via = (d.via || []).join(', ');
+    const action = d.has_uninstaller
+      ? `<button class="btn btn-sm btn-outline-danger" onclick="runAgentUninstall(${d.agent_id})">
+           <i class="bi bi-trash me-1"></i>Uninstall
+         </button>`
+      : `<span class="text-muted small">no uninstaller configured - clean manually</span>`;
+    return `<tr>
+      <td><strong>${escHtml(d.name)}</strong></td>
+      <td><code class="small">${escHtml(via)}</code></td>
+      <td class="small">${escHtml(d.evidence || '-')}</td>
+      <td class="text-nowrap">${action}</td>
+    </tr>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="alert alert-warning py-2 mb-2 small">
+      <i class="bi bi-exclamation-triangle me-1"></i>
+      <strong>OS is dirty.</strong> ${result.detected.length} agent(s) detected.
+      <small class="text-muted ms-2">checked ${escHtml(result.checked_at)}</small>
+    </div>
+    <div class="table-responsive">
+      <table class="table table-sm mb-0 small">
+        <thead><tr><th>Agent</th><th>Detected via</th><th>Evidence</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+async function runAgentUninstall(agentId) {
+  if (!_selectedServerId) return;
+  if (!confirm('Run uninstall command for this agent on the target? This modifies the VM.')) return;
+  const body = document.getElementById('clean-os-body');
+  body.innerHTML = '<div class="text-muted small py-2"><span class="spinner-border spinner-border-sm me-1"></span>Running uninstall...</div>';
+  try {
+    const r = await API.post(`/api/servers/${_selectedServerId}/agent-cleanup/${agentId}`, {});
+    const cls = r.uninstall_success ? 'success' : 'danger';
+    const prelude = `<div class="alert alert-${cls} py-2 mb-2 small"><strong>${r.uninstall_success ? 'Uninstalled' : 'Uninstall failed'}:</strong> ${escHtml(r.message)}</div>`;
+    // Render the recheck result below the prelude
+    body.innerHTML = prelude + '<div id="clean-os-recheck"></div>';
+    const saved = document.getElementById('clean-os-body').innerHTML;
+    renderCleanOsResult(r.recheck);
+    document.getElementById('clean-os-body').innerHTML = prelude + document.getElementById('clean-os-body').innerHTML;
+  } catch (e) {
+    body.innerHTML = `<div class="alert alert-danger py-2 mb-0 small">${escHtml(e.message)}</div>`;
+  }
 }
 </script>
 {% endblock %}
