@@ -45,15 +45,31 @@ from orchestrator.models.orm import (
 logger = logging.getLogger(__name__)
 
 
-def _os_match_str(server: ServerORM) -> str:
+def _installer_os_str(server: ServerORM) -> str:
+    """Format: '{vendor_family}/{major_ver}'. Must match the string used
+    by test_batch_worker._pick_installer / test_batch_precheck so this
+    service picks the same installer the Phase A worker would."""
+    vendor = (server.os_vendor_family or "").strip()
+    major = (server.os_major_ver or "").strip()
+    return f"{vendor}/{major}"
+
+
+def _detection_os_str(server: ServerORM) -> str:
+    """Format: '{vendor_family} {os_family}', lower-cased. Must match
+    the string used by api.baseline_test_runs._verify_agents_on_server
+    so detection rules resolve identically."""
     os_family = server.os_family.value if server.os_family else ""
     os_vendor = server.os_vendor_family or ""
     return f"{os_vendor} {os_family}".strip().lower()
 
 
 def _find_installer(
-    session: Session, agent_id: int, os_str: str,
+    session: Session, agent_id: int, server: ServerORM,
 ) -> Optional[AgentInstallerORM]:
+    """Resolve matching agent_installers row. The server is passed in
+    (not a pre-formatted string) so we always build the right OS string
+    here instead of relying on callers to pick the correct format."""
+    os_str = _installer_os_str(server)
     rows = (
         session.query(AgentInstallerORM)
         .filter(AgentInstallerORM.agent_id == agent_id)
@@ -62,7 +78,7 @@ def _find_installer(
     matches = []
     for inst in rows:
         try:
-            if re.search(inst.os_match_regex, os_str, re.IGNORECASE):
+            if re.search(inst.os_match_regex, os_str):
                 matches.append(inst)
         except re.error:
             continue
@@ -137,7 +153,7 @@ def check_os_clean(
     ``_executor`` is an internal parameter used by run_agent_uninstall
     to avoid paying the executor-create cost twice.
     """
-    os_str = _os_match_str(server)
+    det_str = _detection_os_str(server)   # for agent_detection_rules.os_regex
     detected: List[Dict[str, Any]] = []
 
     agents = session.query(AgentORM).all()
@@ -162,7 +178,7 @@ def check_os_clean(
             matched_rules = []
             for rule in rules:
                 try:
-                    if re.search(rule.os_regex, os_str, re.IGNORECASE):
+                    if re.search(rule.os_regex, det_str, re.IGNORECASE):
                         matched_rules.append(rule)
                 except re.error:
                     continue
@@ -174,7 +190,7 @@ def check_os_clean(
                     )
                     break
 
-            installer = _find_installer(session, agent.id, os_str)
+            installer = _find_installer(session, agent.id, server)
             if installer is not None:
                 if _check_status_command(executor, installer):
                     via.append("status_command")
@@ -228,15 +244,15 @@ def run_agent_uninstall(
     if agent is None:
         raise ValueError(f"agent_id={agent_id} not found")
 
-    os_str = _os_match_str(server)
-    installer = _find_installer(session, agent_id, os_str)
+    installer = _find_installer(session, agent_id, server)
     if installer is None:
         return {
             "agent_id": agent_id,
             "uninstall_success": False,
             "message": (
                 f"No agent_installers row matches (agent='{agent.name}', "
-                f"OS='{os_str}'). Clean manually and retake the snapshot."
+                f"OS='{_installer_os_str(server)}'). Clean manually and "
+                f"retake the snapshot."
             ),
             "recheck": check_os_clean(session, server),
         }

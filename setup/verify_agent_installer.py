@@ -174,10 +174,21 @@ def build_os_string(server) -> str:
     return "/".join(parts)
 
 
-def os_match_str(server) -> str:
-    """String used to match against agent_installer.os_match_regex and
-    agent_detection_rule.os_regex. Mirrors existing helpers in the code
-    base: vendor + family, lower-cased."""
+def installer_os_str(server) -> str:
+    """Format: '{vendor_family}/{major_ver}'. Matches the string that
+    test_batch_worker._pick_installer and test_batch_precheck use to
+    resolve agent_installers.os_match_regex. Examples: 'rhel/9',
+    'windows/2022'."""
+    vendor = (server.os_vendor_family or "").strip()
+    major = (server.os_major_ver or "").strip()
+    return f"{vendor}/{major}"
+
+
+def detection_os_str(server) -> str:
+    """Format: '{vendor_family} {os_family}', lower-cased. Matches the
+    string that api.baseline_test_runs._verify_agents_on_server uses to
+    resolve agent_detection_rules.os_regex. Example: 'rhel linux',
+    'windows windows'."""
     os_family = server.os_family.value if server.os_family else ""
     os_vendor = server.os_vendor_family or ""
     return f"{os_vendor} {os_family}".strip().lower()
@@ -245,8 +256,11 @@ def resolve_installer(session, agent, server):
             f"Configure one at /admin/agent-installers first."
         )
 
-    target_os = os_match_str(server)
-    _info(f"Matching against server OS string: {target_os!r}")
+    target_os = installer_os_str(server)
+    _info(
+        f"Matching installer os_match_regex against: {target_os!r}  "
+        f"(format: '{{vendor_family}}/{{major_ver}}')"
+    )
     _info(
         f"  (os_vendor_family={server.os_vendor_family!r}, "
         f"os_family={server.os_family.value if server.os_family else None!r}, "
@@ -255,7 +269,9 @@ def resolve_installer(session, agent, server):
     matches = []
     for inst in candidates:
         try:
-            hit = re.search(inst.os_match_regex, target_os, re.IGNORECASE)
+            # Production path (test_batch_worker._pick_installer,
+            # test_batch_precheck) matches case-sensitively; match that.
+            hit = re.search(inst.os_match_regex, target_os)
             verdict = "MATCH" if hit else "no match"
             _emit(
                 f"    installer #{inst.id}  os_match_regex="
@@ -388,8 +404,12 @@ def _run_detection_rules(session, executor, server, agent):
         .all()
     )
     matched = []
-    os_str = os_match_str(server)
-    _info(f"Agent '{agent.name}' has {len(rules)} detection rule(s); OS string: {os_str!r}")
+    os_str = detection_os_str(server)
+    _info(
+        f"Agent '{agent.name}' has {len(rules)} detection rule(s). "
+        f"Matching detection rule os_regex against: {os_str!r}  "
+        f"(format: '{{vendor_family}} {{os_family}}', lower-cased)"
+    )
     for r in rules:
         try:
             hit = re.search(r.os_regex, os_str, re.IGNORECASE)
