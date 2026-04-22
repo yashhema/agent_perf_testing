@@ -275,21 +275,34 @@ def do_revert(provider, server, snap):
         _warn(f"wait_for_vm_ready raised: {e}")
 
     if not ready:
-        # Sometimes VMs don't come up cleanly after a revert — offer a
-        # hypervisor hard_reset and re-wait. offer_hard_reset handles
-        # the get_vm_status print + prompt + reset + wait_for_vm_ready +
-        # 30s grace, and returns True only if the VM reached running.
+        # Invariant: post-revert, if the VM doesn't come up, always try
+        # ONE automatic hard_reset. No prompt — this is the same
+        # unconditional recovery the sanity-check path uses.
         _warn(
             "VM did not reach running state within 300s after revert. "
-            "Offering hard_reset as recovery."
+            "Automatically issuing hypervisor hard_reset (one-shot)."
         )
-        if not offer_hard_reset(provider, server, "post-revert wait_for_vm_ready"):
+        try:
+            vm = provider.get_vm_status(server.server_infra_ref)
+            _info(f"  current VM state: name={vm.name} status={vm.status} uptime_sec={vm.uptime_sec}")
+        except Exception as e:
+            _warn(f"  get_vm_status failed: {e}")
+        try:
+            provider.hard_reset(server.server_infra_ref)
+        except Exception as e:
+            raise CheckFailed(f"hard_reset failed: {e}. Check hypervisor UI.")
+        try:
+            ready2 = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+        except Exception as e:
+            raise CheckFailed(f"wait_for_vm_ready after hard_reset raised: {e}")
+        if not ready2:
             raise CheckFailed(
-                "VM did not reach running state after revert and admin "
-                "declined (or hard_reset failed). Check hypervisor UI."
+                "VM did not reach running state within 300s even after "
+                "hard_reset. Check hypervisor UI."
             )
-        # offer_hard_reset returning True means VM is running + 30s grace
-        # already slept. Skip the duplicate sleep below.
+        _ok("VM recovered via hard_reset.")
+        _info("Sleeping 30s for WinRM listener to bind...")
+        time.sleep(30)
         skip_grace_sleep = True
     else:
         skip_grace_sleep = False

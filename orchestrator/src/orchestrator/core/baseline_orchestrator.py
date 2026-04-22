@@ -77,57 +77,71 @@ def _vm_state_suffix(provider, server_ref: dict) -> str:
         return f" | get_vm_status failed: {e}"
 
 
-def _attempt_power_on_recovery(
+def _attempt_vm_recovery(
     provider, server_ref: dict, host: str, os_family: str, target_label: str,
 ) -> tuple:
-    """Query VM state; if not running, attempt power_on + wait_for_vm_ready
-    + one retry of wait_for_ssh. Returns:
+    """Query VM state; apply the minimal recovery action and re-wait
+    for SSH/WinRM. Returns:
         (recovered_bool, detail_suffix_str, recovery_check_row_or_None)
+
+    Action matrix:
+        status == 'stopped'     -> power_on  (VM silently died)
+        status == 'running'     -> hard_reset (VM hung or service crashed)
+        status == 'unknown'/err -> hard_reset (defensive)
+
+    After the action we do wait_for_vm_ready(180s) then one
+    wait_for_ssh(120s). Single shot — if that doesn't recover, we
+    fail hard and surface which step broke.
 
     Safe to call from except blocks — swallows hypervisor API errors,
     never raises. Intended ONLY for failure paths tightly scoped to a
-    wait_for_ssh timeout (not for generic exceptions in a wider try
-    block — for those use _vm_state_suffix instead)."""
+    wait_for_ssh timeout."""
+    # --- 1. Inspect state ----------------------------------------------------
+    state = "unknown"
+    state_str = "status=unknown"
     try:
         vm = provider.get_vm_status(server_ref)
+        state = vm.status
+        state_str = f"status={vm.status} uptime_sec={vm.uptime_sec}"
     except Exception as e:
-        return False, f" | get_vm_status failed: {e}", None
+        logger.warning("VM recovery: get_vm_status failed, defaulting to hard_reset: %s", e)
+        state_str = f"status=unknown (get_vm_status failed: {e})"
 
-    state_str = f"status={vm.status} uptime_sec={vm.uptime_sec}"
-
-    if vm.status == "running":
-        return False, (
-            f" | hypervisor reports VM {state_str} — VM is running but "
-            f"5985/22 still closed (WinRM/SSH service down, firewall, or "
-            f"guest still booting)"
-        ), None
+    # --- 2. Pick action ------------------------------------------------------
+    if state == "stopped":
+        action = "power_on"
+    else:
+        action = "hard_reset"
 
     logger.warning(
-        "Sanity-check: VM %s reports %s; attempting power_on",
-        vm.name, state_str,
+        "Sanity-check: VM reports %s; attempting %s", state_str, action,
     )
+
     try:
-        provider.power_on(server_ref)
+        if action == "power_on":
+            provider.power_on(server_ref)
+        else:
+            provider.hard_reset(server_ref)
     except Exception as e:
-        return False, f" | hypervisor reports VM {state_str}; power_on failed: {e}", {
+        return False, f" | VM was {state_str}; {action} failed: {e}", {
             "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {vm.status} post-revert; power_on raised: {e}",
+            "detail": f"VM was {state} post-revert; {action} raised: {e}",
         }
 
+    # --- 3. Wait for running + wait for SSH ----------------------------------
     try:
         ready = provider.wait_for_vm_ready(server_ref, timeout_sec=180)
     except Exception as e:
-        return False, f" | wait_for_vm_ready raised: {e}", {
+        return False, f" | {action} ok but wait_for_vm_ready raised: {e}", {
             "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {vm.status} post-revert; power_on ok but wait_for_vm_ready raised: {e}",
+            "detail": f"VM was {state} post-revert; {action} issued but wait_for_vm_ready raised: {e}",
         }
     if not ready:
         return False, (
-            f" | VM was {vm.status}; power_on ok but wait_for_vm_ready "
-            f"timed out"
+            f" | VM was {state}; {action} ok but wait_for_vm_ready timed out"
         ), {
             "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {vm.status} post-revert; power_on issued but VM did not reach running in 180s",
+            "detail": f"VM was {state} post-revert; {action} issued but VM did not reach running in 180s",
         }
 
     from orchestrator.core.baseline_execution import wait_for_ssh as _wait
@@ -135,12 +149,12 @@ def _attempt_power_on_recovery(
         _wait(host, os_family=os_family, timeout_sec=120)
     except Exception as e:
         return False, (
-            f" | VM was {vm.status}, power_on ok, VM now running, but "
-            f"post-power-on wait_for_ssh failed: {e}"
+            f" | VM was {state}, {action} ok, VM now running, but "
+            f"post-{action} wait_for_ssh failed: {e}"
         ), {
             "target": target_label, "check": "connectivity_recovery", "status": "fail",
             "detail": (
-                f"VM was {vm.status} post-revert; auto power_on succeeded, "
+                f"VM was {state} post-revert; auto {action} succeeded, "
                 f"VM reached running state, but {host}:"
                 f"{'5985' if os_family == 'windows' else '22'} still "
                 f"not reachable after 120s"
@@ -148,12 +162,12 @@ def _attempt_power_on_recovery(
         }
 
     return True, (
-        f" | VM was {vm.status} post-revert; auto-powered on and now reachable"
+        f" | VM was {state} post-revert; auto-{action} and now reachable"
     ), {
         "target": target_label, "check": "connectivity_recovery", "status": "pass",
         "detail": (
-            f"VM was {vm.status} post-revert; orchestrator auto-issued "
-            f"power_on and target became reachable via "
+            f"VM was {state} post-revert; orchestrator auto-issued "
+            f"{action} and target became reachable via "
             f"{'WinRM' if os_family == 'windows' else 'SSH'}"
         ),
     }
@@ -612,9 +626,33 @@ class BaselineOrchestrator:
                         if new_ip and new_ip != loadgen.ip_address:
                             loadgen.ip_address = new_ip
                             session.commit()
-                        wait_for_ssh(loadgen.ip_address, os_family=loadgen.os_family.value, timeout_sec=120)
+                        # Post-revert SSH/WinRM wait with automatic
+                        # hard_reset recovery — one shot per revert.
+                        try:
+                            wait_for_ssh(loadgen.ip_address, os_family=loadgen.os_family.value, timeout_sec=120)
+                            revert_detail = f"Reverted to '{clean_snap.name}', SSH OK"
+                        except Exception as wait_err:
+                            log_vm_status_or_ignore(
+                                provider, loadgen.server_infra_ref,
+                                f"sanity-check loadgen post-revert wait failed host={loadgen.ip_address}",
+                            )
+                            recovered, detail_suffix, recovery_row = _attempt_vm_recovery(
+                                provider, loadgen.server_infra_ref,
+                                loadgen.ip_address, loadgen.os_family.value, lg_label,
+                            )
+                            if recovery_row:
+                                checks.append(recovery_row)
+                            if not recovered:
+                                raise RuntimeError(
+                                    f"Post-revert SSH/WinRM unreachable and auto-recovery failed: "
+                                    f"{wait_err}{detail_suffix}"
+                                )
+                            revert_detail = (
+                                f"Reverted to '{clean_snap.name}', SSH OK (via auto-recovery)"
+                                f"{detail_suffix}"
+                            )
                         checks.append({"target": lg_label, "check": "clean_snapshot_revert", "status": "pass",
-                                       "detail": f"Reverted to '{clean_snap.name}', SSH OK"})
+                                       "detail": revert_detail})
                         # After revert to clean snapshot: JMeter/emulator are gone (expected).
                         # They will be installed during deploying_loadgen. No further checks needed.
                         checks.append({"target": lg_label, "check": "jmeter_binary", "status": "info",
@@ -745,7 +783,7 @@ class BaselineOrchestrator:
                     provider, server.server_infra_ref,
                     f"sanity-check target connectivity failed host={actual_ip}",
                 )
-                recovered, detail_suffix, recovery_row = _attempt_power_on_recovery(
+                recovered, detail_suffix, recovery_row = _attempt_vm_recovery(
                     provider, server.server_infra_ref, actual_ip,
                     server.os_family.value, target_label,
                 )
