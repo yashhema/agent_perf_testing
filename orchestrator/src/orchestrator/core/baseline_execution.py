@@ -75,6 +75,46 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
     raise TimeoutError(f"Port {port} not reachable on {host} after {timeout_sec}s")
 
 
+def _recover_unreachable_vm(provider, server_ref: dict) -> str:
+    """Query VM state and pick the minimal recovery action.
+
+    If the hypervisor reports the VM as 'stopped', just power_on —
+    there's nothing to hard-reset, and the stop-then-start cycle
+    wastes ~10s on Proxmox/Vultr.
+
+    If the VM is running (or state unknown), fall through to
+    hard_reset — the classical "guest is hung" path.
+
+    Returns a short string describing the action taken ('power_on'
+    or 'hard_reset'), useful for logging. Re-raises provider errors
+    unchanged so the caller's existing error-handling logic sees them
+    as it did before this helper existed.
+    """
+    state = None
+    try:
+        vm = provider.get_vm_status(server_ref)
+        state = vm.status
+        logger.info(
+            "Recovery pre-check: VM name=%s status=%s uptime_sec=%s",
+            vm.name, vm.status, vm.uptime_sec,
+        )
+    except Exception as e:
+        logger.warning(
+            "Recovery pre-check: get_vm_status failed, will fall back to hard_reset: %s", e,
+        )
+
+    if state == "stopped":
+        logger.info(
+            "VM reports stopped — issuing power_on only (no hard_reset needed)"
+        )
+        provider.power_on(server_ref)
+        return "power_on"
+
+    logger.info("VM state=%s — issuing hard_reset", state)
+    provider.hard_reset(server_ref)
+    return "hard_reset"
+
+
 def log_vm_status_or_ignore(provider, server_ref: dict, context: str) -> None:
     """Best-effort VM power-state log for diagnosing SSH/WinRM timeouts.
 
@@ -162,22 +202,27 @@ def wait_for_ssh_with_reset_retry(
         )
         logger.warning("Triggering VM hard reset: %s", trigger_reason)
 
-        # Attempt hard reset
+        # Attempt recovery — minimal action based on reported VM state.
+        # If state=stopped, just power_on. Otherwise hard_reset.
+        recovery_action = "hard_reset"
         try:
-            provider.hard_reset(server_infra_ref)
+            recovery_action = _recover_unreachable_vm(provider, server_infra_ref)
             log_vm_status_or_ignore(
                 provider, server_infra_ref,
-                f"{stage_name} cycle={cycle_number} post-hard-reset",
+                f"{stage_name} cycle={cycle_number} post-{recovery_action}",
             )
         except Exception as e:
-            logger.error("Hard reset failed for server=%d: %s", server_id, e)
+            logger.error(
+                "VM recovery (%s) failed for server=%d: %s",
+                recovery_action, server_id, e,
+            )
             with session_factory() as s:
                 s.add(TestRunStageRetryORM(
                     test_run_id=test_run_id, server_id=server_id,
                     stage_name=stage_name, cycle_number=cycle_number,
                     outcome="reset_failed",
                     trigger_reason=trigger_reason,
-                    log_ref=f"hard_reset error: {e}",
+                    log_ref=f"{recovery_action} error: {e}",
                 ))
                 s.commit()
             raise first_err
@@ -251,12 +296,12 @@ def wait_for_ssh_with_reset_retry(
                 stage_name=stage_name, cycle_number=cycle_number,
                 outcome="reset_ok_retry_succeeded",
                 trigger_reason=trigger_reason,
-                log_ref=f"wait_sec={reset_wait}; post_host={post_host}",
+                log_ref=f"action={recovery_action}; wait_sec={reset_wait}; post_host={post_host}",
             ))
             s.commit()
         logger.info(
-            "VM hard reset recovered server=%d stage=%s cycle=%d (new_host=%s)",
-            server_id, stage_name, cycle_number, post_host,
+            "VM recovery (%s) recovered server=%d stage=%s cycle=%d (new_host=%s)",
+            recovery_action, server_id, stage_name, cycle_number, post_host,
         )
         return post_host
 
