@@ -81,9 +81,15 @@ def _try_single_recovery(
     provider, server_ref: dict, host: str, os_family: str, action: str,
 ) -> tuple:
     """Apply one recovery action (power_on or hard_reset), wait for VM
-    ready, then wait for SSH/WinRM. Returns:
+    ready, sleep for listener-bind grace, then wait for SSH/WinRM.
+    Returns:
         (ok_bool, failure_step_or_None, error_detail_or_None)
     Safe to call from except blocks — swallows hypervisor API errors."""
+    from orchestrator.core.baseline_execution import (
+        POST_POWER_GRACE_SEC, wait_for_ssh as _wait,
+    )
+    import time as _time
+
     try:
         if action == "power_on":
             provider.power_on(server_ref)
@@ -101,7 +107,12 @@ def _try_single_recovery(
     if not ready:
         return False, "wait_for_vm_ready", "did not reach running in 180s"
 
-    from orchestrator.core.baseline_execution import wait_for_ssh as _wait
+    logger.info(
+        "Recovery: %s + wait_for_vm_ready ok; sleeping %ds for "
+        "WinRM/SSH listener to bind before probing", action, POST_POWER_GRACE_SEC,
+    )
+    _time.sleep(POST_POWER_GRACE_SEC)
+
     try:
         _wait(host, os_family=os_family, timeout_sec=120)
     except Exception as e:
@@ -633,6 +644,13 @@ class BaselineOrchestrator:
                         if new_ip and new_ip != loadgen.ip_address:
                             loadgen.ip_address = new_ip
                             session.commit()
+                        # Listener-bind grace (same reason as target path).
+                        from orchestrator.core.baseline_execution import POST_POWER_GRACE_SEC as _GRACE
+                        logger.info(
+                            "Sanity-check loadgen: VM ready; sleeping %ds for listener bind",
+                            _GRACE,
+                        )
+                        time.sleep(_GRACE)
                         # Post-revert SSH/WinRM wait with automatic
                         # hard_reset recovery — one shot per revert.
                         try:
@@ -771,6 +789,17 @@ class BaselineOrchestrator:
                     actual_ip = new_ip
                     server.ip_address = new_ip
                     session.commit()
+                # Listener-bind grace: wait_for_vm_ready returns on
+                # powerState=running, but user-mode services (notably
+                # Windows WinRM) bind late. Sleeping here gives them a
+                # head start and prevents the initial wait_for_ssh from
+                # racing against WinRM init on slow images.
+                from orchestrator.core.baseline_execution import POST_POWER_GRACE_SEC
+                logger.info(
+                    "Sanity-check: VM ready; sleeping %ds for WinRM/SSH listener to bind",
+                    POST_POWER_GRACE_SEC,
+                )
+                time.sleep(POST_POWER_GRACE_SEC)
                 checks.append({"target": target_label, "check": "snapshot_revert", "status": "pass", "detail": f"Reverted to '{test_snapshot.name}'"})
             except Exception as e:
                 all_passed = False

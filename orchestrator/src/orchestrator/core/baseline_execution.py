@@ -75,6 +75,14 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
     raise TimeoutError(f"Port {port} not reachable on {host} after {timeout_sec}s")
 
 
+# WinRM/SSH listener grace: on fresh boot the hypervisor reports
+# powerState=running long before user-mode services (especially
+# Windows WinRM) bind their listeners. Without this sleep, wait_for_ssh
+# can spend its entire 120s budget racing against WinRM init and time
+# out on a healthy VM. Matches setup/verify_winrm.py's do_revert sleep.
+POST_POWER_GRACE_SEC = 30
+
+
 def _recover_unreachable_vm(
     provider, server_ref: dict, host: str, os_family: str,
     ssh_wait_sec: int = 120, ready_wait_sec: int = 180,
@@ -131,6 +139,13 @@ def _recover_unreachable_vm(
             last_err = f"{action} ok but VM did not reach running in {ready_wait_sec}s"
             logger.warning("Recovery: %s", last_err)
             continue
+
+        logger.info(
+            "Recovery: %s + wait_for_vm_ready ok; sleeping %ds for "
+            "WinRM/SSH listener to bind before probing",
+            action, POST_POWER_GRACE_SEC,
+        )
+        time.sleep(POST_POWER_GRACE_SEC)
 
         try:
             wait_for_ssh(host, os_family=os_family, timeout_sec=ssh_wait_sec)
@@ -197,6 +212,17 @@ def wait_for_ssh_with_reset_retry(
     See orchestrator/docs/VM_RESET_RETRY_DESIGN.md.
     """
     from orchestrator.models.orm import TestRunStageRetryORM
+
+    # Windows WinRM listener binds late on fresh boot. Give it a head
+    # start before probing 5985 so the initial wait_for_ssh doesn't race
+    # against WinRM init and time out on a healthy VM.
+    if os_family == "windows":
+        logger.info(
+            "wait_for_ssh_with_reset_retry: sleeping %ds for WinRM "
+            "listener to bind before initial probe (host=%s)",
+            POST_POWER_GRACE_SEC, host,
+        )
+        time.sleep(POST_POWER_GRACE_SEC)
 
     try:
         wait_for_ssh(host, os_family=os_family, timeout_sec=timeout_sec)
