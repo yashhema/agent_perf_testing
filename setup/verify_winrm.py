@@ -164,11 +164,34 @@ def probe_tcp(host: str, port: int = 5985, timeout_sec: int = 5) -> None:
         )
 
 
-def probe_command_execution(credentials, server):
-    """Run a trivial command via pywinrm. Proves auth + listener + shell
-    pipeline before we try to interpret Get-Service output."""
-    _section(f"Step 3 - Command execution probe")
-    from orchestrator.infra.remote_executor import create_executor
+def _print_winrm_result(label: str, result) -> None:
+    """Render a pywinrm Result object the same way the user's standalone
+    test script does: return code, stdout, stderr verbatim."""
+    _emit(f"  --- {label} ---")
+    _emit(f"    return code: {result.status_code}")
+    out = (result.std_out or b"").decode(errors="ignore")
+    err = (result.std_err or b"").decode(errors="ignore")
+    if out:
+        _emit("    STDOUT:")
+        for line in out.splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+    else:
+        _emit("    STDOUT: (empty)")
+    if err:
+        _emit("    STDERR:")
+        for line in err.splitlines():
+            _emit(f"      {line}")
+
+
+def open_winrm_session(credentials, server):
+    """Create a pywinrm.Session using the SAME transport + auth + timeouts
+    the orchestrator uses at runtime (infra/remote_executor.py:183-190).
+
+    This mirrors the user's standalone test script layout so the output
+    is directly comparable.
+    """
+    _section(f"Step 3 - Open WinRM session")
+    import winrm
 
     cred = credentials.get_server_credential(server.id, server.os_family.value)
     if not cred:
@@ -176,71 +199,93 @@ def probe_command_execution(credentials, server):
             f"No Windows credentials for server '{server.hostname}' "
             f"(id={server.id}). Add to credentials.json."
         )
-    _info(f"Auth user: {cred.username}")
+
+    endpoint = f"http://{server.ip_address}:5985/wsman"
+    transport = "ntlm"
+    read_timeout_sec = 120
+    operation_timeout_sec = 110
+    server_cert_validation = "validate"  # http mode — unused but logged
+
+    _info(f"endpoint: {endpoint}")
+    _info(f"auth user: {cred.username}")
+    _info(f"transport: {transport}")
+    _info(f"read_timeout_sec={read_timeout_sec}  operation_timeout_sec={operation_timeout_sec}")
+    _info(f"server_cert_validation: {server_cert_validation}")
 
     try:
-        executor = create_executor(
-            os_family="windows",
-            host=server.ip_address,
-            username=cred.username,
-            password=cred.password,
+        session = winrm.Session(
+            target=endpoint,
+            auth=(cred.username, cred.password),
+            transport=transport,
+            server_cert_validation=server_cert_validation,
+            read_timeout_sec=read_timeout_sec,
+            operation_timeout_sec=operation_timeout_sec,
         )
     except Exception as e:
         raise CheckFailed(
-            f"Could not create WinRM executor: {e}. TCP is open but "
-            f"pywinrm session setup failed. Usually means auth config "
+            f"winrm.Session() raised: {e}. TCP is open but pywinrm "
+            f"session setup failed. Usually means auth config "
             f"(TrustedHosts on orchestrator side) or WinRM auth mode "
             f"mismatch on target."
         )
+    _ok("Session created.")
+    return session
 
+
+def probe_whoami(session):
+    """Run a cmd-level 'whoami' via pywinrm. Proves auth + listener + shell
+    pipeline end to end — mirrors the user's standalone test script
+    (result = session.run_cmd('whoami'))."""
+    _section("Step 4 - Run 'whoami'")
     try:
-        result = executor.execute(
-            'powershell -Command "Write-Host WINRM_OK_$env:COMPUTERNAME"',
-            timeout_sec=30,
-        )
-        out = (result.stdout or "").strip()
-        err = (result.stderr or "").strip()
-        _info(f"exit={result.exit_code}")
-        for line in out.splitlines() or ["(empty stdout)"]:
-            _emit(f"    stdout: {line}")
-        if err:
-            for line in err.splitlines():
-                _emit(f"    stderr: {line}")
-        if result.exit_code != 0 or "WINRM_OK_" not in out:
-            raise CheckFailed(
-                f"Command executed but did not produce expected marker. "
-                f"exit={result.exit_code}, stdout={out!r}, stderr={err!r}. "
-                f"WinRM session is reachable but shell pipeline is broken."
-            )
-        _ok(f"Command executed cleanly: {out.splitlines()[-1]}")
-        return executor
-    except CheckFailed:
-        try: executor.close()
-        except Exception: pass
-        raise
+        result = session.run_cmd("whoami")
     except Exception as e:
-        try: executor.close()
-        except Exception: pass
         raise CheckFailed(
-            f"Command execution raised: {e}. TCP open + session created, "
-            f"but running a trivial command failed. Check WinRM operational "
-            f"log on target: Get-WinEvent -LogName 'Microsoft-Windows-WinRM/Operational'."
+            f"session.run_cmd('whoami') raised: {e}. Session opened but "
+            f"SOAP round-trip failed. Check target: "
+            f"Get-WinEvent -LogName 'Microsoft-Windows-WinRM/Operational'."
         )
 
+    _print_winrm_result("whoami", result)
 
-def probe_service_state(executor):
+    if result.status_code != 0:
+        raise CheckFailed(
+            f"whoami returned exit code {result.status_code} — "
+            f"WinRM session is reachable but the shell pipeline is broken."
+        )
+    out = (result.std_out or b"").decode(errors="ignore").strip()
+    if not out:
+        raise CheckFailed(
+            "whoami exit=0 but stdout was empty — unexpected; "
+            "check target WinRM shell / output encoding."
+        )
+    _ok(f"Command succeeded. Identity: {out.splitlines()[-1].strip()}")
+
+
+def _run_ps(session, ps_script: str, label: str):
+    """Helper: run a PowerShell block via winrm.Session.run_ps and
+    print the full result."""
+    try:
+        result = session.run_ps(ps_script)
+    except Exception as e:
+        raise CheckFailed(f"{label}: session.run_ps raised: {e}")
+    _print_winrm_result(label, result)
+    return result
+
+
+def probe_service_state(session):
     """Check WinRM service Status + StartType. Manual/Disabled is the
     silent killer for snapshot-revert tests."""
-    _section("Step 4 - WinRM service state")
-    result = executor.execute(
-        'powershell -Command "'
+    _section("Step 5 - WinRM service state")
+    result = _run_ps(
+        session,
         "$s = Get-Service WinRM -ErrorAction SilentlyContinue; "
         "if (-not $s) { Write-Host 'NOTFOUND'; exit }; "
-        "Write-Host \"$($s.Status)|$($s.StartType)\""
-        '"',
-        timeout_sec=15,
+        "Write-Host \"$($s.Status)|$($s.StartType)\"",
+        "Get-Service WinRM",
     )
-    lines = [l.strip() for l in (result.stdout or "").splitlines() if l.strip()]
+    out = (result.std_out or b"").decode(errors="ignore")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
     last = lines[-1] if lines else ""
 
     if last == "NOTFOUND":
@@ -251,7 +296,7 @@ def probe_service_state(executor):
     if "|" not in last:
         raise CheckFailed(
             f"Could not parse Get-Service output: {last!r}. "
-            f"stdout={(result.stdout or '').strip()!r}"
+            f"stdout={out.strip()!r}"
         )
 
     status, start_type = last.split("|", 1)
@@ -274,25 +319,16 @@ def probe_service_state(executor):
     )
 
 
-def probe_listener(executor):
+def probe_listener(session):
     """Enumerate WinRM listeners — confirm one binds port 5985 on
     Address=*."""
-    _section("Step 5 - WinRM listener config")
-    result = executor.execute(
-        'powershell -Command "winrm enumerate winrm/config/listener"',
-        timeout_sec=20,
-    )
-    out = (result.stdout or "").strip()
-    err = (result.stderr or "").strip()
-    for line in out.splitlines() or ["(empty stdout)"]:
-        _emit(f"    {line}")
-    if err:
-        for line in err.splitlines():
-            _emit(f"    stderr: {line}")
+    _section("Step 6 - WinRM listener config")
+    result = _run_ps(session, "winrm enumerate winrm/config/listener", "winrm enumerate")
+    out = (result.std_out or b"").decode(errors="ignore").strip()
 
-    if result.exit_code != 0 or not out:
+    if result.status_code != 0 or not out:
         raise CheckFailed(
-            f"winrm enumerate returned exit={result.exit_code}. "
+            f"winrm enumerate returned exit={result.status_code}. "
             f"WinRM service runs but listener config query failed. Try: "
             f"winrm quickconfig -q"
         )
@@ -341,7 +377,6 @@ def main():
     _section(f"verify_winrm.py  run={ts}")
     _info(f"Transcript: {run_root / 'transcript.log'}")
 
-    executor = None
     try:
         server = choose_windows_server(session)
 
@@ -349,11 +384,13 @@ def main():
 
         probe_tcp(server.ip_address)
 
-        executor = probe_command_execution(credentials, server)
+        winrm_session = open_winrm_session(credentials, server)
 
-        probe_service_state(executor)
+        probe_whoami(winrm_session)
 
-        probe_listener(executor)
+        probe_service_state(winrm_session)
+
+        probe_listener(winrm_session)
 
         _section("RESULT")
         _ok("WinRM is healthy on this target.")
@@ -373,11 +410,6 @@ def main():
         _fail("Unexpected error", detail=f"{e}\n{traceback.format_exc()}")
         return 2
     finally:
-        if executor is not None:
-            try:
-                executor.close()
-            except Exception:
-                pass
         try:
             session.close()
         except Exception:
