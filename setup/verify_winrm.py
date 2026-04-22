@@ -162,6 +162,64 @@ def choose_windows_server(session):
     return servers[n - 1]
 
 
+def build_provider(session, credentials, server):
+    """Create the hypervisor provider for this server's lab.
+    Cached on main() so sub-steps can call it without rebuilding."""
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+    from orchestrator.models.orm import LabORM
+    lab = session.get(LabORM, server.lab_id)
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    return create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=hyp_cred,
+    )
+
+
+def offer_hard_reset(provider, server, stage_label: str) -> bool:
+    """On a probe failure, offer to hypervisor-hard-reset the VM and
+    continue. Returns True if reset was performed and caller should
+    retry the probe; False if user declined or reset failed."""
+    _emit("")
+    _info(
+        f"Stage '{stage_label}' failed. Hypervisor hard_reset (power-off "
+        f"then power-on — guest OS is NOT asked nicely) may recover a "
+        f"hung VM or stuck service."
+    )
+    try:
+        vm = provider.get_vm_status(server.server_infra_ref)
+        _info(f"  current VM state: name={vm.name} status={vm.status} uptime_sec={vm.uptime_sec}")
+    except Exception as e:
+        _warn(f"  get_vm_status failed: {e}")
+
+    if not _ask_yes_no("Perform hypervisor hard_reset and retry?", default_yes=False):
+        _info("User declined hard_reset.")
+        return False
+
+    _info("Issuing provider.hard_reset...")
+    try:
+        provider.hard_reset(server.server_infra_ref)
+    except Exception as e:
+        _fail(f"hard_reset raised: {e}")
+        return False
+
+    _info("Waiting up to 300s for VM to report running...")
+    try:
+        ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+    except Exception as e:
+        _fail(f"wait_for_vm_ready raised: {e}")
+        return False
+    if not ready:
+        _fail("VM did not reach running state within 300s after hard_reset.")
+        return False
+
+    _info("VM is running. Sleeping 30s for WinRM listener to bind...")
+    time.sleep(30)
+    _ok("Hard reset complete. Retrying probe.")
+    return True
+
+
 def resolve_os_snapshot(session, server):
     """Return the single OS baseline snapshot (parent_id IS NULL) for the
     server. Fails if 0 or >1 exist — same contract as
@@ -192,28 +250,15 @@ def resolve_os_snapshot(session, server):
     return snap
 
 
-def do_revert(session, credentials, server, snap):
+def do_revert(provider, server, snap):
     """Revert the VM to the chosen snapshot via its hypervisor provider.
     Updates server.ip_address in-session (not committed) if Vultr returns
     a new IP — this is a read-only diagnostic tool, we don't want to
     mutate the DB."""
-    from orchestrator.core.baseline_execution import wait_for_ssh
-    from orchestrator.infra.hypervisor import create_hypervisor_provider
-    from orchestrator.models.orm import LabORM
-
     _section(f"Step 1c - Revert to snapshot #{snap.id} ({snap.name!r})")
-    lab = session.get(LabORM, server.lab_id)
-    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
-    provider = create_hypervisor_provider(
-        hypervisor_type=lab.hypervisor_type.value,
-        url=lab.hypervisor_manager_url,
-        port=lab.hypervisor_manager_port,
-        credential=hyp_cred,
-    )
-
     _info(
-        f"Calling {lab.hypervisor_type.value}.restore_snapshot on "
-        f"{server.hostname} (provider_ref={snap.provider_ref!r})"
+        f"Calling restore_snapshot on {server.hostname} "
+        f"(provider_ref={snap.provider_ref!r})"
     )
     try:
         new_ip = provider.restore_snapshot(server.server_infra_ref, snap.provider_ref)
@@ -249,20 +294,46 @@ def do_revert(session, credentials, server, snap):
     time.sleep(30)
 
 
-def probe_tcp(host: str, port: int = 5985, timeout_sec: int = 5) -> None:
-    _section(f"Step 2 - TCP probe ({host}:{port})")
+def _tcp_connect(host: str, port: int, timeout_sec: int) -> Optional[str]:
+    """Returns None on success, error-string on failure."""
     try:
         sock = socket.create_connection((host, port), timeout=timeout_sec)
         sock.close()
-        _ok(f"TCP connect to {host}:{port} succeeded")
+        return None
     except (socket.timeout, ConnectionRefusedError, OSError) as e:
+        return str(e)
+
+
+def probe_tcp(provider, server, port: int = 5985, timeout_sec: int = 5) -> None:
+    host = server.ip_address
+    _section(f"Step 2 - TCP probe ({host}:{port})")
+    err = _tcp_connect(host, port, timeout_sec)
+    if err is None:
+        _ok(f"TCP connect to {host}:{port} succeeded")
+        return
+
+    _fail(f"TCP connect to {host}:{port} failed: {err}")
+
+    if offer_hard_reset(provider, server, "TCP probe"):
+        # server.ip_address unchanged (no revert), but hypervisor IP
+        # could have changed on Vultr — refresh defensively
+        host = server.ip_address
+        err2 = _tcp_connect(host, port, timeout_sec)
+        if err2 is None:
+            _ok(f"TCP connect to {host}:{port} succeeded after hard_reset")
+            return
         raise CheckFailed(
-            f"TCP connect to {host}:{port} failed: {e}. "
-            f"Either WinRM listener is not bound, firewall is blocking, or "
-            f"the VM isn't on. Next: log into the host console, run "
-            f"'Test-NetConnection -ComputerName localhost -Port 5985', "
-            f"and check 'Get-Service WinRM'."
+            f"TCP connect to {host}:{port} still failing after hard_reset: "
+            f"{err2}. Listener is not bound or firewall is blocking. "
+            f"Next: log into host console, run 'Test-NetConnection -Port "
+            f"5985' and 'Get-Service WinRM'."
         )
+
+    raise CheckFailed(
+        f"TCP connect to {host}:{port} failed: {err}. "
+        f"Either WinRM listener is not bound, firewall is blocking, or "
+        f"the VM isn't on."
+    )
 
 
 def _print_winrm_result(label: str, result) -> None:
@@ -490,17 +561,28 @@ def main():
             "confirm the baked-in snapshot has healthy WinRM config. "
             "Answer NO to test the live VM state as-is."
         )
+        provider = build_provider(session, credentials, server)
+
         if _ask_yes_no("Revert to OS snapshot first?", default_yes=False):
             snap = resolve_os_snapshot(session, server)
-            do_revert(session, credentials, server, snap)
+            do_revert(provider, server, snap)
         else:
             _info("Skipping revert. Testing current live state.")
 
-        probe_tcp(server.ip_address)
+        probe_tcp(provider, server)
 
-        winrm_session = open_winrm_session(credentials, server)
-
-        probe_whoami(winrm_session)
+        # Open session + whoami; on failure, offer hard_reset and retry once.
+        try:
+            winrm_session = open_winrm_session(credentials, server)
+            probe_whoami(winrm_session)
+        except CheckFailed as sess_err:
+            if offer_hard_reset(provider, server, "session/whoami"):
+                # Re-open session (old one is invalidated by the reset) and
+                # retry whoami once.
+                winrm_session = open_winrm_session(credentials, server)
+                probe_whoami(winrm_session)
+            else:
+                raise
 
         probe_service_state(winrm_session)
 
