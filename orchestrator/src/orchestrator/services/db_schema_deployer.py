@@ -184,6 +184,14 @@ class DBSchemaDeployer:
                 server.ip_address = new_ip
                 session.commit()
 
+            # Post-revert SSH/WinRM gate — grace + escalation ladder.
+            from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+            post_revert_wait_for_ssh(
+                self._hypervisor, server.server_infra_ref,
+                server.ip_address, server.os_family.value,
+                timeout_sec=120,
+            )
+
             # Connect to server
             cred = self._credentials.get_server_credential(server.id, server.os_family.value)
             executor = create_executor(

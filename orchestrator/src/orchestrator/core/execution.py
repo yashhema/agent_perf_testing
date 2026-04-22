@@ -31,6 +31,7 @@ from orchestrator.core import state_machine
 from orchestrator.infra.emulator_client import EmulatorClient
 from orchestrator.infra.hypervisor import HypervisorProvider
 from orchestrator.infra.jmeter_controller import JMeterController
+from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
 from orchestrator.infra.remote_executor import RemoteExecutor, create_executor, wait_for_ssh
 from orchestrator.models.enums import ExecutionStatus, TestPhaseType, TestRunState
 from orchestrator.models.orm import (
@@ -188,8 +189,15 @@ class ExecutionEngine:
                         server.ip_address = new_ip
                         session.commit()
 
-                    # Wait for SSH to be reachable after restore
-                    wait_for_ssh(server.ip_address, timeout_sec=120)
+                    # Wait for SSH/WinRM after restore — grace sleep,
+                    # then wait, then escalation ladder (power_on ->
+                    # hard_reset) on failure. Same pattern as
+                    # verify_winrm.py / sanity-check / baseline test-exec.
+                    post_revert_wait_for_ssh(
+                        self._hypervisor, server.server_infra_ref,
+                        server.ip_address, server.os_family.value,
+                        timeout_sec=120,
+                    )
                 else:
                     logger.info("skip_snapshot_restore=true — skipping restore for %s", server.hostname)
 

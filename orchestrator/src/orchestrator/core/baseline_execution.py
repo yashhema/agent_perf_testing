@@ -83,6 +83,74 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
 POST_POWER_GRACE_SEC = 30
 
 
+def post_revert_wait_for_ssh(
+    provider,
+    server_ref: dict,
+    host: str,
+    os_family: str,
+    timeout_sec: int = 120,
+) -> None:
+    """Canonical post-revert SSH/WinRM gate — the verify_winrm.py pattern
+    applied to every revert site.
+
+    Call AFTER provider.restore_snapshot + provider.wait_for_vm_ready
+    have already returned. Performs:
+        1. sleep POST_POWER_GRACE_SEC (applies to Windows AND Linux so
+           every revert behaves the same — guest services need grace
+           even on Linux after a cold boot).
+        2. wait_for_ssh(host, os_family, timeout_sec).
+        3. On failure: escalation ladder via _recover_unreachable_vm.
+           stopped -> power_on then hard_reset.
+           running -> hard_reset only.
+        4. On ladder exhaust: raise TimeoutError with full context
+           describing what was tried.
+
+    This is the single entry point every revert site should call. Do
+    NOT bypass with a bare wait_for_ssh after a revert — that was the
+    bug pattern we're eliminating.
+    """
+    logger.info(
+        "post_revert_wait_for_ssh: sleeping %ds for SSH/WinRM listener "
+        "to bind (host=%s, os=%s)",
+        POST_POWER_GRACE_SEC, host, os_family,
+    )
+    time.sleep(POST_POWER_GRACE_SEC)
+
+    try:
+        wait_for_ssh(host, os_family=os_family, timeout_sec=timeout_sec)
+        return
+    except TimeoutError as first_err:
+        logger.warning(
+            "post_revert_wait_for_ssh: initial wait failed on %s: %s. "
+            "Triggering recovery ladder.", host, first_err,
+        )
+        log_vm_status_or_ignore(
+            provider, server_ref,
+            f"post_revert initial wait timeout host={host}",
+        )
+
+    try:
+        action = _recover_unreachable_vm(
+            provider, server_ref, host, os_family,
+            ssh_wait_sec=timeout_sec, ready_wait_sec=180,
+        )
+        logger.info(
+            "post_revert_wait_for_ssh: recovered via %s on %s", action, host,
+        )
+    except TimeoutError as ladder_err:
+        full = (
+            f"SSH/WinRM unreachable on {host} ({os_family}) after revert. "
+            f"Initial wait: {first_err}. Recovery ladder failed: "
+            f"{ladder_err}. Failing."
+        )
+        logger.error(full)
+        log_vm_status_or_ignore(
+            provider, server_ref,
+            f"post_revert recovery ladder exhausted host={host}",
+        )
+        raise TimeoutError(full) from first_err
+
+
 def _recover_unreachable_vm(
     provider, server_ref: dict, host: str, os_family: str,
     ssh_wait_sec: int = 120, ready_wait_sec: int = 180,
@@ -213,16 +281,17 @@ def wait_for_ssh_with_reset_retry(
     """
     from orchestrator.models.orm import TestRunStageRetryORM
 
-    # Windows WinRM listener binds late on fresh boot. Give it a head
-    # start before probing 5985 so the initial wait_for_ssh doesn't race
-    # against WinRM init and time out on a healthy VM.
-    if os_family == "windows":
-        logger.info(
-            "wait_for_ssh_with_reset_retry: sleeping %ds for WinRM "
-            "listener to bind before initial probe (host=%s)",
-            POST_POWER_GRACE_SEC, host,
-        )
-        time.sleep(POST_POWER_GRACE_SEC)
+    # Post-power listener-bind grace. Apply to both Windows and Linux
+    # for parity with setup/verify_winrm.py's do_revert behavior — the
+    # hypervisor reports powerState=running before guest services are
+    # ready, and verifying every revert this way prevents the initial
+    # wait_for_ssh from racing against service startup.
+    logger.info(
+        "wait_for_ssh_with_reset_retry: sleeping %ds for SSH/WinRM "
+        "listener to bind before initial probe (host=%s, os=%s)",
+        POST_POWER_GRACE_SEC, host, os_family,
+    )
+    time.sleep(POST_POWER_GRACE_SEC)
 
     try:
         wait_for_ssh(host, os_family=os_family, timeout_sec=timeout_sec)

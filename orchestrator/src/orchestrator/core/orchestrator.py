@@ -20,6 +20,7 @@ from orchestrator.core.validation import PreFlightValidator
 from orchestrator.infra.emulator_client import EmulatorClient
 from orchestrator.infra.hypervisor import create_hypervisor_provider
 from orchestrator.infra.jmeter_controller import JMeterController
+from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
 from orchestrator.infra.remote_executor import create_executor, wait_for_ssh
 from orchestrator.models.enums import TestRunState
 from orchestrator.models.orm import (
@@ -150,8 +151,12 @@ class Orchestrator:
                     loadgen.ip_address = new_ip
                     session.commit()
 
-                # Wait for SSH to be reachable after restore
-                wait_for_ssh(loadgen.ip_address, timeout_sec=120)
+                # Wait for SSH/WinRM after restore — grace + escalation ladder.
+                post_revert_wait_for_ssh(
+                    hypervisor, loadgen.server_infra_ref,
+                    loadgen.ip_address, loadgen.os_family.value,
+                    timeout_sec=120,
+                )
 
             # Deploy JMeter to load gen (prereq_script installs Java if missing)
             cred = self._credentials.get_server_credential(loadgen.id, loadgen.os_family.value)

@@ -1151,9 +1151,13 @@ def retake_snapshot(
         server.ip_address = new_ip
         session.commit()
 
-    # Step 2: Wait for SSH/WinRM
-    from orchestrator.core.baseline_execution import wait_for_ssh
-    wait_for_ssh(server.ip_address, os_family=server.os_family.value, timeout_sec=120)
+    # Step 2: Wait for SSH/WinRM — grace + escalation ladder
+    from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+    post_revert_wait_for_ssh(
+        provider, server.server_infra_ref,
+        server.ip_address, server.os_family.value,
+        timeout_sec=120,
+    )
 
     # Step 3: Cleanup on the VM
     from orchestrator.infra.remote_executor import create_executor
