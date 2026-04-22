@@ -271,12 +271,28 @@ def do_revert(provider, server, snap):
     try:
         ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
     except Exception as e:
-        raise CheckFailed(f"wait_for_vm_ready raised: {e}")
+        ready = False
+        _warn(f"wait_for_vm_ready raised: {e}")
+
     if not ready:
-        raise CheckFailed(
+        # Sometimes VMs don't come up cleanly after a revert — offer a
+        # hypervisor hard_reset and re-wait. offer_hard_reset handles
+        # the get_vm_status print + prompt + reset + wait_for_vm_ready +
+        # 30s grace, and returns True only if the VM reached running.
+        _warn(
             "VM did not reach running state within 300s after revert. "
-            "Check hypervisor UI."
+            "Offering hard_reset as recovery."
         )
+        if not offer_hard_reset(provider, server, "post-revert wait_for_vm_ready"):
+            raise CheckFailed(
+                "VM did not reach running state after revert and admin "
+                "declined (or hard_reset failed). Check hypervisor UI."
+            )
+        # offer_hard_reset returning True means VM is running + 30s grace
+        # already slept. Skip the duplicate sleep below.
+        skip_grace_sleep = True
+    else:
+        skip_grace_sleep = False
 
     if new_ip and new_ip != server.ip_address:
         _warn(
@@ -287,11 +303,12 @@ def do_revert(provider, server, snap):
         server.ip_address = new_ip  # in-memory only, session NOT committed
 
     _ok(f"Revert complete. VM is running at {server.ip_address}")
-    _info(
-        "Giving guest 30s to finish early-boot services "
-        "(WinRM listener binds late on fresh boot)."
-    )
-    time.sleep(30)
+    if not skip_grace_sleep:
+        _info(
+            "Giving guest 30s to finish early-boot services "
+            "(WinRM listener binds late on fresh boot)."
+        )
+        time.sleep(30)
 
 
 def _tcp_connect(host: str, port: int, timeout_sec: int) -> Optional[str]:
