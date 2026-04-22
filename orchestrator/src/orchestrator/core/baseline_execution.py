@@ -75,6 +75,26 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
     raise TimeoutError(f"Port {port} not reachable on {host} after {timeout_sec}s")
 
 
+def log_vm_status_or_ignore(provider, server_ref: dict, context: str) -> None:
+    """Best-effort VM power-state log for diagnosing SSH/WinRM timeouts.
+
+    Never raises — if the provider call fails, logs 'unknown' with the
+    underlying error. Safe to call from except blocks without masking
+    the real exception being raised.
+    """
+    try:
+        vm = provider.get_vm_status(server_ref)
+        logger.warning(
+            "VM power state [%s]: name=%s status=%s uptime_sec=%s",
+            context, vm.name, vm.status, vm.uptime_sec,
+        )
+    except Exception as e:
+        logger.warning(
+            "VM power state [%s]: unknown (get_vm_status failed: %s)",
+            context, e,
+        )
+
+
 def wait_for_ssh_with_reset_retry(
     *,
     host: str,
@@ -110,6 +130,10 @@ def wait_for_ssh_with_reset_retry(
         wait_for_ssh(host, os_family=os_family, timeout_sec=timeout_sec)
         return None
     except TimeoutError as first_err:
+        log_vm_status_or_ignore(
+            provider, server_infra_ref,
+            f"{stage_name} cycle={cycle_number} initial-wait-timeout host={host}",
+        )
         if not getattr(reset_retry_cfg, "enabled", True):
             logger.warning(
                 "Reset retry disabled; failing on SSH/WinRM timeout for %s (%s, cycle %d)",
@@ -141,6 +165,10 @@ def wait_for_ssh_with_reset_retry(
         # Attempt hard reset
         try:
             provider.hard_reset(server_infra_ref)
+            log_vm_status_or_ignore(
+                provider, server_infra_ref,
+                f"{stage_name} cycle={cycle_number} post-hard-reset",
+            )
         except Exception as e:
             logger.error("Hard reset failed for server=%d: %s", server_id, e)
             with session_factory() as s:
@@ -162,6 +190,10 @@ def wait_for_ssh_with_reset_retry(
             logger.error(
                 "Host %s still unreachable after hard reset (waited %ds): %s",
                 host, reset_wait, second_err,
+            )
+            log_vm_status_or_ignore(
+                provider, server_infra_ref,
+                f"{stage_name} cycle={cycle_number} post-reset-wait-timeout host={host}",
             )
             with session_factory() as s:
                 s.add(TestRunStageRetryORM(
@@ -197,6 +229,10 @@ def wait_for_ssh_with_reset_retry(
             logger.error(
                 "Host %s unreachable after entry-snapshot revert post-reset: %s",
                 post_host, third_err,
+            )
+            log_vm_status_or_ignore(
+                provider, server_infra_ref,
+                f"{stage_name} cycle={cycle_number} post-revert-wait-timeout host={post_host}",
             )
             with session_factory() as s:
                 s.add(TestRunStageRetryORM(

@@ -31,7 +31,8 @@ from orchestrator.config.credentials import CredentialsStore
 from orchestrator.config.settings import AppConfig
 from orchestrator.core import baseline_state_machine as sm
 from orchestrator.core.baseline_execution import (
-    ExecutionResult, wait_for_ssh, wait_for_ssh_with_reset_retry,
+    ExecutionResult, log_vm_status_or_ignore, wait_for_ssh,
+    wait_for_ssh_with_reset_retry,
 )
 from orchestrator.core.baseline_validation import BaselinePreFlightValidator
 from orchestrator.core.calibration import CalibrationContext, CalibrationEngine
@@ -547,6 +548,10 @@ class BaselineOrchestrator:
                         continue
                     except Exception as e:
                         all_passed = False
+                        log_vm_status_or_ignore(
+                            provider, loadgen.server_infra_ref,
+                            f"sanity-check loadgen revert failed host={loadgen.ip_address}",
+                        )
                         checks.append({"target": lg_label, "check": "clean_snapshot_revert", "status": "fail",
                                        "detail": str(e)})
                         continue
@@ -639,6 +644,10 @@ class BaselineOrchestrator:
                 checks.append({"target": target_label, "check": "connectivity", "status": "pass", "detail": f"{'WinRM' if server.os_family.value == 'windows' else 'SSH'} to {actual_ip} OK after revert"})
             except Exception as e:
                 all_passed = False
+                log_vm_status_or_ignore(
+                    provider, server.server_infra_ref,
+                    f"sanity-check target connectivity failed host={actual_ip}",
+                )
                 checks.append({"target": target_label, "check": "connectivity", "status": "fail", "detail": f"Not reachable after revert: {e}"})
                 continue
 
@@ -719,15 +728,24 @@ class BaselineOrchestrator:
             except Exception as e:
                 results.append({"target": label, "check": "java_version", "status": "fail", "detail": str(e)})
 
-            # 2. Firewall rule
+            # 2. Firewall rule — if firewall is disabled on every profile,
+            # port is reachable without a rule so treat as pass (matches the
+            # server-prep _check_firewall_8080 / _open_firewall_inline logic).
             try:
                 fw_result = executor.execute(
-                    f'powershell -Command "(Get-NetFirewallRule -DisplayName \'Emulator {emu_port}\' '
-                    f'-ErrorAction SilentlyContinue | Measure-Object).Count"'
+                    'powershell -Command "'
+                    "$enabled = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue "
+                    "| Where-Object { $_.Enabled -eq $true }).Count; "
+                    "if (-not $enabled) { Write-Host 'FIREWALL_OFF'; exit }; "
+                    f"(Get-NetFirewallRule -DisplayName 'Emulator {emu_port}' "
+                    '-ErrorAction SilentlyContinue | Measure-Object).Count"'
                 )
                 lines = [l.strip() for l in fw_result.stdout.splitlines() if l.strip()]
-                count = lines[-1] if lines else "0"
-                if count != "0":
+                last = lines[-1] if lines else "0"
+                if last == "FIREWALL_OFF":
+                    results.append({"target": label, "check": "firewall_port", "status": "pass",
+                                    "detail": f"Windows firewall disabled on all profiles — port {emu_port} reachable"})
+                elif last != "0":
                     results.append({"target": label, "check": "firewall_port", "status": "pass",
                                     "detail": f"Firewall rule for port {emu_port} exists"})
                 else:
