@@ -728,6 +728,40 @@ class BaselineOrchestrator:
             except Exception as e:
                 results.append({"target": label, "check": "java_version", "status": "fail", "detail": str(e)})
 
+            # 1b. WinRM service: Running + StartType=Automatic.
+            # A Windows snapshot taken while WinRM was running but set to
+            # Manual start will come back after revert with 5985 closed
+            # until an interactive login — every test cycle times out.
+            # Detect this at sanity time so the admin re-runs server-prep
+            # instead of discovering it mid-test.
+            try:
+                winrm_result = executor.execute(
+                    'powershell -Command "'
+                    "$s = Get-Service WinRM -ErrorAction SilentlyContinue; "
+                    "if (-not $s) { Write-Host 'NOTFOUND'; exit }; "
+                    "Write-Host \"$($s.Status)|$($s.StartType)\""
+                    '"'
+                )
+                lines = [l.strip() for l in winrm_result.stdout.splitlines() if l.strip()]
+                last = lines[-1] if lines else ""
+                if last == "NOTFOUND":
+                    results.append({"target": label, "check": "winrm_service", "status": "fail",
+                                    "detail": "WinRM service not installed on target"})
+                else:
+                    parts = last.split("|")
+                    status, start_type = (parts[0], parts[1]) if len(parts) == 2 else (last, "")
+                    if status == "Running" and start_type == "Automatic":
+                        results.append({"target": label, "check": "winrm_service", "status": "pass",
+                                        "detail": "WinRM Running + StartType=Automatic"})
+                    elif status == "Running":
+                        results.append({"target": label, "check": "winrm_service", "status": "fail",
+                                        "detail": f"WinRM running but StartType={start_type!r} — reboots will come up with 5985 closed. Re-run server-prep or: Set-Service WinRM -StartupType Automatic"})
+                    else:
+                        results.append({"target": label, "check": "winrm_service", "status": "fail",
+                                        "detail": f"WinRM not running (Status={status!r}, StartType={start_type!r})"})
+            except Exception as e:
+                results.append({"target": label, "check": "winrm_service", "status": "fail", "detail": str(e)})
+
             # 2. Firewall rule — if firewall is disabled on every profile,
             # port is reachable without a rule so treat as pass (matches the
             # server-prep _check_firewall_8080 / _open_firewall_inline logic).

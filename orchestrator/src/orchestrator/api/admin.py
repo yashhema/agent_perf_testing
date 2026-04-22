@@ -662,7 +662,7 @@ def _update_status(server_id: int, step: str, step_name: str, state: str = "prep
 
 def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool = True):
     """Background thread: Revert → [Delete All] → Clean → Prepare → [Snapshot]."""
-    TOTAL = 9
+    TOTAL = 10
     session = SessionLocal()
 
     try:
@@ -891,16 +891,20 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
             _update_status(server_id, f"7/{TOTAL}", "Setting up /data disk...")
             _setup_data_disk_inline(executor, os_family, cred.username)
 
-            # --- Step 8: Cleanup (kill processes, clean emulator/jmeter dirs) ---
-            _update_status(server_id, f"8/{TOTAL}", "Cleaning up processes and directories...")
+            # --- Step 8: Ensure WinRM autostart (Windows only; no-op on Linux) ---
+            _update_status(server_id, f"8/{TOTAL}", "Ensuring WinRM autostart (Windows)...")
+            _ensure_winrm_autostart_inline(executor, os_family)
+
+            # --- Step 9: Cleanup (kill processes, clean emulator/jmeter dirs) ---
+            _update_status(server_id, f"9/{TOTAL}", "Cleaning up processes and directories...")
             _cleanup_server_inline(executor, os_family, server.role.value)
 
         finally:
             executor.close()
 
-        # --- Step 9: Take snapshot (optional) ---
+        # --- Step 10: Take snapshot (optional) ---
         if take_snapshot:
-            _update_status(server_id, f"9/{TOTAL}", "Taking root snapshot...")
+            _update_status(server_id, f"10/{TOTAL}", "Taking root snapshot...")
             os_label = f"{vendor}{major}" if vendor else os_family
             snap_name = f"root-{server.hostname}-{os_label}-{datetime.utcnow().strftime('%Y%m%d')}"
             description = f"Root snapshot — prepared {datetime.utcnow().strftime('%Y-%m-%d')}"
@@ -979,7 +983,7 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
 
 def _prepare_only_bg(server_id: int):
     """Background thread: prepare only (detect OS, sudo, firewall, Java, /data). No cleanup or snapshot."""
-    TOTAL = 5
+    TOTAL = 6
     session = SessionLocal()
     try:
         from orchestrator.config.settings import load_config
@@ -1044,6 +1048,9 @@ def _prepare_only_bg(server_id: int):
             _update_status(server_id, f"5/{TOTAL}", "Installing Java 17 + setting up /data...")
             _install_prereqs_inline(executor, os_family)
             _setup_data_disk_inline(executor, os_family, cred.username)
+
+            _update_status(server_id, f"6/{TOTAL}", "Ensuring WinRM autostart (Windows)...")
+            _ensure_winrm_autostart_inline(executor, os_family)
         finally:
             executor.close()
 
@@ -1181,6 +1188,33 @@ def _install_prereqs_inline(executor, os_family):
     )
     # Python3
     executor.execute("python3 --version 2>&1 || sudo dnf install -y python3 python3-pip 2>&1")
+
+
+def _ensure_winrm_autostart_inline(executor, os_family):
+    """Windows-only: enforce WinRM service is Running with StartType=Automatic.
+
+    Snapshots taken while WinRM happened to be running but was set to Manual
+    start come back after revert with 5985 closed, and every test cycle that
+    reverts will time out until someone interactively logs in. Baking a
+    Running + Automatic WinRM into the snapshot prevents that entire class
+    of failure. Idempotent. No-op on Linux.
+    """
+    if os_family != "windows":
+        return
+    result = executor.execute(
+        'powershell -Command "'
+        "Set-Service -Name WinRM -StartupType Automatic -ErrorAction Stop; "
+        "if ((Get-Service WinRM).Status -ne 'Running') { Start-Service WinRM }; "
+        "$s = Get-Service WinRM; "
+        "Write-Host \"WinRM Status=$($s.Status) StartType=$($s.StartType)\""
+        '"'
+    )
+    out = (result.stdout or "").strip()
+    if result.success:
+        logger.info("WinRM service config: %s", out)
+    else:
+        logger.warning("WinRM autostart config may have failed: stdout=%s stderr=%s",
+                       out, (result.stderr or "").strip())
 
 
 def _cleanup_server_inline(executor, os_family, role):
