@@ -77,26 +77,58 @@ def _vm_state_suffix(provider, server_ref: dict) -> str:
         return f" | get_vm_status failed: {e}"
 
 
+def _try_single_recovery(
+    provider, server_ref: dict, host: str, os_family: str, action: str,
+) -> tuple:
+    """Apply one recovery action (power_on or hard_reset), wait for VM
+    ready, then wait for SSH/WinRM. Returns:
+        (ok_bool, failure_step_or_None, error_detail_or_None)
+    Safe to call from except blocks — swallows hypervisor API errors."""
+    try:
+        if action == "power_on":
+            provider.power_on(server_ref)
+        elif action == "hard_reset":
+            provider.hard_reset(server_ref)
+        else:
+            return False, "invalid_action", f"unknown action {action!r}"
+    except Exception as e:
+        return False, f"{action}_call", str(e)
+
+    try:
+        ready = provider.wait_for_vm_ready(server_ref, timeout_sec=180)
+    except Exception as e:
+        return False, "wait_for_vm_ready", str(e)
+    if not ready:
+        return False, "wait_for_vm_ready", "did not reach running in 180s"
+
+    from orchestrator.core.baseline_execution import wait_for_ssh as _wait
+    try:
+        _wait(host, os_family=os_family, timeout_sec=120)
+    except Exception as e:
+        return False, "wait_for_ssh", str(e)
+
+    return True, None, None
+
+
 def _attempt_vm_recovery(
     provider, server_ref: dict, host: str, os_family: str, target_label: str,
 ) -> tuple:
-    """Query VM state; apply the minimal recovery action and re-wait
-    for SSH/WinRM. Returns:
+    """Escalation ladder to recover from an SSH/WinRM timeout after a
+    snapshot revert. Returns:
         (recovered_bool, detail_suffix_str, recovery_check_row_or_None)
 
-    Action matrix:
-        status == 'stopped'     -> power_on  (VM silently died)
-        status == 'running'     -> hard_reset (VM hung or service crashed)
-        status == 'unknown'/err -> hard_reset (defensive)
-
-    After the action we do wait_for_vm_ready(180s) then one
-    wait_for_ssh(120s). Single shot — if that doesn't recover, we
-    fail hard and surface which step broke.
+    Ladder:
+        - If VM is stopped:
+            1. power_on + wait_for_vm_ready + wait_for_ssh
+            2. if still failing -> hard_reset + wait + wait_for_ssh
+            3. if still failing -> fail
+        - If VM is running (or state unknown):
+            1. hard_reset + wait + wait_for_ssh
+            2. if still failing -> fail
+          (power_on skipped — it would be a no-op.)
 
     Safe to call from except blocks — swallows hypervisor API errors,
-    never raises. Intended ONLY for failure paths tightly scoped to a
-    wait_for_ssh timeout."""
-    # --- 1. Inspect state ----------------------------------------------------
+    never raises."""
     state = "unknown"
     state_str = "status=unknown"
     try:
@@ -104,71 +136,46 @@ def _attempt_vm_recovery(
         state = vm.status
         state_str = f"status={vm.status} uptime_sec={vm.uptime_sec}"
     except Exception as e:
-        logger.warning("VM recovery: get_vm_status failed, defaulting to hard_reset: %s", e)
+        logger.warning("VM recovery: get_vm_status failed: %s", e)
         state_str = f"status=unknown (get_vm_status failed: {e})"
 
-    # --- 2. Pick action ------------------------------------------------------
-    if state == "stopped":
-        action = "power_on"
-    else:
-        action = "hard_reset"
+    action_seq = ["power_on", "hard_reset"] if state == "stopped" else ["hard_reset"]
+    attempts = []  # list of (action, ok, failure_step, error)
 
-    logger.warning(
-        "Sanity-check: VM reports %s; attempting %s", state_str, action,
+    for action in action_seq:
+        logger.warning(
+            "Sanity-check recovery: VM %s; attempting %s (step %d of %d)",
+            state_str, action, len(attempts) + 1, len(action_seq),
+        )
+        ok, failure_step, err = _try_single_recovery(
+            provider, server_ref, host, os_family, action,
+        )
+        attempts.append((action, ok, failure_step, err))
+        if ok:
+            chain = " -> ".join(a for a, _, _, _ in attempts)
+            return True, (
+                f" | VM was {state} post-revert; recovered via {chain}"
+            ), {
+                "target": target_label, "check": "connectivity_recovery", "status": "pass",
+                "detail": (
+                    f"VM was {state} post-revert; recovery succeeded via "
+                    f"{chain}; {'WinRM' if os_family == 'windows' else 'SSH'} "
+                    f"to {host} now reachable"
+                ),
+            }
+
+    # All steps failed. Build a chain description.
+    chain_detail = "; ".join(
+        f"{a} failed at {fs} ({e})" for a, _, fs, e in attempts
     )
-
-    try:
-        if action == "power_on":
-            provider.power_on(server_ref)
-        else:
-            provider.hard_reset(server_ref)
-    except Exception as e:
-        return False, f" | VM was {state_str}; {action} failed: {e}", {
-            "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {state} post-revert; {action} raised: {e}",
-        }
-
-    # --- 3. Wait for running + wait for SSH ----------------------------------
-    try:
-        ready = provider.wait_for_vm_ready(server_ref, timeout_sec=180)
-    except Exception as e:
-        return False, f" | {action} ok but wait_for_vm_ready raised: {e}", {
-            "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {state} post-revert; {action} issued but wait_for_vm_ready raised: {e}",
-        }
-    if not ready:
-        return False, (
-            f" | VM was {state}; {action} ok but wait_for_vm_ready timed out"
-        ), {
-            "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": f"VM was {state} post-revert; {action} issued but VM did not reach running in 180s",
-        }
-
-    from orchestrator.core.baseline_execution import wait_for_ssh as _wait
-    try:
-        _wait(host, os_family=os_family, timeout_sec=120)
-    except Exception as e:
-        return False, (
-            f" | VM was {state}, {action} ok, VM now running, but "
-            f"post-{action} wait_for_ssh failed: {e}"
-        ), {
-            "target": target_label, "check": "connectivity_recovery", "status": "fail",
-            "detail": (
-                f"VM was {state} post-revert; auto {action} succeeded, "
-                f"VM reached running state, but {host}:"
-                f"{'5985' if os_family == 'windows' else '22'} still "
-                f"not reachable after 120s"
-            ),
-        }
-
-    return True, (
-        f" | VM was {state} post-revert; auto-{action} and now reachable"
+    return False, (
+        f" | VM was {state} post-revert; recovery chain "
+        f"({' -> '.join(a for a, _, _, _ in attempts)}) all failed"
     ), {
-        "target": target_label, "check": "connectivity_recovery", "status": "pass",
+        "target": target_label, "check": "connectivity_recovery", "status": "fail",
         "detail": (
-            f"VM was {state} post-revert; orchestrator auto-issued "
-            f"{action} and target became reachable via "
-            f"{'WinRM' if os_family == 'windows' else 'SSH'}"
+            f"VM was {state} post-revert; recovery chain exhausted. "
+            f"{chain_detail}"
         ),
     }
 

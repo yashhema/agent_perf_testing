@@ -323,6 +323,48 @@ def do_revert(provider, server, snap):
         )
         time.sleep(30)
 
+    # Post-revert SSH/WinRM gate. Invariant: after revert, if ssh/winrm
+    # doesn't come up, try hard_reset. If that also fails, give up.
+    from orchestrator.core.baseline_execution import wait_for_ssh as _wait
+    port = 5985 if server.os_family.value == "windows" else 22
+    try:
+        _wait(server.ip_address, os_family=server.os_family.value, timeout_sec=120)
+        _ok(f"Post-revert reachability confirmed on {server.ip_address}:{port}")
+        return
+    except Exception as e:
+        _warn(f"Post-revert wait for {port} failed: {e}")
+
+    # Escalate: try hard_reset (skipping power_on — VM already confirmed
+    # running above, so power_on would be a no-op).
+    try:
+        vm = provider.get_vm_status(server.server_infra_ref)
+        _info(f"  current VM state: name={vm.name} status={vm.status} uptime_sec={vm.uptime_sec}")
+    except Exception as e:
+        _warn(f"  get_vm_status failed: {e}")
+    _info("Issuing hypervisor hard_reset as escalation...")
+    try:
+        provider.hard_reset(server.server_infra_ref)
+    except Exception as e:
+        raise CheckFailed(f"hard_reset failed: {e}")
+    try:
+        ready3 = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+    except Exception as e:
+        raise CheckFailed(f"wait_for_vm_ready after hard_reset raised: {e}")
+    if not ready3:
+        raise CheckFailed(
+            "VM did not reach running state within 300s after hard_reset."
+        )
+    _info("Sleeping 30s for WinRM listener...")
+    time.sleep(30)
+    try:
+        _wait(server.ip_address, os_family=server.os_family.value, timeout_sec=120)
+    except Exception as e:
+        raise CheckFailed(
+            f"Post-revert + hard_reset still failing on {server.ip_address}:"
+            f"{port}: {e}. Ladder exhausted — failing."
+        )
+    _ok(f"Recovered via hard_reset. {server.ip_address}:{port} now reachable.")
+
 
 def _tcp_connect(host: str, port: int, timeout_sec: int) -> Optional[str]:
     """Returns None on success, error-string on failure."""

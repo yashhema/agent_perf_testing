@@ -75,20 +75,24 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
     raise TimeoutError(f"Port {port} not reachable on {host} after {timeout_sec}s")
 
 
-def _recover_unreachable_vm(provider, server_ref: dict) -> str:
-    """Query VM state and pick the minimal recovery action.
+def _recover_unreachable_vm(
+    provider, server_ref: dict, host: str, os_family: str,
+    ssh_wait_sec: int = 120, ready_wait_sec: int = 180,
+) -> str:
+    """Escalation ladder to recover from an SSH/WinRM timeout after a
+    snapshot revert, matching the sanity-check recovery semantics.
 
-    If the hypervisor reports the VM as 'stopped', just power_on —
-    there's nothing to hard-reset, and the stop-then-start cycle
-    wastes ~10s on Proxmox/Vultr.
+    If the VM is stopped:
+        power_on + wait_for_vm_ready + wait_for_ssh
+        if still failing -> hard_reset + wait + wait_for_ssh
+    If the VM is running (or state unknown):
+        hard_reset + wait + wait_for_ssh
 
-    If the VM is running (or state unknown), fall through to
-    hard_reset — the classical "guest is hung" path.
-
-    Returns a short string describing the action taken ('power_on'
-    or 'hard_reset'), useful for logging. Re-raises provider errors
-    unchanged so the caller's existing error-handling logic sees them
-    as it did before this helper existed.
+    Returns the name of the action that finally succeeded ('power_on'
+    or 'hard_reset'). Raises TimeoutError if no action in the ladder
+    restored reachability — caller (wait_for_ssh_with_reset_retry)
+    treats that as the recovery failure that gets recorded in
+    TestRunStageRetryORM.
     """
     state = None
     try:
@@ -100,19 +104,47 @@ def _recover_unreachable_vm(provider, server_ref: dict) -> str:
         )
     except Exception as e:
         logger.warning(
-            "Recovery pre-check: get_vm_status failed, will fall back to hard_reset: %s", e,
+            "Recovery pre-check: get_vm_status failed (will try hard_reset): %s", e,
         )
 
-    if state == "stopped":
-        logger.info(
-            "VM reports stopped — issuing power_on only (no hard_reset needed)"
-        )
-        provider.power_on(server_ref)
-        return "power_on"
+    action_seq = ["power_on", "hard_reset"] if state == "stopped" else ["hard_reset"]
+    last_err = None
+    for action in action_seq:
+        logger.info("Recovery step: attempting %s", action)
+        try:
+            if action == "power_on":
+                provider.power_on(server_ref)
+            else:
+                provider.hard_reset(server_ref)
+        except Exception as e:
+            last_err = f"{action} raised: {e}"
+            logger.warning("Recovery: %s", last_err)
+            continue
 
-    logger.info("VM state=%s — issuing hard_reset", state)
-    provider.hard_reset(server_ref)
-    return "hard_reset"
+        try:
+            ready = provider.wait_for_vm_ready(server_ref, timeout_sec=ready_wait_sec)
+        except Exception as e:
+            last_err = f"{action} ok but wait_for_vm_ready raised: {e}"
+            logger.warning("Recovery: %s", last_err)
+            continue
+        if not ready:
+            last_err = f"{action} ok but VM did not reach running in {ready_wait_sec}s"
+            logger.warning("Recovery: %s", last_err)
+            continue
+
+        try:
+            wait_for_ssh(host, os_family=os_family, timeout_sec=ssh_wait_sec)
+        except TimeoutError as e:
+            last_err = f"{action} ok, VM running, but wait_for_ssh failed: {e}"
+            logger.warning("Recovery: %s", last_err)
+            continue
+
+        logger.info("Recovery succeeded via %s", action)
+        return action
+
+    raise TimeoutError(
+        f"Recovery ladder exhausted (tried {action_seq}); last error: {last_err}"
+    )
 
 
 def log_vm_status_or_ignore(provider, server_ref: dict, context: str) -> None:
@@ -200,95 +232,89 @@ def wait_for_ssh_with_reset_retry(
             f"SSH/WinRM timeout after revert on {host} "
             f"(stage={stage_name}, cycle={cycle_number}): {first_err}"
         )
-        logger.warning("Triggering VM hard reset: %s", trigger_reason)
+        logger.warning("Triggering VM recovery ladder: %s", trigger_reason)
 
-        # Attempt recovery — minimal action based on reported VM state.
-        # If state=stopped, just power_on. Otherwise hard_reset.
-        recovery_action = "hard_reset"
+        # Recovery ladder: power_on -> hard_reset (if stopped), or
+        # hard_reset only (if running/unknown). Helper does the full
+        # sequence including wait_for_vm_ready + wait_for_ssh. Raises
+        # TimeoutError only when the whole ladder exhausts.
+        reset_wait = getattr(reset_retry_cfg, "wait_sec", 180)
+        recovery_action = None
         try:
-            recovery_action = _recover_unreachable_vm(provider, server_infra_ref)
+            recovery_action = _recover_unreachable_vm(
+                provider, server_infra_ref, host, os_family,
+                ssh_wait_sec=reset_wait, ready_wait_sec=reset_wait,
+            )
             log_vm_status_or_ignore(
                 provider, server_infra_ref,
                 f"{stage_name} cycle={cycle_number} post-{recovery_action}",
             )
-        except Exception as e:
+        except TimeoutError as ladder_err:
             logger.error(
-                "VM recovery (%s) failed for server=%d: %s",
-                recovery_action, server_id, e,
+                "VM recovery ladder failed for server=%d: %s",
+                server_id, ladder_err,
             )
+            log_vm_status_or_ignore(
+                provider, server_infra_ref,
+                f"{stage_name} cycle={cycle_number} ladder-failed host={host}",
+            )
+            # Last-ditch: revert to stage entry snapshot and wait. This
+            # gives the stage one more chance from a clean slate before
+            # we bail. If this also fails, the stage fails.
+            try:
+                new_ip = restore_entry_snapshot()
+            except Exception as e:
+                logger.error("Entry-snapshot revert after ladder failed: %s", e)
+                with session_factory() as s:
+                    s.add(TestRunStageRetryORM(
+                        test_run_id=test_run_id, server_id=server_id,
+                        stage_name=stage_name, cycle_number=cycle_number,
+                        outcome="reset_ok_retry_failed",
+                        trigger_reason=trigger_reason,
+                        log_ref=f"ladder failed ({ladder_err}); entry-snapshot revert raised: {e}",
+                    ))
+                    s.commit()
+                raise first_err
+            post_host = new_ip or host
+            try:
+                wait_for_ssh(post_host, os_family=os_family, timeout_sec=reset_wait)
+            except TimeoutError as third_err:
+                logger.error(
+                    "Host %s unreachable after entry-snapshot revert post-ladder: %s",
+                    post_host, third_err,
+                )
+                log_vm_status_or_ignore(
+                    provider, server_infra_ref,
+                    f"{stage_name} cycle={cycle_number} post-revert-wait-timeout host={post_host}",
+                )
+                with session_factory() as s:
+                    s.add(TestRunStageRetryORM(
+                        test_run_id=test_run_id, server_id=server_id,
+                        stage_name=stage_name, cycle_number=cycle_number,
+                        outcome="reset_ok_retry_failed",
+                        trigger_reason=trigger_reason,
+                        log_ref=f"ladder failed ({ladder_err}); post-revert wait_for_ssh failed: {third_err}",
+                    ))
+                    s.commit()
+                raise
+            recovery_action = "entry_snapshot_revert"
+        except Exception as e:
+            # Any non-TimeoutError from the helper is a provider-layer
+            # error (get_vm_status raised with non-Exception, etc.).
+            # Record and re-raise first_err.
+            logger.error("VM recovery helper raised: %s", e)
             with session_factory() as s:
                 s.add(TestRunStageRetryORM(
                     test_run_id=test_run_id, server_id=server_id,
                     stage_name=stage_name, cycle_number=cycle_number,
                     outcome="reset_failed",
                     trigger_reason=trigger_reason,
-                    log_ref=f"{recovery_action} error: {e}",
+                    log_ref=f"recovery helper error: {e}",
                 ))
                 s.commit()
             raise first_err
 
-        # Wait for SSH/WinRM after the hard reset
-        reset_wait = getattr(reset_retry_cfg, "wait_sec", 180)
-        try:
-            wait_for_ssh(host, os_family=os_family, timeout_sec=reset_wait)
-        except TimeoutError as second_err:
-            logger.error(
-                "Host %s still unreachable after hard reset (waited %ds): %s",
-                host, reset_wait, second_err,
-            )
-            log_vm_status_or_ignore(
-                provider, server_infra_ref,
-                f"{stage_name} cycle={cycle_number} post-reset-wait-timeout host={host}",
-            )
-            with session_factory() as s:
-                s.add(TestRunStageRetryORM(
-                    test_run_id=test_run_id, server_id=server_id,
-                    stage_name=stage_name, cycle_number=cycle_number,
-                    outcome="reset_ok_retry_failed",
-                    trigger_reason=trigger_reason,
-                    log_ref=f"post-reset wait_for_ssh failed: {second_err}",
-                ))
-                s.commit()
-            raise
-
-        # Revert to stage entry snapshot and re-wait (clean slate for stage retry)
-        try:
-            new_ip = restore_entry_snapshot()
-        except Exception as e:
-            logger.error("Entry-snapshot revert after reset failed: %s", e)
-            with session_factory() as s:
-                s.add(TestRunStageRetryORM(
-                    test_run_id=test_run_id, server_id=server_id,
-                    stage_name=stage_name, cycle_number=cycle_number,
-                    outcome="reset_ok_retry_failed",
-                    trigger_reason=trigger_reason,
-                    log_ref=f"entry-snapshot revert failed: {e}",
-                ))
-                s.commit()
-            raise first_err
-
-        post_host = new_ip or host
-        try:
-            wait_for_ssh(post_host, os_family=os_family, timeout_sec=reset_wait)
-        except TimeoutError as third_err:
-            logger.error(
-                "Host %s unreachable after entry-snapshot revert post-reset: %s",
-                post_host, third_err,
-            )
-            log_vm_status_or_ignore(
-                provider, server_infra_ref,
-                f"{stage_name} cycle={cycle_number} post-revert-wait-timeout host={post_host}",
-            )
-            with session_factory() as s:
-                s.add(TestRunStageRetryORM(
-                    test_run_id=test_run_id, server_id=server_id,
-                    stage_name=stage_name, cycle_number=cycle_number,
-                    outcome="reset_ok_retry_failed",
-                    trigger_reason=trigger_reason,
-                    log_ref=f"post-revert wait_for_ssh failed: {third_err}",
-                ))
-                s.commit()
-            raise
+        post_host = host
 
         with session_factory() as s:
             s.add(TestRunStageRetryORM(
