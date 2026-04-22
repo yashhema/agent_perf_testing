@@ -162,42 +162,34 @@ def choose_windows_server(session):
     return servers[n - 1]
 
 
-def choose_snapshot(session, server):
-    """List snapshots for this server (newest first). Returns the chosen
-    SnapshotORM row or None if the user opted out."""
+def resolve_os_snapshot(session, server):
+    """Return the single OS baseline snapshot (parent_id IS NULL) for the
+    server. Fails if 0 or >1 exist — same contract as
+    verify_agent_installer.resolve_os_snapshot."""
     from orchestrator.models.orm import SnapshotORM
 
     rows = (
         session.query(SnapshotORM)
-        .filter(SnapshotORM.server_id == server.id)
-        .order_by(SnapshotORM.id.desc())
+        .filter(
+            SnapshotORM.server_id == server.id,
+            SnapshotORM.parent_id.is_(None),
+        )
         .all()
     )
     if not rows:
-        _warn(
-            f"No snapshot rows in DB for server '{server.hostname}'. "
-            f"Cannot revert. Continuing on live state."
+        raise CheckFailed(
+            f"No OS baseline snapshot (parent_id IS NULL) for server "
+            f"'{server.hostname}'. Run server-prep first to take one."
         )
-        return None
-
-    _section("Step 1b - Choose snapshot to revert to")
-    _info(
-        f"Shown newest-first. Pick the snapshot you want to test WinRM "
-        f"against — typically the one your baseline test reverts to."
-    )
-    for i, s in enumerate(rows, start=1):
-        kind = "root" if s.parent_id is None else f"child of #{s.parent_id}"
-        archived = " [archived]" if getattr(s, "is_archived", False) else ""
-        _emit(
-            f"  {i}. #{s.id}  name={s.name!r}  {kind}{archived}  "
-            f"provider_ref={s.provider_ref}"
+    if len(rows) > 1:
+        raise CheckFailed(
+            f"Server '{server.hostname}' has {len(rows)} root snapshots "
+            f"(ids={[r.id for r in rows]}); expected exactly 1."
         )
-    _emit(f"  0. (cancel — run on live state without reverting)")
-    n = _ask_int(f"  Select (0-{len(rows)}): ", 0, len(rows))
-    if n == 0:
-        _info("User cancelled revert. Running on live state.")
-        return None
-    return rows[n - 1]
+    snap = rows[0]
+    _section("Step 1b - OS baseline snapshot resolved")
+    _ok(f"Will revert to #{snap.id} name={snap.name!r}  provider_ref={snap.provider_ref}")
+    return snap
 
 
 def do_revert(session, credentials, server, snap):
@@ -491,17 +483,16 @@ def main():
 
         _info(f"Target: {server.hostname} ({server.ip_address})")
 
-        _section("Step 1a - Revert before testing?")
+        _section("Step 1a - Revert to OS snapshot before testing?")
         _emit(
-            "  If YES, you'll pick a snapshot and the VM will be reverted "
-            "before WinRM probes run. Use this to confirm the snapshot "
-            "itself has healthy WinRM config. Answer NO to test the live "
-            "VM state as-is."
+            "  If YES, the VM will be reverted to its OS baseline "
+            "(parent_id IS NULL) before WinRM probes run. Use this to "
+            "confirm the baked-in snapshot has healthy WinRM config. "
+            "Answer NO to test the live VM state as-is."
         )
-        if _ask_yes_no("Revert to a snapshot first?", default_yes=False):
-            snap = choose_snapshot(session, server)
-            if snap is not None:
-                do_revert(session, credentials, server, snap)
+        if _ask_yes_no("Revert to OS snapshot first?", default_yes=False):
+            snap = resolve_os_snapshot(session, server)
+            do_revert(session, credentials, server, snap)
         else:
             _info("Skipping revert. Testing current live state.")
 
