@@ -65,6 +65,100 @@ from orchestrator.services.stats_parser import StatsParser
 logger = logging.getLogger(__name__)
 
 
+def _vm_state_suffix(provider, server_ref: dict) -> str:
+    """Return a human-readable suffix describing the VM's power state.
+    Safe to call from except blocks — swallows hypervisor API errors.
+    Used to enrich sanity-check failure detail so the UI shows power
+    state, not just 'port not reachable'."""
+    try:
+        vm = provider.get_vm_status(server_ref)
+        return f" | hypervisor reports VM name={vm.name} status={vm.status} uptime_sec={vm.uptime_sec}"
+    except Exception as e:
+        return f" | get_vm_status failed: {e}"
+
+
+def _attempt_power_on_recovery(
+    provider, server_ref: dict, host: str, os_family: str, target_label: str,
+) -> tuple:
+    """Query VM state; if not running, attempt power_on + wait_for_vm_ready
+    + one retry of wait_for_ssh. Returns:
+        (recovered_bool, detail_suffix_str, recovery_check_row_or_None)
+
+    Safe to call from except blocks — swallows hypervisor API errors,
+    never raises. Intended ONLY for failure paths tightly scoped to a
+    wait_for_ssh timeout (not for generic exceptions in a wider try
+    block — for those use _vm_state_suffix instead)."""
+    try:
+        vm = provider.get_vm_status(server_ref)
+    except Exception as e:
+        return False, f" | get_vm_status failed: {e}", None
+
+    state_str = f"status={vm.status} uptime_sec={vm.uptime_sec}"
+
+    if vm.status == "running":
+        return False, (
+            f" | hypervisor reports VM {state_str} — VM is running but "
+            f"5985/22 still closed (WinRM/SSH service down, firewall, or "
+            f"guest still booting)"
+        ), None
+
+    logger.warning(
+        "Sanity-check: VM %s reports %s; attempting power_on",
+        vm.name, state_str,
+    )
+    try:
+        provider.power_on(server_ref)
+    except Exception as e:
+        return False, f" | hypervisor reports VM {state_str}; power_on failed: {e}", {
+            "target": target_label, "check": "connectivity_recovery", "status": "fail",
+            "detail": f"VM was {vm.status} post-revert; power_on raised: {e}",
+        }
+
+    try:
+        ready = provider.wait_for_vm_ready(server_ref, timeout_sec=180)
+    except Exception as e:
+        return False, f" | wait_for_vm_ready raised: {e}", {
+            "target": target_label, "check": "connectivity_recovery", "status": "fail",
+            "detail": f"VM was {vm.status} post-revert; power_on ok but wait_for_vm_ready raised: {e}",
+        }
+    if not ready:
+        return False, (
+            f" | VM was {vm.status}; power_on ok but wait_for_vm_ready "
+            f"timed out"
+        ), {
+            "target": target_label, "check": "connectivity_recovery", "status": "fail",
+            "detail": f"VM was {vm.status} post-revert; power_on issued but VM did not reach running in 180s",
+        }
+
+    from orchestrator.core.baseline_execution import wait_for_ssh as _wait
+    try:
+        _wait(host, os_family=os_family, timeout_sec=120)
+    except Exception as e:
+        return False, (
+            f" | VM was {vm.status}, power_on ok, VM now running, but "
+            f"post-power-on wait_for_ssh failed: {e}"
+        ), {
+            "target": target_label, "check": "connectivity_recovery", "status": "fail",
+            "detail": (
+                f"VM was {vm.status} post-revert; auto power_on succeeded, "
+                f"VM reached running state, but {host}:"
+                f"{'5985' if os_family == 'windows' else '22'} still "
+                f"not reachable after 120s"
+            ),
+        }
+
+    return True, (
+        f" | VM was {vm.status} post-revert; auto-powered on and now reachable"
+    ), {
+        "target": target_label, "check": "connectivity_recovery", "status": "pass",
+        "detail": (
+            f"VM was {vm.status} post-revert; orchestrator auto-issued "
+            f"power_on and target became reachable via "
+            f"{'WinRM' if os_family == 'windows' else 'SSH'}"
+        ),
+    }
+
+
 class BaselineOrchestrator:
     """Orchestrates baseline-compare test runs with multi-target support.
 
@@ -552,8 +646,9 @@ class BaselineOrchestrator:
                             provider, loadgen.server_infra_ref,
                             f"sanity-check loadgen revert failed host={loadgen.ip_address}",
                         )
+                        state_suffix = _vm_state_suffix(provider, loadgen.server_infra_ref)
                         checks.append({"target": lg_label, "check": "clean_snapshot_revert", "status": "fail",
-                                       "detail": str(e)})
+                                       "detail": f"{e}{state_suffix}"})
                         continue
                 else:
                     checks.append({"target": lg_label, "check": "clean_snapshot_revert", "status": "warn",
@@ -637,19 +732,35 @@ class BaselineOrchestrator:
                 checks.append({"target": target_label, "check": "snapshot_revert", "status": "fail", "detail": f"Revert failed: {e}"})
                 continue
 
-            # 5c. Wait for SSH/WinRM after revert
+            # 5c. Wait for SSH/WinRM after revert. On failure, query VM
+            # power state and include it in the UI detail. If the VM is
+            # stopped, auto-issue power_on once and retry — fixes the
+            # common case where a revert leaves the VM powered off.
             try:
                 actual_ip = server.ip_address
                 wait_for_ssh(actual_ip, os_family=server.os_family.value, timeout_sec=120)
                 checks.append({"target": target_label, "check": "connectivity", "status": "pass", "detail": f"{'WinRM' if server.os_family.value == 'windows' else 'SSH'} to {actual_ip} OK after revert"})
             except Exception as e:
-                all_passed = False
                 log_vm_status_or_ignore(
                     provider, server.server_infra_ref,
                     f"sanity-check target connectivity failed host={actual_ip}",
                 )
-                checks.append({"target": target_label, "check": "connectivity", "status": "fail", "detail": f"Not reachable after revert: {e}"})
-                continue
+                recovered, detail_suffix, recovery_row = _attempt_power_on_recovery(
+                    provider, server.server_infra_ref, actual_ip,
+                    server.os_family.value, target_label,
+                )
+                if recovered:
+                    checks.append({"target": target_label, "check": "connectivity", "status": "pass",
+                                   "detail": f"{'WinRM' if server.os_family.value == 'windows' else 'SSH'} to {actual_ip} OK after revert (via auto-recovery){detail_suffix}"})
+                    if recovery_row:
+                        checks.append(recovery_row)
+                else:
+                    all_passed = False
+                    checks.append({"target": target_label, "check": "connectivity", "status": "fail",
+                                   "detail": f"Not reachable after revert: {e}{detail_suffix}"})
+                    if recovery_row:
+                        checks.append(recovery_row)
+                    continue
 
             # 5d. Dirty snapshot check (on the REVERTED snapshot state)
             try:
