@@ -207,11 +207,14 @@ def wait_for_ssh_with_reset_retry(
             f"{stage_name} cycle={cycle_number} initial-wait-timeout host={host}",
         )
         if not getattr(reset_retry_cfg, "enabled", True):
-            logger.warning(
-                "Reset retry disabled; failing on SSH/WinRM timeout for %s (%s, cycle %d)",
-                host, stage_name, cycle_number,
+            msg = (
+                f"SSH/WinRM unreachable on {host} ({os_family}) after "
+                f"initial wait: {first_err}. Recovery disabled in config "
+                f"(reset_retry.enabled=false) — no power_on/hard_reset "
+                f"attempted. Stage failed."
             )
-            raise
+            logger.warning(msg)
+            raise TimeoutError(msg) from first_err
 
         # Cap check
         with session_factory() as s:
@@ -222,11 +225,16 @@ def wait_for_ssh_with_reset_retry(
                 TestRunStageRetryORM.cycle_number == cycle_number,
             ).count()
         if prior >= getattr(reset_retry_cfg, "max_per_stage_scope", 1):
-            logger.error(
-                "Reset retry exhausted for server=%d stage=%s cycle=%d",
-                server_id, stage_name, cycle_number,
+            msg = (
+                f"SSH/WinRM unreachable on {host} ({os_family}) after "
+                f"initial wait: {first_err}. Recovery retry cap exhausted "
+                f"(prior={prior}, max_per_stage_scope="
+                f"{getattr(reset_retry_cfg, 'max_per_stage_scope', 1)}) — "
+                f"not attempting power_on/hard_reset again in this stage/"
+                f"cycle. Stage failed."
             )
-            raise
+            logger.error(msg)
+            raise TimeoutError(msg) from first_err
 
         trigger_reason = (
             f"SSH/WinRM timeout after revert on {host} "
@@ -264,7 +272,13 @@ def wait_for_ssh_with_reset_retry(
             try:
                 new_ip = restore_entry_snapshot()
             except Exception as e:
-                logger.error("Entry-snapshot revert after ladder failed: %s", e)
+                full_msg = (
+                    f"SSH/WinRM unreachable on {host} ({os_family}) and "
+                    f"recovery failed. Initial wait: {first_err}. Recovery "
+                    f"ladder tried and failed: {ladder_err}. Last-ditch "
+                    f"entry-snapshot revert raised: {e}. Stage failed."
+                )
+                logger.error(full_msg)
                 with session_factory() as s:
                     s.add(TestRunStageRetryORM(
                         test_run_id=test_run_id, server_id=server_id,
@@ -274,15 +288,19 @@ def wait_for_ssh_with_reset_retry(
                         log_ref=f"ladder failed ({ladder_err}); entry-snapshot revert raised: {e}",
                     ))
                     s.commit()
-                raise first_err
+                raise TimeoutError(full_msg) from first_err
             post_host = new_ip or host
             try:
                 wait_for_ssh(post_host, os_family=os_family, timeout_sec=reset_wait)
             except TimeoutError as third_err:
-                logger.error(
-                    "Host %s unreachable after entry-snapshot revert post-ladder: %s",
-                    post_host, third_err,
+                full_msg = (
+                    f"SSH/WinRM unreachable on {post_host} ({os_family}) and "
+                    f"recovery failed. Initial wait: {first_err}. Recovery "
+                    f"ladder tried and failed: {ladder_err}. Last-ditch "
+                    f"entry-snapshot revert succeeded but post-revert "
+                    f"wait_for_ssh also timed out: {third_err}. Stage failed."
                 )
+                logger.error(full_msg)
                 log_vm_status_or_ignore(
                     provider, server_infra_ref,
                     f"{stage_name} cycle={cycle_number} post-revert-wait-timeout host={post_host}",
@@ -296,13 +314,18 @@ def wait_for_ssh_with_reset_retry(
                         log_ref=f"ladder failed ({ladder_err}); post-revert wait_for_ssh failed: {third_err}",
                     ))
                     s.commit()
-                raise
+                raise TimeoutError(full_msg) from third_err
             recovery_action = "entry_snapshot_revert"
         except Exception as e:
             # Any non-TimeoutError from the helper is a provider-layer
             # error (get_vm_status raised with non-Exception, etc.).
-            # Record and re-raise first_err.
-            logger.error("VM recovery helper raised: %s", e)
+            # Record and re-raise with context.
+            full_msg = (
+                f"SSH/WinRM unreachable on {host} ({os_family}). Initial "
+                f"wait: {first_err}. Recovery helper raised provider-layer "
+                f"error: {e}. Stage failed."
+            )
+            logger.error(full_msg)
             with session_factory() as s:
                 s.add(TestRunStageRetryORM(
                     test_run_id=test_run_id, server_id=server_id,
@@ -312,7 +335,7 @@ def wait_for_ssh_with_reset_retry(
                     log_ref=f"recovery helper error: {e}",
                 ))
                 s.commit()
-            raise first_err
+            raise TimeoutError(full_msg) from first_err
 
         post_host = host
 
