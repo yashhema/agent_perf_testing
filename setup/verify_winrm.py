@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -112,6 +113,19 @@ def _ask_int(prompt: str, low: int, high: int) -> int:
         return n
 
 
+def _ask_yes_no(prompt: str, default_yes: bool = False) -> bool:
+    suffix = "[Y/n]" if default_yes else "[y/N]"
+    while True:
+        raw = input(f"{prompt} {suffix} ").strip().lower()
+        if not raw:
+            return default_yes
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("  please answer yes or no")
+
+
 class CheckFailed(Exception):
     """Stops the script on first problem with a clear message."""
 
@@ -146,6 +160,101 @@ def choose_windows_server(session):
         )
     n = _ask_int(f"  Select (1-{len(servers)}): ", 1, len(servers))
     return servers[n - 1]
+
+
+def choose_snapshot(session, server):
+    """List snapshots for this server (newest first). Returns the chosen
+    SnapshotORM row or None if the user opted out."""
+    from orchestrator.models.orm import SnapshotORM
+
+    rows = (
+        session.query(SnapshotORM)
+        .filter(SnapshotORM.server_id == server.id)
+        .order_by(SnapshotORM.id.desc())
+        .all()
+    )
+    if not rows:
+        _warn(
+            f"No snapshot rows in DB for server '{server.hostname}'. "
+            f"Cannot revert. Continuing on live state."
+        )
+        return None
+
+    _section("Step 1b - Choose snapshot to revert to")
+    _info(
+        f"Shown newest-first. Pick the snapshot you want to test WinRM "
+        f"against — typically the one your baseline test reverts to."
+    )
+    for i, s in enumerate(rows, start=1):
+        kind = "root" if s.parent_id is None else f"child of #{s.parent_id}"
+        archived = " [archived]" if getattr(s, "is_archived", False) else ""
+        _emit(
+            f"  {i}. #{s.id}  name={s.name!r}  {kind}{archived}  "
+            f"provider_ref={s.provider_ref}"
+        )
+    _emit(f"  0. (cancel — run on live state without reverting)")
+    n = _ask_int(f"  Select (0-{len(rows)}): ", 0, len(rows))
+    if n == 0:
+        _info("User cancelled revert. Running on live state.")
+        return None
+    return rows[n - 1]
+
+
+def do_revert(session, credentials, server, snap):
+    """Revert the VM to the chosen snapshot via its hypervisor provider.
+    Updates server.ip_address in-session (not committed) if Vultr returns
+    a new IP — this is a read-only diagnostic tool, we don't want to
+    mutate the DB."""
+    from orchestrator.core.baseline_execution import wait_for_ssh
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+    from orchestrator.models.orm import LabORM
+
+    _section(f"Step 1c - Revert to snapshot #{snap.id} ({snap.name!r})")
+    lab = session.get(LabORM, server.lab_id)
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url,
+        port=lab.hypervisor_manager_port,
+        credential=hyp_cred,
+    )
+
+    _info(
+        f"Calling {lab.hypervisor_type.value}.restore_snapshot on "
+        f"{server.hostname} (provider_ref={snap.provider_ref!r})"
+    )
+    try:
+        new_ip = provider.restore_snapshot(server.server_infra_ref, snap.provider_ref)
+    except Exception as e:
+        raise CheckFailed(
+            f"restore_snapshot raised: {e}. Cannot test WinRM against "
+            f"the reverted state."
+        )
+
+    try:
+        ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+    except Exception as e:
+        raise CheckFailed(f"wait_for_vm_ready raised: {e}")
+    if not ready:
+        raise CheckFailed(
+            "VM did not reach running state within 300s after revert. "
+            "Check hypervisor UI."
+        )
+
+    if new_ip and new_ip != server.ip_address:
+        _warn(
+            f"Hypervisor returned new IP {new_ip!r} "
+            f"(was {server.ip_address!r}). Using {new_ip!r} for WinRM "
+            f"probes. DB not updated — this is a diagnostic run."
+        )
+        server.ip_address = new_ip  # in-memory only, session NOT committed
+
+    _ok(f"Revert complete. VM is running at {server.ip_address}")
+    _info(
+        "Giving guest 30s to finish early-boot services "
+        "(WinRM listener binds late on fresh boot)."
+    )
+    time.sleep(30)
 
 
 def probe_tcp(host: str, port: int = 5985, timeout_sec: int = 5) -> None:
@@ -381,6 +490,20 @@ def main():
         server = choose_windows_server(session)
 
         _info(f"Target: {server.hostname} ({server.ip_address})")
+
+        _section("Step 1a - Revert before testing?")
+        _emit(
+            "  If YES, you'll pick a snapshot and the VM will be reverted "
+            "before WinRM probes run. Use this to confirm the snapshot "
+            "itself has healthy WinRM config. Answer NO to test the live "
+            "VM state as-is."
+        )
+        if _ask_yes_no("Revert to a snapshot first?", default_yes=False):
+            snap = choose_snapshot(session, server)
+            if snap is not None:
+                do_revert(session, credentials, server, snap)
+        else:
+            _info("Skipping revert. Testing current live state.")
 
         probe_tcp(server.ip_address)
 
