@@ -239,9 +239,12 @@ def _server_detection_os_string(server) -> str:
     return f"{vendor} {fam}".strip().lower()
 
 
-def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str, str, int, int]]:
+def derive_patterns_and_dirs(session, server, agent_set_ids: List[int]):
     """Walk agent_sets -> agents -> detection rules matching server OS.
-    Returns list of (service_regex, agent_name, agent_id, rule_id)."""
+    Returns two lists:
+        patterns:    list of (service_regex, agent_name, agent_id, rule_id)
+        directories: list of (directory_path, agent_name, agent_id, rule_id)
+    Both come from the SAME matching rules so they can't drift."""
     from orchestrator.models.orm import (
         AgentDetectionRuleORM, AgentORM, SubgroupAgentORM,
     )
@@ -249,7 +252,6 @@ def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str
     os_str = _server_detection_os_string(server)
     _info(f"Matching detection rule os_regex against: {os_str!r}")
 
-    # Gather all agents in the selected sets (deduplicated).
     rows = (
         session.query(SubgroupAgentORM)
         .filter(SubgroupAgentORM.subgroup_def_id.in_(agent_set_ids))
@@ -263,8 +265,9 @@ def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str
 
     agents = session.query(AgentORM).filter(AgentORM.id.in_(agent_ids)).all()
     patterns: List[Tuple[str, str, int, int]] = []
+    directories: List[Tuple[str, str, int, int]] = []
 
-    _section("Step 3 - Derive patterns")
+    _section("Step 3 - Derive patterns and monitored directories")
     for agent in agents:
         rules = (
             session.query(AgentDetectionRuleORM)
@@ -287,10 +290,14 @@ def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str
             if hit:
                 matched += 1
                 patterns.append((rule.service_regex, agent.name, agent.id, rule.id))
+                dirs_list = rule.monitored_directories or []
+                for d in dirs_list:
+                    directories.append((d, agent.name, agent.id, rule.id))
+                dirs_str = f", dirs={dirs_list}" if dirs_list else " (no monitored dirs — syscall-hooking agent)"
                 _emit(
                     f"    + agent={agent.name!r} rule#{rule.id} "
                     f"os_regex={rule.os_regex!r} matches -> "
-                    f"service_regex={rule.service_regex!r}"
+                    f"service_regex={rule.service_regex!r}{dirs_str}"
                 )
         if matched == 0:
             _warn(
@@ -303,7 +310,17 @@ def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str
             f"No detection rules matched server OS {os_str!r} across "
             f"agent_set(s) {agent_set_ids}. No patterns to verify."
         )
-    _ok(f"Derived {len(patterns)} pattern(s) from {len(agents)} agent(s)")
+    _ok(
+        f"Derived {len(patterns)} pattern(s) and {len(directories)} "
+        f"directory entry(ies) from {len(agents)} agent(s)"
+    )
+    return patterns, directories
+
+
+def derive_patterns(session, server, agent_set_ids: List[int]) -> List[Tuple[str, str, int, int]]:
+    """Legacy shim — returns patterns only. New callers should use
+    derive_patterns_and_dirs."""
+    patterns, _ = derive_patterns_and_dirs(session, server, agent_set_ids)
     return patterns
 
 
@@ -430,6 +447,107 @@ def validate_patterns_compile(patterns: List[Tuple[str, str, int, int]]) -> List
     return compiled
 
 
+def verify_monitored_directories(
+    credentials, server,
+    directories: List[Tuple[str, str, int, int]],
+) -> None:
+    """For each derived monitored directory, verify it exists on the
+    target and is writable. Fail hard on any missing/non-writable dir
+    — the emulator would otherwise skip file-workload writes silently
+    and the agent would capture zero file-event data."""
+    from orchestrator.infra.remote_executor import create_executor
+    _section("Step 7c - Verify monitored directories on target")
+    if not directories:
+        _info(
+            "No monitored directories derived — the selected agents "
+            "don't watch files on this OS (all are syscall-hooking or "
+            "similar). Skipping directory check."
+        )
+        return
+
+    # Unique paths; preserve owning agent for diagnostic messages.
+    seen = {}
+    for d, agent_name, agent_id, rule_id in directories:
+        if d not in seen:
+            seen[d] = (agent_name, agent_id, rule_id)
+
+    os_family = server.os_family.value
+    cred = credentials.get_server_credential(server.id, os_family)
+    if not cred:
+        raise CheckFailed(f"No credentials for server {server.hostname}")
+    executor = create_executor(
+        os_family=os_family, host=server.ip_address,
+        username=cred.username, password=cred.password,
+    )
+
+    dead = []
+    try:
+        for path, (agent_name, agent_id, rule_id) in seen.items():
+            if os_family == "windows":
+                probe_file = f"{path.rstrip(chr(92)).rstrip('/')}\\_verify_probe.tmp"
+                cmd = (
+                    'powershell -Command "'
+                    f"if (-not (Test-Path -LiteralPath '{path}' -PathType Container)) "
+                    f"{{ Write-Host 'MISSING'; exit }}; "
+                    f"try {{ New-Item -Path '{probe_file}' -ItemType File -Force "
+                    f"-ErrorAction Stop | Out-Null; "
+                    f"Remove-Item -Path '{probe_file}' -Force -ErrorAction SilentlyContinue; "
+                    f"Write-Host 'OK' }} catch {{ Write-Host ('NOT_WRITABLE: ' + $_.Exception.Message) }}"
+                    '"'
+                )
+            else:
+                probe_file = f"{path.rstrip('/')}/_verify_probe.tmp"
+                cmd = (
+                    f"[ -d '{path}' ] || {{ echo MISSING; exit; }}; "
+                    f"touch '{probe_file}' 2>/dev/null && "
+                    f"rm -f '{probe_file}' && echo OK || echo NOT_WRITABLE"
+                )
+            try:
+                result = executor.execute(cmd, timeout_sec=20)
+                out = (result.stdout or "").strip().splitlines()
+                verdict = out[-1].strip() if out else ""
+            except Exception as e:
+                verdict = f"EXEC_ERROR: {e}"
+
+            label = f"agent={agent_name!r} (rule#{rule_id})"
+            if verdict == "OK":
+                _ok(f"{path!r}  {label}  -> exists + writable")
+            elif verdict == "MISSING":
+                _fail(
+                    f"{path!r}  {label}  -> directory does NOT exist",
+                    hint=(
+                        "Either the agent isn't installed on this snapshot, "
+                        "or monitored_directories has a typo. Emulator will "
+                        "silently skip writes for this path."
+                    ),
+                )
+                dead.append(path)
+            elif verdict.startswith("NOT_WRITABLE"):
+                _fail(
+                    f"{path!r}  {label}  -> exists but NOT writable ({verdict})",
+                    hint=(
+                        "Emulator needs write perms to create the file-"
+                        "workload payload. Check owner/group + mode on "
+                        "this dir."
+                    ),
+                )
+                dead.append(path)
+            else:
+                _fail(f"{path!r}  {label}  -> unknown verdict {verdict!r}")
+                dead.append(path)
+    finally:
+        try: executor.close()
+        except Exception: pass
+
+    if dead:
+        raise CheckFailed(
+            f"{len(dead)} monitored director(ies) missing or not writable. "
+            f"Emulator will skip writes to those paths, and the agent will "
+            f"record zero file events from them."
+        )
+    _ok(f"All {len(seen)} monitored director(ies) exist and are writable.")
+
+
 def enumerate_processes(credentials, server) -> List[str]:
     """Return list of process names from the target (psutil-equivalent
     short names, matching what the emulator sees)."""
@@ -544,7 +662,9 @@ def main():
         source_label, agent_set_ids = choose_pattern_source(session, server)
         _info(f"Pattern source: {source_label}")
 
-        patterns = derive_patterns(session, server, agent_set_ids)
+        patterns, directories = derive_patterns_and_dirs(
+            session, server, agent_set_ids,
+        )
         compare_against_server_column(
             server, [p for p, _, _, _ in patterns],
         )
@@ -570,11 +690,19 @@ def main():
         process_names = enumerate_processes(credentials, server)
         live_match_patterns(compiled, process_names)
 
+        verify_monitored_directories(credentials, server, directories)
+
         _section("RESULT")
         _ok(
             f"All {len(compiled)} pattern(s) compile AND match at least one "
-            f"running process. Emulator will capture agent stats correctly."
+            f"running process."
         )
+        if directories:
+            _ok(
+                f"All {len({d[0] for d in directories})} monitored "
+                f"director(ies) exist and are writable."
+            )
+        _info("Emulator will capture agent stats AND write file-workload correctly.")
         return 0
 
     except CheckFailed as e:
