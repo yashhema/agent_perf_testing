@@ -311,7 +311,12 @@ def wait_for_ssh_with_reset_retry(
             logger.warning(msg)
             raise TimeoutError(msg) from first_err
 
-        # Cap check
+        # Count prior retry rows for audit/logging only. No cap — every
+        # revert + SSH check pair is entitled to its own ladder run. The
+        # ladder itself is internally bounded (at most power_on then
+        # hard_reset), so there's no infinite-loop risk. The old cap was
+        # making user retries (where the test_run_id/cycle repeat) skip
+        # recovery entirely, which defeats the purpose.
         with session_factory() as s:
             prior = s.query(TestRunStageRetryORM).filter(
                 TestRunStageRetryORM.test_run_id == test_run_id,
@@ -319,17 +324,13 @@ def wait_for_ssh_with_reset_retry(
                 TestRunStageRetryORM.stage_name == stage_name,
                 TestRunStageRetryORM.cycle_number == cycle_number,
             ).count()
-        if prior >= getattr(reset_retry_cfg, "max_per_stage_scope", 1):
-            msg = (
-                f"SSH/WinRM unreachable on {host} ({os_family}) after "
-                f"initial wait: {first_err}. Recovery retry cap exhausted "
-                f"(prior={prior}, max_per_stage_scope="
-                f"{getattr(reset_retry_cfg, 'max_per_stage_scope', 1)}) — "
-                f"not attempting power_on/hard_reset again in this stage/"
-                f"cycle. Stage failed."
+        if prior > 0:
+            logger.info(
+                "Recovery audit: %d prior retry row(s) exist for "
+                "(test_run=%d, server=%d, stage=%s, cycle=%d). "
+                "Proceeding with ladder anyway (no cap).",
+                prior, test_run_id, server_id, stage_name, cycle_number,
             )
-            logger.error(msg)
-            raise TimeoutError(msg) from first_err
 
         trigger_reason = (
             f"SSH/WinRM timeout after revert on {host} "
