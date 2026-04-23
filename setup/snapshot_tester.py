@@ -9,22 +9,25 @@ preserve, then later delete or revert to any of them by name. Only
 snapshots whose name starts with 'test_' are ever touched by delete or
 revert — production baselines are off-limits.
 
-Modes (top-level menu):
-  1. Create — prompt runname + server + agent_set(s). For each agent_set
-     verify ALL agents' services are running on the live VM (using
-     service_regex from AgentDetectionRuleORM matching server OS), then
-     create one snapshot per selected agent_set with the conventional
-     name.
-  2. Delete — list every test_ snapshot across every server, multi-
-     select, confirm, delete.
-  3. Revert — list test_ snapshots, multi-select (one per server at
-     most), revert each. User logs in afterwards to verify state.
+Modes (pass as first arg OR pick from prompt):
+  create  — prompt runname + server + agent_set(s). For each agent_set
+            verify ALL agents' services are running on the live VM (using
+            service_regex from AgentDetectionRuleORM matching server OS),
+            then create one snapshot per selected agent_set with the
+            conventional name.
+  delete  — list every test_ snapshot across every server, multi-select,
+            confirm, delete.
+  revert  — list test_ snapshots, multi-select (one per server at most),
+            revert each. User logs in afterwards to verify state.
 
 No DB writes from this script except the snapshot rows that the
 SnapshotManager.take_snapshot helper writes when creating.
 
 Usage:
-    python snapshot_tester.py
+    python snapshot_tester.py                # menu prompt
+    python snapshot_tester.py create         # jump straight to create
+    python snapshot_tester.py delete         # jump straight to delete
+    python snapshot_tester.py revert         # jump straight to revert
 """
 
 from __future__ import annotations
@@ -617,17 +620,40 @@ def main():
     _info(f"Transcript: {run_root / 'transcript.log'}")
 
     try:
-        _section("Top-level mode")
-        _emit("  1. Create test snapshot(s)  (verify services running, then snapshot)")
-        _emit("  2. Delete test snapshot(s)  (any whose name starts with 'test_')")
-        _emit("  3. Revert to test snapshot(s)  (multi-select, one per server)")
-        mode = _ask_int("  Select (1-3): ", 1, 3)
+        # Mode can come from the first CLI arg (create/delete/revert) or
+        # from an interactive prompt when no arg is given.
+        mode_from_arg = None
+        if len(sys.argv) > 1:
+            arg = sys.argv[1].strip().lower()
+            aliases = {
+                "create": "create", "c": "create", "new": "create", "1": "create",
+                "delete": "delete", "d": "delete", "del": "delete", "rm": "delete", "2": "delete",
+                "revert": "revert", "r": "revert", "restore": "revert", "3": "revert",
+            }
+            mode_from_arg = aliases.get(arg)
+            if mode_from_arg is None:
+                _fail(
+                    f"Unknown mode {sys.argv[1]!r}. "
+                    f"Use one of: create, delete, revert (or omit for menu)."
+                )
+                return 2
+            _info(f"Mode from CLI arg: {mode_from_arg}")
 
-        if mode == 1:
+        if mode_from_arg is None:
+            _section("Top-level mode")
+            _emit("  1. Create test snapshot(s)  (verify services running, then snapshot)")
+            _emit("  2. Delete test snapshot(s)  (any whose name starts with 'test_')")
+            _emit("  3. Revert to test snapshot(s)  (multi-select, one per server)")
+            n = _ask_int("  Select (1-3): ", 1, 3)
+            mode = {1: "create", 2: "delete", 3: "revert"}[n]
+        else:
+            mode = mode_from_arg
+
+        if mode == "create":
             mode_create(session, credentials)
-        elif mode == 2:
+        elif mode == "delete":
             mode_delete(session, credentials)
-        elif mode == 3:
+        elif mode == "revert":
             mode_revert(session, credentials)
         return 0
 
