@@ -148,6 +148,15 @@
           <textarea class="form-control" id="det-version-cmd" rows="2" placeholder="e.g. sudo /opt/CrowdStrike/falconctl -g --version"></textarea>
           <small class="text-muted">SSH command to get the installed agent version.</small>
         </div>
+        <div class="mb-3">
+          <label class="form-label">Monitored Directories</label>
+          <textarea class="form-control" id="det-monitored-dirs" rows="3" placeholder="/var/cte/data&#10;/var/cte/archive"></textarea>
+          <small class="text-muted">
+            One directory per line. For file-watching agents (CTE, PKWare, etc.) — the emulator
+            will write file-workload output into these paths so the agent has work to do. Leave
+            empty for syscall-hooking agents (CrowdStrike, etc.).
+          </small>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -313,6 +322,9 @@ async function loadDetectionRules() {
               <small>
                 <strong>Service:</strong> <code>${escHtml(r.service_regex)}</code>
                 ${r.version_cmd ? `<br><strong>Version cmd:</strong> <code>${escHtml(r.version_cmd)}</code>` : ''}
+                ${(r.monitored_directories && r.monitored_directories.length > 0)
+                    ? `<br><strong>Monitored dirs:</strong> ${r.monitored_directories.map(d => `<code>${escHtml(d)}</code>`).join(', ')}`
+                    : ''}
               </small>
             </div>
             <button class="btn btn-sm btn-outline-danger" onclick="deleteDetectionRule(${r.id})" title="Delete"><i class="bi bi-trash"></i></button>
@@ -329,6 +341,7 @@ function showAddDetectionRule() {
   document.getElementById('det-cmd-type').value = 'bash';
   document.getElementById('det-service-regex').value = '';
   document.getElementById('det-version-cmd').value = '';
+  document.getElementById('det-monitored-dirs').value = '';
   new bootstrap.Modal(document.getElementById('detection-modal')).show();
 }
 
@@ -337,12 +350,16 @@ async function saveDetectionRule() {
   const serviceRegex = document.getElementById('det-service-regex').value.trim();
   if (!osRegex || !serviceRegex) { showToast('OS Regex and Service Regex are required', 'warning'); return; }
 
+  const dirsRaw = document.getElementById('det-monitored-dirs').value;
+  const monitoredDirs = dirsRaw.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+
   try {
     await API.post('/api/admin/agents/' + selectedAgentId + '/detection-rules', {
       os_regex: osRegex,
       cmd_type: document.getElementById('det-cmd-type').value,
       service_regex: serviceRegex,
       version_cmd: document.getElementById('det-version-cmd').value.trim() || null,
+      monitored_directories: monitoredDirs.length > 0 ? monitoredDirs : null,
     });
     showToast('Detection rule added');
     bootstrap.Modal.getInstance(document.getElementById('detection-modal')).hide();
