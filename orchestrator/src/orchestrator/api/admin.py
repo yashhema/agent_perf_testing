@@ -1817,6 +1817,7 @@ def create_detection_rule(agent_id: int, data: AgentDetectionRuleCreate, session
         cmd_type=data.cmd_type,
         service_regex=data.service_regex,
         version_cmd=data.version_cmd,
+        monitored_directories=data.monitored_directories,
     )
     session.add(rule)
     session.commit()

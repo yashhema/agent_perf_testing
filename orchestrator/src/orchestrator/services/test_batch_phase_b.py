@@ -21,6 +21,7 @@ from orchestrator.models.orm import (
     BaselineTestRunLoadProfileORM,
     BaselineTestRunORM,
     BaselineTestRunTargetORM,
+    ServerORM,
     SubgroupDefinitionORM,
     TestBatchChildRunORM,
     TestBatchORM,
@@ -120,6 +121,19 @@ def run_phase_b(session: Session, batch_id: int) -> None:
                 )
 
             parent_tgt = parent_target_map[server_id]
+            # Derive patterns + directories from THIS child's specific
+            # agent_set (not the whole batch). Each child tests one
+            # agent_set combination, so the emulator config should match
+            # that set's agents — not the union of all sets in the batch.
+            # Parent's values pass through as fallback (explicit override).
+            from orchestrator.services.agent_set_config import resolve_target_config
+            server_orm = session.get(ServerORM, server_id)
+            patterns, output_folders_csv = resolve_target_config(
+                session, server_orm,
+                agent_set_ids=[agent_set.id],
+                request_patterns=parent_tgt.service_monitor_patterns,
+                request_folders=parent_tgt.output_folders,
+            )
             session.add(BaselineTestRunTargetORM(
                 baseline_test_run_id=child.id,
                 target_id=server_id,
@@ -129,8 +143,8 @@ def run_phase_b(session: Session, batch_id: int) -> None:
                 compare_snapshot_id=parent_tgt.compare_snapshot_id,
                 prev_run_snapshot_id=parent_tgt.prev_run_snapshot_id,
                 tested_agent_id=parent_tgt.tested_agent_id,
-                service_monitor_patterns=parent_tgt.service_monitor_patterns,
-                output_folders=parent_tgt.output_folders,
+                service_monitor_patterns=patterns,
+                output_folders=output_folders_csv,
             ))
 
         for lp in parent_lps:

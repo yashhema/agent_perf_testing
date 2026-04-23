@@ -124,6 +124,11 @@ class ServerORM(Base):
     default_loadgen_id = Column(Integer, ForeignKey("servers.id"), nullable=True)
     default_partner_id = Column(Integer, ForeignKey("servers.id"), nullable=True)
     service_monitor_patterns = Column(JSON, nullable=True)
+    # Override for the emulator's output_folders (where it creates files during
+    # the test workload — CTE/PKWare and similar agents monitor these). If NULL,
+    # orchestrator derives from agent_set AgentDetectionRuleORM.monitored_directories.
+    # Request-level override on BaselineTestRunTargetORM.output_folders still wins.
+    output_folders = Column(String(2000), nullable=True)  # comma-separated folder paths
     # Clean snapshot for reverting to known-good state (loadgens: pre-JMeter/emulator install)
     clean_snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)
     # Root/original OS snapshot for target servers (vSphere/Proxmox); groups originate from this
@@ -526,6 +531,12 @@ class AgentDetectionRuleORM(Base):
     cmd_type = Column(String(20), nullable=False)        # "bash" or "powershell"
     service_regex = Column(String(255), nullable=False)  # e.g. "falcon-sensor*", "CrowdStrike*"
     version_cmd = Column(Text, nullable=True)            # e.g. "sudo /opt/CrowdStrike/falconctl -g --version"
+    # Directories the agent monitors on this OS — fed to the emulator as
+    # output_folders so file-write workload hits these paths. File-watching
+    # agents (CTE, PKWare) should populate this; syscall-hooking agents
+    # (CrowdStrike, etc.) leave it NULL. Per-OS because paths differ between
+    # Linux (/var/cte/data) and Windows (C:\CTE\data).
+    monitored_directories = Column(JSON, nullable=True)  # list[str] of dir paths
 
     # Relationships
     agent = relationship("AgentORM", back_populates="detection_rules")

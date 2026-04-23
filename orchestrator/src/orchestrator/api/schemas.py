@@ -179,6 +179,7 @@ class ServerResponse(BaseModel):
     default_loadgen_id: Optional[int] = None
     default_partner_id: Optional[int] = None
     service_monitor_patterns: Optional[List[str]] = None
+    output_folders: Optional[str] = None  # comma-separated; server-level override/union
     root_snapshot_id: Optional[int] = None
     subgroup_count: int = 0
     is_ready: bool = False
@@ -496,6 +497,10 @@ class AgentDetectionRuleCreate(BaseModel):
     cmd_type: str = Field(max_length=20, description="'bash' or 'powershell'")
     service_regex: str = Field(max_length=255, description="Service/process name pattern, e.g. 'falcon-sensor*'")
     version_cmd: Optional[str] = Field(default=None, description="Command to get agent version")
+    monitored_directories: Optional[List[str]] = Field(
+        default=None,
+        description="Dirs this agent watches (CTE, PKWare, etc.). Derived into output_folders.",
+    )
 
 
 class AgentDetectionRuleUpdate(BaseModel):
@@ -503,6 +508,7 @@ class AgentDetectionRuleUpdate(BaseModel):
     cmd_type: Optional[str] = Field(default=None, max_length=20)
     service_regex: Optional[str] = Field(default=None, max_length=255)
     version_cmd: Optional[str] = None
+    monitored_directories: Optional[List[str]] = None
 
 
 class AgentDetectionRuleResponse(BaseModel):
@@ -513,6 +519,7 @@ class AgentDetectionRuleResponse(BaseModel):
     cmd_type: str
     service_regex: str
     version_cmd: Optional[str] = None
+    monitored_directories: Optional[List[str]] = None
 
 
 # ---- AnalysisRule ----
@@ -979,10 +986,12 @@ class BaselineTestRunTargetEntry(BaseModel):
     compare_snapshot_id: Optional[int] = None
     prev_run_snapshot_id: Optional[int] = None  # for delta comparison vs previous agent run
     tested_agent_id: Optional[int] = None       # which agent was updated (multi-agent subgroups)
-    # Optional per-target overrides (defaults taken from ServerORM)
+    # Optional per-target overrides (defaults taken from ServerORM or
+    # derived from agent_sets)
     loadgenerator_id: Optional[int] = None
     partner_id: Optional[int] = None
     service_monitor_patterns: Optional[List[str]] = None
+    output_folders: Optional[List[str]] = None  # emulator file-write dirs
 
 
 class BaselineTestRunCreate(BaseModel):
@@ -1005,6 +1014,7 @@ class BaselineTestRunTargetResponse(BaseModel):
     prev_run_snapshot_id: Optional[int] = None
     tested_agent_id: Optional[int] = None
     service_monitor_patterns: Optional[List[str]]
+    output_folders: Optional[str] = None  # comma-separated
     state: BaselineTargetState = BaselineTargetState.pending
     error_message: Optional[str] = None
     current_load_profile_id: Optional[int] = None

@@ -104,7 +104,16 @@ def create_baseline_test_run(
                 detail=f"Server {entry.server_id}: no loadgenerator_id and no default_loadgen_id",
             )
         partner_id = entry.partner_id or server.default_partner_id
-        monitor_patterns = entry.service_monitor_patterns or server.service_monitor_patterns
+
+        # Resolve patterns + directories as a pair. This path has no
+        # agent_sets (baseline single-test create) so derivation is empty;
+        # the helper falls through to request overrides + server columns.
+        from orchestrator.services.agent_set_config import resolve_target_config
+        patterns, output_folders_csv = resolve_target_config(
+            session, server, agent_set_ids=None,
+            request_patterns=entry.service_monitor_patterns,
+            request_folders=getattr(entry, "output_folders", None),
+        )
 
         # Validate test_type + compare_snapshot_id consistency
         if data.test_type == BaselineTestType.new_baseline and entry.compare_snapshot_id:
@@ -126,7 +135,8 @@ def create_baseline_test_run(
             compare_snapshot_id=entry.compare_snapshot_id,
             prev_run_snapshot_id=getattr(entry, "prev_run_snapshot_id", None),
             tested_agent_id=getattr(entry, "tested_agent_id", None),
-            service_monitor_patterns=monitor_patterns,
+            service_monitor_patterns=patterns,
+            output_folders=output_folders_csv,
         ))
 
     test_run = BaselineTestRunORM(
@@ -462,7 +472,13 @@ def create_baseline_test_run_v2(
             )
         # Simplification: partner = loadgen
         partner_id = loadgen_id
-        monitor_patterns = entry.service_monitor_patterns or server.service_monitor_patterns
+
+        from orchestrator.services.agent_set_config import resolve_target_config
+        patterns, output_folders_csv = resolve_target_config(
+            session, server, agent_set_ids=None,
+            request_patterns=entry.service_monitor_patterns,
+            request_folders=getattr(entry, "output_folders", None),
+        )
 
         target_orms.append(BaselineTestRunTargetORM(
             target_id=entry.server_id,
@@ -472,7 +488,8 @@ def create_baseline_test_run_v2(
             compare_snapshot_id=entry.compare_snapshot_id,
             prev_run_snapshot_id=getattr(entry, "prev_run_snapshot_id", None),
             tested_agent_id=getattr(entry, "tested_agent_id", None),
-            service_monitor_patterns=monitor_patterns,
+            service_monitor_patterns=patterns,
+            output_folders=output_folders_csv,
         ))
 
     # --- Compare mode: validate parent and inherit config ---
