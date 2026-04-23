@@ -124,19 +124,9 @@ def _try_single_recovery(
 def _attempt_vm_recovery(
     provider, server_ref: dict, host: str, os_family: str, target_label: str,
 ) -> tuple:
-    """Escalation ladder to recover from an SSH/WinRM timeout after a
-    snapshot revert. Returns:
+    """Recover from SSH/WinRM timeout after a revert. One-shot hard_reset,
+    matching verify_winrm.py semantics exactly. Returns:
         (recovered_bool, detail_suffix_str, recovery_check_row_or_None)
-
-    Ladder:
-        - If VM is stopped:
-            1. power_on + wait_for_vm_ready + wait_for_ssh
-            2. if still failing -> hard_reset + wait + wait_for_ssh
-            3. if still failing -> fail
-        - If VM is running (or state unknown):
-            1. hard_reset + wait + wait_for_ssh
-            2. if still failing -> fail
-          (power_on skipped — it would be a no-op.)
 
     Safe to call from except blocks — swallows hypervisor API errors,
     never raises."""
@@ -150,43 +140,33 @@ def _attempt_vm_recovery(
         logger.warning("VM recovery: get_vm_status failed: %s", e)
         state_str = f"status=unknown (get_vm_status failed: {e})"
 
-    action_seq = ["power_on", "hard_reset"] if state == "stopped" else ["hard_reset"]
-    attempts = []  # list of (action, ok, failure_step, error)
-
-    for action in action_seq:
-        logger.warning(
-            "Sanity-check recovery: VM %s; attempting %s (step %d of %d)",
-            state_str, action, len(attempts) + 1, len(action_seq),
-        )
-        ok, failure_step, err = _try_single_recovery(
-            provider, server_ref, host, os_family, action,
-        )
-        attempts.append((action, ok, failure_step, err))
-        if ok:
-            chain = " -> ".join(a for a, _, _, _ in attempts)
-            return True, (
-                f" | VM was {state} post-revert; recovered via {chain}"
-            ), {
-                "target": target_label, "check": "connectivity_recovery", "status": "pass",
-                "detail": (
-                    f"VM was {state} post-revert; recovery succeeded via "
-                    f"{chain}; {'WinRM' if os_family == 'windows' else 'SSH'} "
-                    f"to {host} now reachable"
-                ),
-            }
-
-    # All steps failed. Build a chain description.
-    chain_detail = "; ".join(
-        f"{a} failed at {fs} ({e})" for a, _, fs, e in attempts
+    logger.warning(
+        "Sanity-check recovery: VM %s; issuing hard_reset", state_str,
     )
+    ok, failure_step, err = _try_single_recovery(
+        provider, server_ref, host, os_family, "hard_reset",
+    )
+
+    if ok:
+        return True, (
+            f" | VM was {state} post-revert; recovered via hard_reset"
+        ), {
+            "target": target_label, "check": "connectivity_recovery", "status": "pass",
+            "detail": (
+                f"VM was {state} post-revert; recovery succeeded via hard_reset; "
+                f"{'WinRM' if os_family == 'windows' else 'SSH'} to {host} "
+                f"now reachable"
+            ),
+        }
+
     return False, (
-        f" | VM was {state} post-revert; recovery chain "
-        f"({' -> '.join(a for a, _, _, _ in attempts)}) all failed"
+        f" | VM was {state} post-revert; hard_reset recovery failed at "
+        f"{failure_step} ({err})"
     ), {
         "target": target_label, "check": "connectivity_recovery", "status": "fail",
         "detail": (
-            f"VM was {state} post-revert; recovery chain exhausted. "
-            f"{chain_detail}"
+            f"VM was {state} post-revert; hard_reset recovery exhausted. "
+            f"Failed at {failure_step}: {err}"
         ),
     }
 

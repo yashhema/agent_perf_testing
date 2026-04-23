@@ -155,79 +155,60 @@ def _recover_unreachable_vm(
     provider, server_ref: dict, host: str, os_family: str,
     ssh_wait_sec: int = 120, ready_wait_sec: int = 180,
 ) -> str:
-    """Escalation ladder to recover from an SSH/WinRM timeout after a
-    snapshot revert, matching the sanity-check recovery semantics.
+    """Recover from SSH/WinRM timeout after a snapshot revert.
 
-    If the VM is stopped:
-        power_on + wait_for_vm_ready + wait_for_ssh
-        if still failing -> hard_reset + wait + wait_for_ssh
-    If the VM is running (or state unknown):
-        hard_reset + wait + wait_for_ssh
+    One-shot hard_reset, matching setup/verify_winrm.py's do_revert
+    semantics exactly. On providers where the VM is already stopped,
+    hard_reset falls through to power_on internally (Proxmox+Vultr
+    log-and-continue on the stop step; vSphere checks powerState
+    first) — so a single hard_reset handles both 'stopped' and
+    'hung running' states without needing a separate power_on rung.
 
-    Returns the name of the action that finally succeeded ('power_on'
-    or 'hard_reset'). Raises TimeoutError if no action in the ladder
-    restored reachability — caller (wait_for_ssh_with_reset_retry)
-    treats that as the recovery failure that gets recorded in
-    TestRunStageRetryORM.
+    Returns 'hard_reset' on success. Raises TimeoutError if recovery
+    failed.
     """
-    state = None
+    # Log current state for diagnostics. Don't branch on it — the
+    # action is the same either way.
     try:
         vm = provider.get_vm_status(server_ref)
-        state = vm.status
         logger.info(
             "Recovery pre-check: VM name=%s status=%s uptime_sec=%s",
             vm.name, vm.status, vm.uptime_sec,
         )
     except Exception as e:
-        logger.warning(
-            "Recovery pre-check: get_vm_status failed (will try hard_reset): %s", e,
+        logger.warning("Recovery pre-check: get_vm_status failed: %s", e)
+
+    logger.info("Recovery: issuing hard_reset on %s", host)
+    try:
+        provider.hard_reset(server_ref)
+    except Exception as e:
+        raise TimeoutError(f"hard_reset raised: {e}") from e
+
+    try:
+        ready = provider.wait_for_vm_ready(server_ref, timeout_sec=ready_wait_sec)
+    except Exception as e:
+        raise TimeoutError(f"hard_reset ok but wait_for_vm_ready raised: {e}") from e
+    if not ready:
+        raise TimeoutError(
+            f"hard_reset ok but VM did not reach running in {ready_wait_sec}s"
         )
 
-    action_seq = ["power_on", "hard_reset"] if state == "stopped" else ["hard_reset"]
-    last_err = None
-    for action in action_seq:
-        logger.info("Recovery step: attempting %s", action)
-        try:
-            if action == "power_on":
-                provider.power_on(server_ref)
-            else:
-                provider.hard_reset(server_ref)
-        except Exception as e:
-            last_err = f"{action} raised: {e}"
-            logger.warning("Recovery: %s", last_err)
-            continue
-
-        try:
-            ready = provider.wait_for_vm_ready(server_ref, timeout_sec=ready_wait_sec)
-        except Exception as e:
-            last_err = f"{action} ok but wait_for_vm_ready raised: {e}"
-            logger.warning("Recovery: %s", last_err)
-            continue
-        if not ready:
-            last_err = f"{action} ok but VM did not reach running in {ready_wait_sec}s"
-            logger.warning("Recovery: %s", last_err)
-            continue
-
-        logger.info(
-            "Recovery: %s + wait_for_vm_ready ok; sleeping %ds for "
-            "WinRM/SSH listener to bind before probing",
-            action, POST_POWER_GRACE_SEC,
-        )
-        time.sleep(POST_POWER_GRACE_SEC)
-
-        try:
-            wait_for_ssh(host, os_family=os_family, timeout_sec=ssh_wait_sec)
-        except TimeoutError as e:
-            last_err = f"{action} ok, VM running, but wait_for_ssh failed: {e}"
-            logger.warning("Recovery: %s", last_err)
-            continue
-
-        logger.info("Recovery succeeded via %s", action)
-        return action
-
-    raise TimeoutError(
-        f"Recovery ladder exhausted (tried {action_seq}); last error: {last_err}"
+    logger.info(
+        "Recovery: hard_reset + wait_for_vm_ready ok; sleeping %ds for "
+        "SSH/WinRM listener to bind before probing",
+        POST_POWER_GRACE_SEC,
     )
+    time.sleep(POST_POWER_GRACE_SEC)
+
+    try:
+        wait_for_ssh(host, os_family=os_family, timeout_sec=ssh_wait_sec)
+    except TimeoutError as e:
+        raise TimeoutError(
+            f"hard_reset ok, VM running, but post-reset wait_for_ssh failed: {e}"
+        ) from e
+
+    logger.info("Recovery succeeded via hard_reset on %s", host)
+    return "hard_reset"
 
 
 def log_vm_status_or_ignore(provider, server_ref: dict, context: str) -> None:
