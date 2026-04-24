@@ -291,6 +291,15 @@ def _verify_agent_services_running(credentials, server, agent_set) -> List[str]:
     os_str = _server_os_string(server)
     os_family = server.os_family.value
 
+    _info(
+        f"OS string for detection-rule matching: {os_str!r}  "
+        f"(format: '{{os_vendor_family}} {{os_family}}' lower-cased)"
+    )
+    _info(
+        f"  built from server.os_vendor_family={server.os_vendor_family!r}, "
+        f"server.os_family={os_family!r}"
+    )
+
     cred = credentials.get_server_credential(server.id, os_family)
     if not cred:
         return [f"no credentials for server {server.hostname}"]
@@ -303,27 +312,49 @@ def _verify_agent_services_running(credentials, server, agent_set) -> List[str]:
     try:
         for rel in agent_set.agents:
             agent: AgentORM = rel.agent
-            rules = [r for r in agent.detection_rules if _os_regex_matches(r.os_regex, os_str)]
-            if not rules:
+            all_rules = list(agent.detection_rules)
+            _emit(
+                f"  agent {agent.name!r} (id={agent.id}): "
+                f"{len(all_rules)} detection rule(s) on file"
+            )
+            # Per-rule match verdict so admin can see exactly which regex
+            # was tried and whether it hit or missed.
+            matched_rules = []
+            for r in all_rules:
+                verdict = "MATCH" if _os_regex_matches(r.os_regex, os_str) else "no match"
+                _emit(
+                    f"    rule#{r.id}  os_regex={r.os_regex!r}  "
+                    f"service_regex={r.service_regex!r}  ->  {verdict} "
+                    f"(against {os_str!r})"
+                )
+                if verdict == "MATCH":
+                    matched_rules.append(r)
+
+            if not matched_rules:
+                tried = [r.os_regex for r in all_rules]
                 failures.append(
-                    f"agent {agent.name!r}: no detection rule matches OS {os_str!r}"
+                    f"agent {agent.name!r}: no detection rule os_regex matched "
+                    f"server OS {os_str!r}. Tried os_regex(es): {tried}. "
+                    f"Fix the agent's detection rules or the server's "
+                    f"os_vendor_family/os_family so they line up."
                 )
                 continue
             any_hit = False
-            for rule in rules:
+            for rule in matched_rules:
                 ok, evidence = _probe_service(executor, rule, os_family)
                 if ok:
                     _ok(f"agent {agent.name!r} rule#{rule.id} service_regex={rule.service_regex!r}: RUNNING")
-                    _emit(f"    evidence: {evidence}")
+                    _emit(f"      evidence: {evidence}")
                     any_hit = True
                     break
                 else:
                     _fail(f"agent {agent.name!r} rule#{rule.id} service_regex={rule.service_regex!r}: NOT detected")
-                    _emit(f"    evidence: {evidence}")
+                    _emit(f"      evidence: {evidence}")
             if not any_hit:
                 failures.append(
                     f"agent {agent.name!r}: no matching service running on target "
-                    f"(service_regex(es): {[r.service_regex for r in rules]})"
+                    f"(service_regex(es) tried: "
+                    f"{[r.service_regex for r in matched_rules]})"
                 )
     finally:
         try: executor.close()
@@ -489,10 +520,37 @@ def _pick_installer_for_agent(session, agent, server):
     return matches[0]
 
 
+def _render_executions(executions, step_label: str):
+    """Print each CommandExecution verbatim — cmd, exit, duration,
+    stdout, stderr, downloaded log. Mirrors verify_agent_installer.
+    _render_executions so install output is legible in the transcript."""
+    for ex in executions:
+        _emit("")
+        _emit(f"  --- {step_label} [cmd {ex.index}] ---")
+        _emit(f"    [CMD]      {ex.cmd_redacted}")
+        _emit(f"    [WHERE]    {ex.where}")
+        _emit(f"    [EXIT]     {ex.exit_code}")
+        _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
+        if getattr(ex, "regex_matched", None) is not None:
+            _emit(f"    [REGEX]    matched={ex.regex_matched}")
+        _emit("    --- stdout ---")
+        for line in (ex.stdout or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        _emit("    --- stderr ---")
+        for line in (ex.stderr or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        if getattr(ex, "log_content", None) is not None:
+            _emit(f"    --- log file ({getattr(ex, 'log_local_path', '?')}) ---")
+            for line in (ex.log_content or "").splitlines() or ["(empty)"]:
+                _emit(f"      {line}")
+        if getattr(ex, "failure_reason", None):
+            _emit(f"    [FAIL]     {ex.failure_reason}")
+
+
 def _install_agent(executor, installer, run_root: Path, stage_prefix: str):
     """Run the full install command list for one installer. Writes per-
-    step logs under run_root/<stage_prefix>/. Raises CheckFailed on any
-    command failure."""
+    step logs under run_root/<stage_prefix>/ AND prints each command's
+    verbatim output to the transcript. Raises CheckFailed on failure."""
     from orchestrator.core.agent_installer_runner import (
         DEFAULT_TIMEOUT_SEC, run_command_list, run_single,
     )
@@ -526,11 +584,15 @@ def _install_agent(executor, installer, run_root: Path, stage_prefix: str):
     def _do(label, fn):
         log_dir = base / label
         log_dir.mkdir(parents=True, exist_ok=True)
+        _section(f"{stage_prefix} / {label}")
         result = fn(log_dir)
+        # Always render executions — admins need to see what the
+        # command actually printed, whether the step passed or failed.
+        _render_executions(result.executions, label)
         if not result.success:
             raise CheckFailed(
                 f"{stage_prefix}/{label}: {result.failure_reason} "
-                f"(failed_index={result.failed_index})"
+                f"(failed_index={result.failed_index}). See command output above."
             )
         _ok(f"{stage_prefix}/{label}: {len(result.executions)} command(s) passed")
 
