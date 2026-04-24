@@ -228,20 +228,31 @@ def _choose_server(session, prompt="Step - Choose server", *, only_targets: bool
     return servers[n - 1]
 
 
-def _pick_writable_run_root(preferred: Path) -> Path:
-    """Return a writable directory for per-run transcripts/logs. Tries
-    `preferred` first; on PermissionError/OSError falls back to the OS
-    temp dir. Never raises — returns whichever path worked."""
-    try:
-        preferred.mkdir(parents=True, exist_ok=True)
-        probe = preferred / ".write_probe"
-        probe.touch()
-        probe.unlink()
-        return preferred
-    except (PermissionError, OSError):
-        fallback = Path(tempfile.gettempdir()) / "snapshot_tester_runs"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+def _pick_writable_run_root() -> Path:
+    """Return a user-writable directory for per-run transcripts/logs.
+    Intentionally NOT under setup/ — if anyone ever ran a sibling
+    verify_*.py under sudo, their _runs/ dir would be root-owned and
+    block future non-root runs. Prefer $HOME/.snapshot_tester_runs;
+    fall back to tempfile.gettempdir()/snapshot_tester_runs.
+    Never raises — returns whichever path worked."""
+    candidates = [
+        Path.home() / ".snapshot_tester_runs",
+        Path(tempfile.gettempdir()) / "snapshot_tester_runs",
+    ]
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_probe"
+            probe.touch()
+            probe.unlink()
+            return candidate
+        except (PermissionError, OSError):
+            continue
+    # Last-ditch: current working directory (always user-writable
+    # unless the user cd'd into something weird).
+    cwd_fallback = Path.cwd() / ".snapshot_tester_runs"
+    cwd_fallback.mkdir(parents=True, exist_ok=True)
+    return cwd_fallback
 
 
 def _choose_agent_sets_multi(session):
@@ -839,7 +850,7 @@ def main():
     session = SessionLocal()
 
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    base = _pick_writable_run_root(Path(SCRIPT_DIR) / "snapshot_tester_runs")
+    base = _pick_writable_run_root()
     run_root = base / ts
     T = Transcript(run_root)
     _section(f"snapshot_tester.py  run={ts}")
