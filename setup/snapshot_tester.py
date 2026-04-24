@@ -623,6 +623,63 @@ def _pick_installer_for_agent(session, agent, server):
     return matches[0]
 
 
+def _check_agent_not_already_installed(executor, server, agent) -> None:
+    """Pre-install guard. For each detection rule on this agent matching
+    the server OS, probe services on the target. If any rule detects a
+    running service, abort with evidence — an existing install will
+    cause MSI exit 1638 (Windows) or bake duplicate agents into the
+    resulting snapshot (Linux). Snapshot should be clean pre-install.
+    """
+    os_str = _server_os_string(server)
+    os_family = server.os_family.value
+    _section(f"  Pre-install check: {agent.name!r} must NOT be present")
+
+    matched_rules = []
+    for rule in agent.detection_rules:
+        if _os_regex_matches(rule.os_regex, os_str):
+            matched_rules.append(rule)
+        else:
+            _emit(
+                f"    rule#{rule.id}  os_regex={rule.os_regex!r}  ->  skip "
+                f"(no match against {os_str!r})"
+            )
+
+    if not matched_rules:
+        _warn(
+            f"Agent {agent.name!r} has no detection rule matching "
+            f"OS {os_str!r}. Cannot pre-check; proceeding blindly. "
+            f"Consider fixing agent_detection_rules.os_regex."
+        )
+        return
+
+    evidence: List[str] = []
+    for rule in matched_rules:
+        detected, info = _probe_service(executor, rule, os_family)
+        if detected:
+            _fail(
+                f"Pre-install: agent {agent.name!r} already running "
+                f"(rule#{rule.id} service_regex={rule.service_regex!r})"
+            )
+            _emit(f"      evidence: {info}")
+            evidence.append(f"rule#{rule.id} {rule.service_regex!r}: {info}")
+        else:
+            _ok(
+                f"Pre-install: rule#{rule.id} "
+                f"service_regex={rule.service_regex!r} not running (clean)"
+            )
+            _emit(f"      evidence: {info}")
+
+    if evidence:
+        raise CheckFailed(
+            f"Agent {agent.name!r} is ALREADY installed on {server.hostname} "
+            f"before install. {'; '.join(evidence)}. "
+            f"Your OS baseline snapshot is dirty — either the previous "
+            f"snapshot_tester run left state behind, or the baseline was "
+            f"baked with this agent already installed. Fix the baseline "
+            f"before retrying."
+        )
+
+
 def _render_executions(executions, step_label: str):
     """Print each CommandExecution verbatim — cmd, exit, duration,
     stdout, stderr, downloaded log. Mirrors verify_agent_installer.
@@ -787,6 +844,10 @@ def mode_create(session, credentials, run_root: Path):
             for i, rel in enumerate(agent_set.agents, start=1):
                 agent = rel.agent
                 _section(f"  Installing agent {i}/{len(agent_set.agents)}: {agent.name!r}")
+                # Pre-install: refuse if the agent is already running.
+                # MSI would exit 1638; Linux would duplicate-install.
+                # Either way the resulting snapshot would be invalid.
+                _check_agent_not_already_installed(executor, server, agent)
                 installer = _pick_installer_for_agent(session, agent, server)
                 _info(f"  installer #{installer.id} os_match_regex={installer.os_match_regex!r}")
                 _install_agent(
