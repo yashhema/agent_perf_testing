@@ -256,17 +256,23 @@ def _pick_writable_run_root() -> Path:
 
 
 def _choose_agent_sets_multi(session):
-    """Let the admin multi-select SubgroupDefinitions. Returns list of rows."""
+    """Let the admin multi-select SubgroupDefinitions. Returns list of
+    rows sorted by ascending agent count (tie-break: id asc) — matches
+    the order Phase B uses for child test creation, and ensures
+    snapshot creation processes smallest cohorts first."""
     from orchestrator.models.orm import SubgroupDefinitionORM
-    sets = session.query(SubgroupDefinitionORM).order_by(SubgroupDefinitionORM.name).all()
+    sets = session.query(SubgroupDefinitionORM).all()
     if not sets:
         raise CheckFailed("No agent_sets (SubgroupDefinitions) in DB")
-    _section("Step - Choose agent set(s) [multi-select]")
+    sets.sort(key=lambda a: (len(a.agents or []), a.id))
+    _section("Step - Choose agent set(s) [multi-select, sorted by agent count]")
     for i, s in enumerate(sets, start=1):
         agent_count = len(s.agents or [])
         _emit(f"  {i}. #{s.id}  {s.name!r}  agents={agent_count}")
     _info("Enter indices (e.g. '1,3' or '1-2' or 'all')")
     indices = _ask_multi_select(f"  Select (1-{len(sets)}): ", len(sets))
+    # Preserve the sort order in the returned selection — mode_create
+    # iterates this list, so smallest cohorts get snapshotted first.
     return [sets[i - 1] for i in indices]
 
 
