@@ -168,6 +168,73 @@ def _ask_multi_select(prompt: str, count: int) -> List[int]:
         return result
 
 
+def _index_to_letter(i: int) -> str:
+    """1 -> 'A', 26 -> 'Z', 27 -> 'AA', 28 -> 'AB', ..."""
+    s = ""
+    n = i
+    while n > 0:
+        n -= 1
+        s = chr(ord("A") + (n % 26)) + s
+        n //= 26
+    return s
+
+
+def _letter_to_index(label: str) -> Optional[int]:
+    """'A' -> 1, 'Z' -> 26, 'AA' -> 27. None if not a valid letter label."""
+    label = label.strip().upper()
+    if not label or not label.isalpha():
+        return None
+    n = 0
+    for ch in label:
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
+def _ask_multi_select_letters(prompt: str, count: int) -> List[int]:
+    """Letter-based multi-select. Returns 1-based indices. Accepts:
+    'A,C,E' or 'A C E' or 'A-C' or 'all'. Empty input = []."""
+    if count < 1:
+        return []
+    max_label = _index_to_letter(count)
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return []
+        if raw.lower() == "all":
+            return list(range(1, count + 1))
+        tokens: List[int] = []
+        bad = False
+        for chunk in raw.replace(",", " ").split():
+            if "-" in chunk:
+                try:
+                    a, b = chunk.split("-", 1)
+                except ValueError:
+                    bad = True; break
+                a_i = _letter_to_index(a)
+                b_i = _letter_to_index(b)
+                if a_i is None or b_i is None or a_i < 1 or b_i > count or a_i > b_i:
+                    bad = True; break
+                tokens.extend(range(a_i, b_i + 1))
+            else:
+                v = _letter_to_index(chunk)
+                if v is None or v < 1 or v > count:
+                    bad = True; break
+                tokens.append(v)
+        if bad or not tokens:
+            print(
+                f"  invalid selection. Enter letters A..{max_label} "
+                f"(e.g. 'A,C' or 'A-C' or 'all')."
+            )
+            continue
+        seen = set()
+        result = []
+        for t in tokens:
+            if t not in seen:
+                seen.add(t)
+                result.append(t)
+        return result
+
+
 def _ask_nonempty(prompt: str) -> str:
     while True:
         v = input(prompt).strip()
@@ -268,9 +335,11 @@ def _choose_agent_sets_multi(session):
     _section("Step - Choose agent set(s) [multi-select, sorted by agent count]")
     for i, s in enumerate(sets, start=1):
         agent_count = len(s.agents or [])
-        _emit(f"  {i}. #{s.id}  {s.name!r}  agents={agent_count}")
-    _info("Enter indices (e.g. '1,3' or '1-2' or 'all')")
-    indices = _ask_multi_select(f"  Select (1-{len(sets)}): ", len(sets))
+        label = _index_to_letter(i)
+        _emit(f"  {label}. #{s.id}  {s.name!r}  agents={agent_count}")
+    max_label = _index_to_letter(len(sets))
+    _info(f"Enter letters (e.g. 'A,C' or 'A-{max_label}' or 'all')")
+    indices = _ask_multi_select_letters(f"  Select (A-{max_label}): ", len(sets))
     # Preserve the sort order in the returned selection — mode_create
     # iterates this list, so smallest cohorts get snapshotted first.
     return [sets[i - 1] for i in indices]
