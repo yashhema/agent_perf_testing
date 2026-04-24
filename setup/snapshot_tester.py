@@ -371,11 +371,20 @@ def _os_regex_matches(os_regex: str, os_str: str) -> bool:
 
 
 def _probe_service(executor, rule, os_family) -> Tuple[bool, str]:
-    """Run the detection probe for one rule. Return (detected, evidence_str)."""
+    """Run the detection probe for one rule. Always emits the RAW
+    enumeration output (systemctl list-units / Get-Service) to the
+    transcript so admin can eyeball whether the service is really
+    there vs. the regex just missed. Returns (detected, evidence_str).
+    """
     if os_family == "windows":
-        # Windows: Get-Service, match Name with the regex, confirm at
-        # least one is Running.
-        cmd = (
+        # First: full Get-Service dump (admin sees what's there).
+        # Then: filtered view matching the regex, with status.
+        dump_cmd = (
+            'powershell -Command "Get-Service | '
+            "Select-Object Name, Status, DisplayName | Format-Table -AutoSize | "
+            'Out-String -Width 4096"'
+        )
+        probe_cmd = (
             'powershell -Command "'
             f"$matches = Get-Service | Where-Object {{ $_.Name -match '{rule.service_regex}' }}; "
             "if (-not $matches) { Write-Host 'NONE'; exit }; "
@@ -388,15 +397,34 @@ def _probe_service(executor, rule, os_family) -> Tuple[bool, str]:
             '"'
         )
     else:
-        # Linux: systemctl list-units with --state=running; grep for the regex.
-        cmd = (
+        dump_cmd = (
+            "systemctl list-units --type=service --all --no-pager --no-legend 2>/dev/null"
+        )
+        probe_cmd = (
             "systemctl list-units --type=service --state=running --no-pager --no-legend "
             f"2>/dev/null | grep -iE '{rule.service_regex}' || echo NONE"
         )
+
+    # Dump raw enumeration first — always, regardless of match outcome.
     try:
-        result = executor.execute(cmd, timeout_sec=30)
+        dump = executor.execute(dump_cmd, timeout_sec=30)
+        dump_out = (dump.stdout or "").rstrip()
     except Exception as e:
-        return False, f"execute raised: {e}"
+        dump_out = f"(enumeration raised: {e})"
+    _emit(f"      --- service enumeration ({'Get-Service' if os_family == 'windows' else 'systemctl list-units --all'}) ---")
+    lines = dump_out.splitlines() or ["(empty)"]
+    # Cap at ~60 lines to keep transcript readable; show the full dump
+    # on-disk if we ever need more.
+    for line in lines[:60]:
+        _emit(f"        {line}")
+    if len(lines) > 60:
+        _emit(f"        ... ({len(lines) - 60} more line(s) truncated)")
+
+    # Now the probe itself.
+    try:
+        result = executor.execute(probe_cmd, timeout_sec=30)
+    except Exception as e:
+        return False, f"probe execute raised: {e}"
     stdout = (result.stdout or "").strip()
     if os_family == "windows":
         running_lines = [l for l in stdout.splitlines() if l.startswith("RUNNING:")]
@@ -405,7 +433,7 @@ def _probe_service(executor, rule, os_family) -> Tuple[bool, str]:
         return False, stdout or "(empty)"
     else:
         if not stdout or stdout == "NONE":
-            return False, "no running service matched"
+            return False, "no running service matched regex"
         return True, stdout
 
 
