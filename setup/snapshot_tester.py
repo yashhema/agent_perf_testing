@@ -33,7 +33,9 @@ Usage:
 from __future__ import annotations
 
 import os
+import re
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime
@@ -206,11 +208,17 @@ def _all_servers(session):
     return session.query(ServerORM).order_by(ServerORM.hostname).all()
 
 
-def _choose_server(session, prompt="Step - Choose server") -> "ServerORM":
+def _choose_server(session, prompt="Step - Choose server", *, only_targets: bool = False):
+    from orchestrator.models.enums import ServerRole
     from orchestrator.models.orm import ServerORM
-    servers = _all_servers(session)
+    q = session.query(ServerORM).order_by(ServerORM.hostname)
+    if only_targets:
+        q = q.filter(ServerORM.role == ServerRole.target)
+    servers = q.all()
     if not servers:
-        raise CheckFailed("No servers in DB")
+        raise CheckFailed(
+            "No target servers in DB" if only_targets else "No servers in DB"
+        )
     _section(prompt)
     for i, s in enumerate(servers, start=1):
         os_tag = f"{s.os_vendor_family}/{s.os_major_ver}" if s.os_vendor_family else "<os undiscovered>"
@@ -218,6 +226,22 @@ def _choose_server(session, prompt="Step - Choose server") -> "ServerORM":
         _emit(f"  {i}. {s.hostname}  ({s.ip_address}, role={role}, {os_tag})")
     n = _ask_int(f"  Select (1-{len(servers)}): ", 1, len(servers))
     return servers[n - 1]
+
+
+def _pick_writable_run_root(preferred: Path) -> Path:
+    """Return a writable directory for per-run transcripts/logs. Tries
+    `preferred` first; on PermissionError/OSError falls back to the OS
+    temp dir. Never raises — returns whichever path worked."""
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        probe = preferred / ".write_probe"
+        probe.touch()
+        probe.unlink()
+        return preferred
+    except (PermissionError, OSError):
+        fallback = Path(tempfile.gettempdir()) / "snapshot_tester_runs"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def _choose_agent_sets_multi(session):
@@ -367,57 +391,253 @@ def _list_test_snapshots(session, credentials):
 # ---------------------------------------------------------------------------
 # Mode 1: CREATE
 # ---------------------------------------------------------------------------
-def mode_create(session, credentials):
+def _resolve_os_root_snapshot(session, server):
+    """Return the single root snapshot (parent_id IS NULL) for this
+    server. Same contract as verify_agent_installer.resolve_os_snapshot.
+    Hard fails on 0 or >1."""
+    from orchestrator.models.orm import SnapshotORM
+    rows = (
+        session.query(SnapshotORM)
+        .filter(SnapshotORM.server_id == server.id, SnapshotORM.parent_id.is_(None))
+        .all()
+    )
+    if not rows:
+        raise CheckFailed(
+            f"No OS baseline snapshot (parent_id IS NULL) for server "
+            f"'{server.hostname}'. Run server-prep first."
+        )
+    if len(rows) > 1:
+        raise CheckFailed(
+            f"Server '{server.hostname}' has {len(rows)} root snapshots "
+            f"(ids={[r.id for r in rows]}); expected exactly 1."
+        )
+    return rows[0]
+
+
+def _revert_and_wait(provider, server, snap, os_family):
+    """Restore to `snap`, wait for VM ready with hard_reset fallback,
+    then post_revert_wait_for_ssh (grace + ladder)."""
+    from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+    _info(f"Reverting {server.hostname} -> {snap.name!r} (provider_ref={snap.provider_ref})")
+    new_ip = provider.restore_snapshot(server.server_infra_ref, snap.provider_ref)
+    try:
+        ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+    except Exception as e:
+        ready = False
+        _warn(f"wait_for_vm_ready raised: {e}")
+    if not ready:
+        _warn("VM not running in 300s; issuing hard_reset")
+        provider.hard_reset(server.server_infra_ref)
+        ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+        if not ready:
+            raise CheckFailed("hard_reset recovery also failed")
+    if new_ip and new_ip != server.ip_address:
+        _warn(f"IP changed {server.ip_address!r} -> {new_ip!r} (in-memory only)")
+        server.ip_address = new_ip
+    post_revert_wait_for_ssh(
+        provider, server.server_infra_ref,
+        server.ip_address, os_family, timeout_sec=120,
+    )
+    _ok(f"Reverted and reachable at {server.ip_address}")
+
+
+def _pick_installer_for_agent(session, agent, server):
+    """Resolve the single AgentInstaller row whose os_match_regex
+    matches `{vendor}/{major}`. Same contract as
+    verify_agent_installer.resolve_installer (production-exact matching,
+    case-sensitive)."""
+    from orchestrator.models.orm import AgentInstallerORM
+    target_os = f"{(server.os_vendor_family or '').strip()}/{(server.os_major_ver or '').strip()}"
+    candidates = (
+        session.query(AgentInstallerORM)
+        .filter(AgentInstallerORM.agent_id == agent.id)
+        .all()
+    )
+    if not candidates:
+        raise CheckFailed(
+            f"No agent_installers row for agent {agent.name!r} "
+            f"(agent_id={agent.id}). Configure one first."
+        )
+    matches = []
+    for inst in candidates:
+        try:
+            if re.search(inst.os_match_regex, target_os):
+                matches.append(inst)
+        except re.error as e:
+            _warn(f"installer #{inst.id} has invalid os_match_regex {inst.os_match_regex!r}: {e}")
+    if not matches:
+        raise CheckFailed(
+            f"Agent {agent.name!r}: no installer matches OS {target_os!r}. "
+            f"Tried: {[i.os_match_regex for i in candidates]}"
+        )
+    if len(matches) > 1:
+        raise CheckFailed(
+            f"Agent {agent.name!r}: multiple installers match OS {target_os!r} "
+            f"(ids={[i.id for i in matches]}). Tighten os_match_regex."
+        )
+    return matches[0]
+
+
+def _install_agent(executor, installer, run_root: Path, stage_prefix: str):
+    """Run the full install command list for one installer. Writes per-
+    step logs under run_root/<stage_prefix>/. Raises CheckFailed on any
+    command failure."""
+    from orchestrator.core.agent_installer_runner import (
+        DEFAULT_TIMEOUT_SEC, run_command_list, run_single,
+    )
+    from urllib.parse import urlparse
+
+    def _url_basename(url: str) -> str:
+        return os.path.basename(urlparse(url).path) or "pkg"
+
+    agent_pkg = (
+        installer.agent_package_extraction_path.rstrip("/")
+        + "/" + _url_basename(installer.agent_package_url)
+    )
+    placeholders = {
+        "agent_package_url": installer.agent_package_url,
+        "agent_package": agent_pkg,
+        "agent_extract_dir": installer.agent_package_extraction_path,
+    }
+    if installer.script_package_url:
+        script_pkg = (
+            installer.script_package_extraction_path.rstrip("/")
+            + "/" + _url_basename(installer.script_package_url)
+        )
+        placeholders.update({
+            "script_package_url": installer.script_package_url,
+            "script_package": script_pkg,
+            "script_extract_dir": installer.script_package_extraction_path,
+        })
+    timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
+    base = run_root / stage_prefix
+
+    def _do(label, fn):
+        log_dir = base / label
+        log_dir.mkdir(parents=True, exist_ok=True)
+        result = fn(log_dir)
+        if not result.success:
+            raise CheckFailed(
+                f"{stage_prefix}/{label}: {result.failure_reason} "
+                f"(failed_index={result.failed_index})"
+            )
+        _ok(f"{stage_prefix}/{label}: {len(result.executions)} command(s) passed")
+
+    _do("01_download_agent", lambda d: run_single(
+        installer.agent_package_download_command,
+        executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+    ))
+    if installer.agent_package_extraction_command and installer.agent_package_extraction_command.strip():
+        _do("02_extract_agent", lambda d: run_single(
+            installer.agent_package_extraction_command,
+            executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+        ))
+    if installer.script_package_url:
+        _do("03_download_script", lambda d: run_single(
+            installer.script_package_download_command,
+            executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+        ))
+        _do("04_extract_script", lambda d: run_single(
+            installer.script_package_extraction_command,
+            executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+        ))
+    _do("05_install", lambda d: run_command_list(
+        installer.install_command,
+        executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+    ))
+    _do("06_status", lambda d: run_single(
+        installer.status_command,
+        executor=executor, placeholders=placeholders, log_dir=d, timeout_sec=timeout,
+    ))
+
+
+def mode_create(session, credentials, run_root: Path):
     _section("MODE: Create test snapshot(s)")
     runname = _sanitize(_ask_nonempty("  Run name (used in snapshot name): "))
-    server = _choose_server(session, "Step - Choose server")
+    server = _choose_server(
+        session, "Step - Choose target server", only_targets=True,
+    )
     agent_sets = _choose_agent_sets_multi(session)
     if not agent_sets:
         raise CheckFailed("No agent_sets selected")
 
-    # Pre-flight: verify ALL services across ALL selected agent_sets are
-    # running before we touch any snapshot. If one agent_set fails the
-    # check, we refuse to snapshot — all selected sets must be valid.
-    _section("Step - Verify services running on live VM")
-    all_failures: List[str] = []
+    os_family = server.os_family.value
+    hostname_safe = _sanitize(server.hostname)
+    os_snap = _resolve_os_root_snapshot(session, server)
+
+    _section("Summary")
+    _info(f"Target server: {server.hostname} ({server.ip_address}, {os_family})")
+    _info(f"OS baseline snapshot: #{os_snap.id} {os_snap.name!r}")
+    _info(f"Run name: {runname!r}")
+    _info(f"Selected agent_sets: {[s.name for s in agent_sets]}")
+    _info(
+        "For each agent_set: revert to OS baseline -> install each agent -> "
+        "verify services -> take snapshot test_{host}_{runname}_{setname}."
+    )
+    if not _ask_yes_no("Proceed?", default_yes=False):
+        _info("User cancelled.")
+        return
+
+    from orchestrator.infra.remote_executor import create_executor
+    from orchestrator.models.orm import LabORM
+    from orchestrator.services.snapshot_manager import SnapshotManager
+
+    lab = session.get(LabORM, server.lab_id)
+    provider = _build_provider(session, credentials, server)
+    mgr = SnapshotManager(credentials)
+    created: List[Tuple[str, dict]] = []
+
     for agent_set in agent_sets:
-        _info(f"Checking agent_set #{agent_set.id} {agent_set.name!r}")
+        set_safe = _sanitize(agent_set.name)
+        snap_name = f"test_{hostname_safe}_{runname}_{set_safe}"
+        _section(f"AGENT SET: {agent_set.name!r}  (snapshot name -> {snap_name})")
+
+        # 1. Revert to OS baseline (clean slate per agent_set)
+        _info("Step 1/5: Revert to OS baseline")
+        _revert_and_wait(provider, server, os_snap, os_family)
+
+        # 2. Fresh executor post-revert
+        session.refresh(server)
+        cred = credentials.get_server_credential(server.id, os_family)
+        if not cred:
+            raise CheckFailed(f"No credentials for {server.hostname}")
+        executor = create_executor(
+            os_family=os_family, host=server.ip_address,
+            username=cred.username, password=cred.password,
+        )
+        try:
+            # 3. Install each agent in this set
+            _info("Step 2/5: Install agents")
+            for i, rel in enumerate(agent_set.agents, start=1):
+                agent = rel.agent
+                _section(f"  Installing agent {i}/{len(agent_set.agents)}: {agent.name!r}")
+                installer = _pick_installer_for_agent(session, agent, server)
+                _info(f"  installer #{installer.id} os_match_regex={installer.os_match_regex!r}")
+                _install_agent(
+                    executor, installer, run_root,
+                    stage_prefix=f"{set_safe}/agent_{_sanitize(agent.name)}",
+                )
+        finally:
+            try: executor.close()
+            except Exception: pass
+
+        # 4. Verify ALL services running for this set
+        _info("Step 3/5: Verify services running for this agent_set")
         failures = _verify_agent_services_running(credentials, server, agent_set)
         if failures:
             for f in failures:
                 _fail(f"{agent_set.name}: {f}")
-            all_failures.extend(f"{agent_set.name}: {f}" for f in failures)
-        else:
-            _ok(f"All agents in agent_set {agent_set.name!r} have a running service")
+            raise CheckFailed(
+                f"Agent set {agent_set.name!r}: services not all running after "
+                f"install. Not taking snapshot. Fix installer(s) or DB."
+            )
+        _ok("All agents in this set have a running service")
 
-    if all_failures:
-        raise CheckFailed(
-            f"{len(all_failures)} service check failure(s). Fix the live "
-            f"VM (install/start agents) before snapshotting — a snapshot "
-            f"taken now would bake in a broken state."
-        )
-
-    _section("Step - Create snapshots")
-    provider = _build_provider(session, credentials, server)
-    from orchestrator.models.orm import SnapshotORM
-    from orchestrator.services.snapshot_manager import SnapshotManager
-
-    created: List[Tuple[str, dict]] = []
-    mgr = SnapshotManager(credentials)
-    hostname_safe = _sanitize(server.hostname)
-    from orchestrator.models.orm import LabORM
-    lab = session.get(LabORM, server.lab_id)
-    for agent_set in agent_sets:
-        set_safe = _sanitize(agent_set.name)
-        snap_name = f"test_{hostname_safe}_{runname}_{set_safe}"
-        _info(f"Creating snapshot {snap_name!r} on {server.hostname}...")
+        # 5. Take snapshot
+        _info(f"Step 4/5: Take snapshot {snap_name!r}")
         try:
-            # SnapshotManager.take_snapshot handles hypervisor create +
-            # DB sync + SnapshotORM lookup so revert can find it later.
             snap_row = mgr.take_snapshot(
-                session=session,
-                server=server,
-                lab=lab,
+                session=session, server=server, lab=lab,
                 name=snap_name,
                 description=(
                     f"test snapshot: runname={runname} agent_set={agent_set.name} "
@@ -425,13 +645,18 @@ def mode_create(session, credentials):
                 ),
             )
             if snap_row is None:
-                raise RuntimeError("take_snapshot returned None (sync_tree didn't find it)")
-            _ok(f"Created snapshot id={snap_row.id} name={snap_row.name!r} provider_ref={snap_row.provider_ref}")
+                raise RuntimeError("take_snapshot returned None")
+            _ok(f"Created snapshot id={snap_row.id} provider_ref={snap_row.provider_ref}")
             created.append((snap_name, snap_row.provider_ref))
         except Exception as e:
             _fail(f"create_snapshot failed for {snap_name}: {e}")
-            _warn("Aborting — partial snapshots may exist. Use mode 2 (delete) to clean up.")
+            _warn("Aborting. Use mode 2 (delete) to clean up any partial snapshots.")
             raise
+
+        _info(
+            f"Step 5/5: Agent_set {agent_set.name!r} done. "
+            f"Next agent_set (if any) will revert back to OS baseline."
+        )
 
     _section("RESULT — Create")
     _ok(f"Created {len(created)} test snapshot(s):")
@@ -614,7 +839,8 @@ def main():
     session = SessionLocal()
 
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    run_root = Path(SCRIPT_DIR) / "snapshot_tester_runs" / ts
+    base = _pick_writable_run_root(Path(SCRIPT_DIR) / "snapshot_tester_runs")
+    run_root = base / ts
     T = Transcript(run_root)
     _section(f"snapshot_tester.py  run={ts}")
     _info(f"Transcript: {run_root / 'transcript.log'}")
@@ -650,7 +876,7 @@ def main():
             mode = mode_from_arg
 
         if mode == "create":
-            mode_create(session, credentials)
+            mode_create(session, credentials, run_root)
         elif mode == "delete":
             mode_delete(session, credentials)
         elif mode == "revert":
