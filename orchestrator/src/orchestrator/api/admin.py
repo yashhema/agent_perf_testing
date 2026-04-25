@@ -829,9 +829,13 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
                 logger.warning("Hypervisor still has %d snapshots after cleanup for server %d",
                                len(remaining), server_id)
 
-        # --- Step 2: Wait for SSH ---
-        _update_status(server_id, f"2/{TOTAL}", "Waiting for SSH...")
-        wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=120)
+        # --- Step 2: Wait for SSH/WinRM (with post-revert recovery ladder) ---
+        _update_status(server_id, f"2/{TOTAL}", "Waiting for SSH/WinRM (with hard_reset fallback)...")
+        from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+        post_revert_wait_for_ssh(
+            provider, server.server_infra_ref,
+            server.ip_address, os_family, timeout_sec=120,
+        )
 
         # Create executor
         cred = credentials.get_server_credential(server.id, os_family)
@@ -1175,17 +1179,12 @@ def _open_firewall_inline(executor, os_family, port=8080):
         )
 
 
-def _check_no_agents_running_inline(
-    executor, os_family, os_vendor_family, session,
-):
-    """Pre-snapshot guard for server-prep. Walks every AgentORM and its
-    AgentDetectionRuleORM rows. For each rule whose os_regex matches
-    "{vendor} {family}" lower-cased, run the matching service-list
-    probe. If any rule reports a running service, raise RuntimeError
-    naming the agents + evidence — the OS baseline must not contain
-    any agents, or every downstream test + snapshot_tester run will
-    inherit the contamination.
-    """
+def _detect_running_agents(executor, os_family, os_vendor_family, session):
+    """Walk every AgentORM and probe its os_regex-matching detection
+    rules on the live target. Returns list of dicts:
+        {agent, rule, evidence_str}
+    Each item represents one running agent (one entry per agent at most;
+    we break after first matching rule). Empty list = clean."""
     import re as _re
     from orchestrator.models.orm import AgentORM, AgentDetectionRuleORM
 
@@ -1193,7 +1192,7 @@ def _check_no_agents_running_inline(
     logger.info("Pre-snapshot agent check: os_string=%r", os_str)
 
     agents = session.query(AgentORM).all()
-    contaminants = []
+    found = []
     for agent in agents:
         rules = (
             session.query(AgentDetectionRuleORM)
@@ -1233,27 +1232,169 @@ def _check_no_agents_running_inline(
             if os_family == "windows":
                 running_lines = [l for l in stdout.splitlines() if l.startswith("RUNNING:")]
                 if running_lines:
-                    contaminants.append(
-                        f"{agent.name!r} (rule#{rule.id} service_regex={rule.service_regex!r}): "
-                        f"{'; '.join(running_lines)}"
-                    )
-                    break  # One rule is enough per agent
+                    found.append({
+                        "agent": agent, "rule": rule,
+                        "evidence": "; ".join(running_lines),
+                    })
+                    break
             else:
                 if stdout and stdout != "NONE":
                     first_line = stdout.splitlines()[0]
-                    contaminants.append(
-                        f"{agent.name!r} (rule#{rule.id} service_regex={rule.service_regex!r}): "
-                        f"{first_line}"
-                    )
+                    found.append({
+                        "agent": agent, "rule": rule,
+                        "evidence": first_line,
+                    })
                     break
+    return found
 
-    if contaminants:
-        raise RuntimeError(
-            "Pre-snapshot check found existing agents running on the server. "
-            "The OS baseline must be clean — uninstall all agents before "
-            "running prepare. Found: " + " | ".join(contaminants)
+
+def _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, session):
+    """For each detected agent, find its AgentInstallerORM matching the
+    server's installer-style OS string ('{vendor}/{major}'), and if it
+    has an uninstall_command, run it. Best-effort — failures are
+    logged but don't raise. Re-check afterwards decides truth."""
+    import re as _re
+    from orchestrator.core.agent_installer_runner import (
+        DEFAULT_TIMEOUT_SEC, run_command_list,
+    )
+    from orchestrator.models.orm import AgentInstallerORM, ServerORM
+    from urllib.parse import urlparse
+    import os as _os
+    import tempfile
+
+    # Need a server row to derive os_match_regex string. Caller has it
+    # via session/context but we use vendor+os_family as proxy here.
+    # The installer-style format is '{vendor}/{major}' but server-prep
+    # may not have major version yet. Try a few permutations.
+    server = session.query(ServerORM).filter(
+        ServerORM.os_vendor_family == os_vendor_family,
+        ServerORM.os_family == os_family,
+    ).first()
+    target_os_strings = []
+    if server:
+        if server.os_major_ver:
+            target_os_strings.append(f"{server.os_vendor_family}/{server.os_major_ver}")
+        target_os_strings.append(server.os_vendor_family or "")
+    target_os_strings.append(f"{os_vendor_family or ''}/{os_family}")
+    target_os_strings.append(os_vendor_family or "")
+    target_os_strings = [s for s in target_os_strings if s]
+
+    def _url_basename(url):
+        return _os.path.basename(urlparse(url or "").path) or "pkg"
+
+    for entry in detected:
+        agent = entry["agent"]
+        candidates = (
+            session.query(AgentInstallerORM)
+            .filter(AgentInstallerORM.agent_id == agent.id)
+            .all()
         )
-    logger.info("Pre-snapshot agent check passed — no agents running on target")
+        installer = None
+        for inst in candidates:
+            for s in target_os_strings:
+                try:
+                    if _re.search(inst.os_match_regex, s):
+                        installer = inst
+                        break
+                except _re.error:
+                    continue
+            if installer:
+                break
+        if installer is None:
+            logger.warning(
+                "Uninstall: agent %r has no installer matching server OS — "
+                "cannot auto-uninstall, skipping. Admin must uninstall manually.",
+                agent.name,
+            )
+            continue
+        if not installer.uninstall_command:
+            logger.warning(
+                "Uninstall: installer #%d for agent %r has no uninstall_command "
+                "defined — cannot auto-uninstall, skipping.",
+                installer.id, agent.name,
+            )
+            continue
+
+        agent_pkg_path = (
+            (installer.agent_package_extraction_path or "").rstrip("/")
+            + "/" + _url_basename(installer.agent_package_url)
+        )
+        placeholders = {
+            "agent_package_url": installer.agent_package_url,
+            "agent_package": agent_pkg_path,
+            "agent_extract_dir": installer.agent_package_extraction_path,
+        }
+        if installer.script_package_url:
+            script_pkg_path = (
+                (installer.script_package_extraction_path or "").rstrip("/")
+                + "/" + _url_basename(installer.script_package_url)
+            )
+            placeholders.update({
+                "script_package_url": installer.script_package_url,
+                "script_package": script_pkg_path,
+                "script_extract_dir": installer.script_package_extraction_path,
+            })
+        timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
+
+        log_dir = Path(tempfile.gettempdir()) / "server_prep_uninstall" / agent.name
+        log_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "Uninstall: running uninstall_command for agent %r (installer #%d, %d step(s))",
+            agent.name, installer.id, len(installer.uninstall_command),
+        )
+        try:
+            result = run_command_list(
+                installer.uninstall_command,
+                executor=executor, placeholders=placeholders,
+                log_dir=log_dir, timeout_sec=timeout,
+            )
+            if result.success:
+                logger.info("Uninstall: agent %r uninstall_command succeeded", agent.name)
+            else:
+                logger.warning(
+                    "Uninstall: agent %r uninstall_command failed at step %d: %s",
+                    agent.name, result.failed_index, result.failure_reason,
+                )
+        except Exception as e:
+            logger.warning("Uninstall: agent %r uninstall raised: %s", agent.name, e)
+
+
+def _check_no_agents_running_inline(executor, os_family, os_vendor_family, session):
+    """Pre-snapshot guard. Detect, attempt uninstall on hits, re-check.
+    Raises RuntimeError ONLY if agents are still detected after uninstall
+    (or after detection if no uninstall could be attempted)."""
+    detected = _detect_running_agents(executor, os_family, os_vendor_family, session)
+    if not detected:
+        logger.info("Pre-snapshot agent check passed — no agents running on target")
+        return
+
+    summary = ", ".join(
+        f"{e['agent'].name!r} (rule#{e['rule'].id} {e['rule'].service_regex!r})"
+        for e in detected
+    )
+    logger.warning(
+        "Pre-snapshot: found %d running agent(s): %s. Attempting uninstall.",
+        len(detected), summary,
+    )
+    _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, session)
+
+    still_running = _detect_running_agents(executor, os_family, os_vendor_family, session)
+    if still_running:
+        chain = " | ".join(
+            f"{e['agent'].name!r} (rule#{e['rule'].id} service_regex="
+            f"{e['rule'].service_regex!r}): {e['evidence']}"
+            for e in still_running
+        )
+        raise RuntimeError(
+            "Pre-snapshot check: agents still running AFTER uninstall attempt. "
+            "Uninstall command(s) may be missing or broken. The OS baseline "
+            "must be clean — uninstall manually and retry. Still running: "
+            + chain
+        )
+    logger.info(
+        "Pre-snapshot: %d agent(s) successfully uninstalled and re-check passed",
+        len(detected),
+    )
 
 
 def _install_prereqs_inline(executor, os_family):
