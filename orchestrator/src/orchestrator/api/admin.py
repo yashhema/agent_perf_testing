@@ -662,7 +662,7 @@ def _update_status(server_id: int, step: str, step_name: str, state: str = "prep
 
 def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool = True):
     """Background thread: Revert → [Delete All] → Clean → Prepare → [Snapshot]."""
-    TOTAL = 10
+    TOTAL = 11
     session = SessionLocal()
 
     try:
@@ -899,12 +899,22 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
             _update_status(server_id, f"9/{TOTAL}", "Cleaning up processes and directories...")
             _cleanup_server_inline(executor, os_family, server.role.value)
 
+            # --- Step 10: Pre-snapshot agent check (refuse to bake a dirty baseline) ---
+            if take_snapshot:
+                _update_status(
+                    server_id, f"10/{TOTAL}",
+                    "Checking for pre-existing agents (baseline must be clean)...",
+                )
+                _check_no_agents_running_inline(
+                    executor, os_family, server.os_vendor_family, session,
+                )
+
         finally:
             executor.close()
 
-        # --- Step 10: Take snapshot (optional) ---
+        # --- Step 11: Take snapshot (optional) ---
         if take_snapshot:
-            _update_status(server_id, f"10/{TOTAL}", "Taking root snapshot...")
+            _update_status(server_id, f"11/{TOTAL}", "Taking root snapshot...")
             os_label = f"{vendor}{major}" if vendor else os_family
             snap_name = f"root-{server.hostname}-{os_label}-{datetime.utcnow().strftime('%Y%m%d')}"
             description = f"Root snapshot — prepared {datetime.utcnow().strftime('%Y-%m-%d')}"
@@ -1150,6 +1160,87 @@ def _open_firewall_inline(executor, os_family, port=8080):
             f"sudo iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || "
             f"sudo iptables -I INPUT -p tcp --dport {port} -j ACCEPT"
         )
+
+
+def _check_no_agents_running_inline(
+    executor, os_family, os_vendor_family, session,
+):
+    """Pre-snapshot guard for server-prep. Walks every AgentORM and its
+    AgentDetectionRuleORM rows. For each rule whose os_regex matches
+    "{vendor} {family}" lower-cased, run the matching service-list
+    probe. If any rule reports a running service, raise RuntimeError
+    naming the agents + evidence — the OS baseline must not contain
+    any agents, or every downstream test + snapshot_tester run will
+    inherit the contamination.
+    """
+    import re as _re
+    from orchestrator.models.orm import AgentORM, AgentDetectionRuleORM
+
+    os_str = f"{os_vendor_family or ''} {os_family}".strip().lower()
+    logger.info("Pre-snapshot agent check: os_string=%r", os_str)
+
+    agents = session.query(AgentORM).all()
+    contaminants = []
+    for agent in agents:
+        rules = (
+            session.query(AgentDetectionRuleORM)
+            .filter(AgentDetectionRuleORM.agent_id == agent.id)
+            .all()
+        )
+        matched_rules = []
+        for r in rules:
+            try:
+                if _re.search(r.os_regex, os_str, _re.IGNORECASE):
+                    matched_rules.append(r)
+            except _re.error:
+                continue
+        if not matched_rules:
+            continue
+        for rule in matched_rules:
+            if os_family == "windows":
+                probe_cmd = (
+                    'powershell -Command "'
+                    f"$matches = Get-Service | Where-Object {{ $_.Name -match '{rule.service_regex}' }}; "
+                    "$running = $matches | Where-Object { $_.Status -eq 'Running' }; "
+                    "if ($running) { foreach ($s in $running) { Write-Host ('RUNNING: ' + $s.Name) } } "
+                    "else { Write-Host 'NONE' }"
+                    '"'
+                )
+            else:
+                probe_cmd = (
+                    "systemctl list-units --type=service --state=running --no-pager --no-legend "
+                    f"2>/dev/null | grep -iE '{rule.service_regex}' || echo NONE"
+                )
+            try:
+                result = executor.execute(probe_cmd, timeout_sec=30)
+            except Exception as e:
+                logger.warning("Agent probe raised for %s rule#%d: %s", agent.name, rule.id, e)
+                continue
+            stdout = (result.stdout or "").strip()
+            if os_family == "windows":
+                running_lines = [l for l in stdout.splitlines() if l.startswith("RUNNING:")]
+                if running_lines:
+                    contaminants.append(
+                        f"{agent.name!r} (rule#{rule.id} service_regex={rule.service_regex!r}): "
+                        f"{'; '.join(running_lines)}"
+                    )
+                    break  # One rule is enough per agent
+            else:
+                if stdout and stdout != "NONE":
+                    first_line = stdout.splitlines()[0]
+                    contaminants.append(
+                        f"{agent.name!r} (rule#{rule.id} service_regex={rule.service_regex!r}): "
+                        f"{first_line}"
+                    )
+                    break
+
+    if contaminants:
+        raise RuntimeError(
+            "Pre-snapshot check found existing agents running on the server. "
+            "The OS baseline must be clean — uninstall all agents before "
+            "running prepare. Found: " + " | ".join(contaminants)
+        )
+    logger.info("Pre-snapshot agent check passed — no agents running on target")
 
 
 def _install_prereqs_inline(executor, os_family):
