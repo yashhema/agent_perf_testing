@@ -367,6 +367,7 @@ async function renderTargetServers(targets) {
         <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify (read-only): connectivity, firewall, Java, data dirs"><i class="bi bi-check-circle"></i></button>
         <button class="btn btn-sm btn-outline-warning me-1" onclick="verifyServer(${s.id}, true)" title="Verify & auto-fix: opens firewall, creates data subdirs"><i class="bi bi-wrench"></i></button>
         ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
+        ${s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-warning me-1" onclick="revertToOsSnapshot(${s.id})" title="Revert this server to its OS baseline snapshot"><i class="bi bi-arrow-counterclockwise"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
       </td>
     </tr>`;
@@ -728,6 +729,32 @@ async function verifyServer(serverId, autoFix = false) {
 }
 
 // --- Take Root Snapshot (per server, only when no root snapshot) ---
+
+async function revertToOsSnapshot(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  if (!s) return;
+  if (!confirm(
+    `Revert ${s.hostname} to its OS baseline snapshot?\n\n` +
+    `This drops all current state on the VM. Uses post_revert_wait_for_ssh ` +
+    `(grace + hard_reset ladder) to verify the VM is reachable afterwards.`
+  )) return;
+
+  const panel = document.getElementById('prepare-panel');
+  panel.style.display = '';
+  document.getElementById('prepare-panel-title').textContent = `Revert to OS: ${s.hostname}`;
+  _prepareServerId = serverId;
+
+  try {
+    await API.post(`/api/admin/servers/${serverId}/revert-to-os-snapshot`, {});
+    showPrepareProgress();
+  } catch (e) {
+    document.getElementById('prepare-panel-step').textContent = 'Failed';
+    document.getElementById('prepare-panel-step').className = 'badge bg-danger';
+    document.getElementById('prepare-panel-body').innerHTML =
+      `<div class="text-center py-2"><i class="bi bi-x-circle text-danger"></i> ${escHtml(e.message)}</div>`;
+  }
+}
+
 
 async function takeRootSnapshot(serverId) {
   const s = _servers.find(x => x.id === serverId);

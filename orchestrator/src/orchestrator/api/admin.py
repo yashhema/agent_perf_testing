@@ -391,6 +391,156 @@ def prepare_and_snapshot(
     return {"status": "started", "server_id": server_id}
 
 
+def _revert_to_os_bg(server_id: int):
+    """Background thread: revert this server to its OS root snapshot
+    (parent_id IS NULL), wait for ready, then run the canonical
+    post_revert_wait_for_ssh ladder so VM is verified reachable
+    after the revert. Status is published via the same _prepare_status
+    dict the prepare flow uses, so the UI polling code can be reused.
+    """
+    TOTAL = 4
+    session = SessionLocal()
+    try:
+        from orchestrator.config.settings import load_config
+        from orchestrator.config.credentials import CredentialsStore
+        from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+        from orchestrator.infra.hypervisor import create_hypervisor_provider
+        import os as _os
+
+        server = session.get(ServerORM, server_id)
+        if not server:
+            raise RuntimeError(f"Server {server_id} not found")
+        lab = session.get(LabORM, server.lab_id)
+
+        # Resolve OS root snapshot (parent_id IS NULL, scoped to this server)
+        _update_status(server_id, f"1/{TOTAL}", "Resolving OS baseline snapshot...")
+        rows = (
+            session.query(SnapshotORM)
+            .filter(
+                SnapshotORM.server_id == server.id,
+                SnapshotORM.parent_id.is_(None),
+            )
+            .all()
+        )
+        if not rows:
+            raise RuntimeError(
+                f"No OS baseline snapshot (parent_id IS NULL) for server "
+                f"'{server.hostname}'. Run Prepare with 'Take Snapshot' first."
+            )
+        if len(rows) > 1:
+            raise RuntimeError(
+                f"Server '{server.hostname}' has {len(rows)} root snapshots "
+                f"(ids={[r.id for r in rows]}); expected exactly 1."
+            )
+        snap = rows[0]
+        logger.info(
+            "Revert-to-OS: server=%s snapshot=#%d name=%r",
+            server.hostname, snap.id, snap.name,
+        )
+
+        config_path = _os.path.join(
+            _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(
+                _os.path.abspath(__file__))))),
+            "config", "orchestrator.yaml",
+        )
+        config = load_config(config_path)
+        cred_path = _os.path.join(_os.path.dirname(config_path), "credentials.json")
+        credentials = CredentialsStore(cred_path)
+        hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+        provider = create_hypervisor_provider(
+            hypervisor_type=lab.hypervisor_type.value,
+            url=lab.hypervisor_manager_url,
+            port=lab.hypervisor_manager_port,
+            credential=hyp_cred,
+        )
+
+        # Step 2: hypervisor revert
+        _update_status(server_id, f"2/{TOTAL}", f"Reverting to {snap.name!r}...")
+        new_ip = provider.restore_snapshot(server.server_infra_ref, snap.provider_ref)
+
+        # Step 3: wait for VM ready (with one auto hard_reset fallback)
+        _update_status(server_id, f"3/{TOTAL}", "Waiting for VM running...")
+        try:
+            ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+        except Exception as e:
+            ready = False
+            logger.warning("wait_for_vm_ready raised: %s", e)
+        if not ready:
+            logger.warning("VM not running in 300s; issuing hard_reset")
+            provider.hard_reset(server.server_infra_ref)
+            ready = provider.wait_for_vm_ready(server.server_infra_ref, timeout_sec=300)
+            if not ready:
+                raise RuntimeError("VM did not reach running even after hard_reset")
+        if new_ip and new_ip != server.ip_address:
+            logger.info(
+                "IP changed on revert: %s -> %s (committing)",
+                server.ip_address, new_ip,
+            )
+            server.ip_address = new_ip
+            session.commit()
+
+        # Step 4: post_revert_wait_for_ssh — grace + escalation ladder
+        _update_status(
+            server_id, f"4/{TOTAL}",
+            "Verifying SSH/WinRM reachable (with hard_reset fallback)...",
+        )
+        post_revert_wait_for_ssh(
+            provider, server.server_infra_ref,
+            server.ip_address, server.os_family.value, timeout_sec=120,
+        )
+
+        _update_status(
+            server_id, f"{TOTAL}/{TOTAL}",
+            f"Reverted to {snap.name!r}, VM reachable at {server.ip_address}",
+            state="completed",
+        )
+        logger.info(
+            "Revert-to-OS complete: server=%s host=%s",
+            server.hostname, server.ip_address,
+        )
+
+    except Exception as e:
+        logger.error("Revert-to-OS failed for server %d: %s", server_id, e, exc_info=True)
+        _update_status(server_id, "", str(e), state="failed", error=str(e))
+        try: session.rollback()
+        except Exception: pass
+    finally:
+        try: session.close()
+        except Exception: pass
+
+
+@router.post("/servers/{server_id}/revert-to-os-snapshot")
+def revert_to_os_snapshot(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Start background revert-to-OS-snapshot flow.
+
+    Verification: post_revert_wait_for_ssh (grace + hard_reset ladder)
+    matches every other revert path in the orchestrator. Status
+    polled via the same /prepare-status endpoint the UI already uses.
+    """
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    current = _prepare_status.get(server_id, {})
+    if current.get("state") == "preparing":
+        raise HTTPException(
+            status_code=409,
+            detail="A prepare or revert is already in progress for this server",
+        )
+
+    _prepare_status[server_id] = {
+        "state": "preparing", "step": "0/4", "step_name": "Starting...", "error": None,
+    }
+    thread = threading.Thread(
+        target=_revert_to_os_bg, args=(server_id,), daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "server_id": server_id}
+
+
 @router.post("/servers/{server_id}/prepare-only")
 def prepare_only(
     server_id: int,
