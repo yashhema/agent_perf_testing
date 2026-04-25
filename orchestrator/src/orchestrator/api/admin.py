@@ -764,6 +764,78 @@ def verify_server(
                 detail = ("Present" if ok else f"Missing [raw='{raw}']") + fix_msg
                 checks.append({"name": path, "ok": ok, "detail": detail})
 
+        # Agents present on the live VM — read-only detection always,
+        # uninstall attempted in auto_fix mode. Reuses the same helpers
+        # _prepare_snapshot_bg uses at Step 10, so behavior is consistent.
+        try:
+            detected = _detect_running_agents(
+                executor, os_family, server.os_vendor_family, session,
+            )
+        except Exception as e:
+            checks.append({"name": "Agent presence", "ok": False,
+                           "detail": f"detection raised: {e}"})
+            detected = []
+
+        if not detected:
+            checks.append({
+                "name": "Agent presence", "ok": True,
+                "detail": "No agents running (clean)",
+            })
+        else:
+            agent_summary = ", ".join(
+                f"{e['agent'].name!r}" for e in detected
+            )
+            if auto_fix:
+                try:
+                    _attempt_uninstall_agents(
+                        executor, os_family, server.os_vendor_family,
+                        detected, session,
+                    )
+                    fixes_applied.append(f"uninstall_agents:{len(detected)}")
+                    still = _detect_running_agents(
+                        executor, os_family, server.os_vendor_family, session,
+                    )
+                except Exception as e:
+                    still = detected  # uninstall raised — assume nothing changed
+                    checks.append({
+                        "name": "Agent uninstall", "ok": False,
+                        "detail": f"uninstall raised: {e}",
+                    })
+                if not still:
+                    checks.append({
+                        "name": "Agent presence", "ok": True,
+                        "detail": (
+                            f"Found {len(detected)} agent(s) ({agent_summary}); "
+                            f"auto-uninstalled successfully (re-check clean)."
+                        ),
+                    })
+                else:
+                    still_summary = "; ".join(
+                        f"{e['agent'].name!r} (rule#{e['rule'].id} "
+                        f"service_regex={e['rule'].service_regex!r}): {e['evidence']}"
+                        for e in still
+                    )
+                    checks.append({
+                        "name": "Agent presence", "ok": False,
+                        "detail": (
+                            f"Found {len(detected)} agent(s); auto-uninstall "
+                            f"left {len(still)} still running. {still_summary}"
+                        ),
+                    })
+            else:
+                summary = "; ".join(
+                    f"{e['agent'].name!r} (rule#{e['rule'].id} "
+                    f"service_regex={e['rule'].service_regex!r}): {e['evidence']}"
+                    for e in detected
+                )
+                checks.append({
+                    "name": "Agent presence", "ok": False,
+                    "detail": (
+                        f"Found {len(detected)} agent(s) running: {summary}. "
+                        f"Run with auto_fix=true to attempt uninstall."
+                    ),
+                })
+
     except Exception as e:
         checks.append({"name": "Error", "ok": False, "detail": str(e)})
     finally:
