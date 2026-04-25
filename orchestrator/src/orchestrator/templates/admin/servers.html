@@ -596,6 +596,10 @@ async function startPrepareExec() {
   const panel = document.getElementById('prepare-panel');
   panel.style.display = '';
 
+  // Track per-server outcomes so the final summary reflects reality.
+  const failures = [];   // [{label, error}]
+  const successes = [];  // [label]
+
   for (let i = 0; i < selectedIds.length; i++) {
     const sid = selectedIds[i];
     const s = _servers.find(x => x.id === sid);
@@ -611,7 +615,7 @@ async function startPrepareExec() {
       _prepareServerId = sid;
 
       // Poll until done
-      await new Promise((resolve) => {
+      const finalStatus = await new Promise((resolve) => {
         const poll = setInterval(async () => {
           try {
             const status = await API.get(`/api/admin/servers/${sid}/prepare-status`);
@@ -623,12 +627,12 @@ async function startPrepareExec() {
               step.className = 'badge bg-success';
               body.innerHTML = `<div class="text-center py-2"><i class="bi bi-check-circle text-success"></i> ${escHtml(label)} done</div>`;
               clearInterval(poll);
-              resolve();
+              resolve(status);
             } else if (status.state === 'failed') {
               step.className = 'badge bg-danger';
               body.innerHTML = `<div class="text-center py-2"><i class="bi bi-x-circle text-danger"></i> ${escHtml(label)} failed: ${escHtml(status.error || '')}</div>`;
               clearInterval(poll);
-              resolve();
+              resolve(status);
             } else {
               step.className = 'badge bg-primary';
               body.innerHTML = `<div class="text-center py-2"><div class="spinner-border spinner-border-sm text-primary me-2"></div>${escHtml(status.step_name || 'Working...')}</div>`;
@@ -636,15 +640,49 @@ async function startPrepareExec() {
           } catch { /* polling error */ }
         }, 3000);
       });
+      if (finalStatus && finalStatus.state === 'failed') {
+        failures.push({label, error: finalStatus.error || 'unknown error'});
+      } else {
+        successes.push(label);
+      }
     } catch (e) {
       showToast(`Failed for ${label}: ${e.message}`, 'danger');
+      failures.push({label, error: e.message});
     }
   }
 
-  document.getElementById('prepare-panel-title').textContent = 'Prepare Complete';
-  document.getElementById('prepare-panel-step').textContent = `${selectedIds.length} servers`;
-  document.getElementById('prepare-panel-step').className = 'badge bg-success';
-  document.getElementById('prepare-panel-body').innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">All servers processed.</p></div>';
+  // Render the FINAL summary based on actual outcomes — green only
+  // when zero failures; otherwise red panel listing each failure so
+  // the admin can't miss it.
+  const titleEl = document.getElementById('prepare-panel-title');
+  const stepEl = document.getElementById('prepare-panel-step');
+  const bodyEl = document.getElementById('prepare-panel-body');
+  if (failures.length === 0) {
+    titleEl.textContent = 'Prepare Complete';
+    stepEl.textContent = `${successes.length}/${selectedIds.length} servers`;
+    stepEl.className = 'badge bg-success';
+    bodyEl.innerHTML = '<div class="text-center py-2"><i class="bi bi-check-circle-fill text-success" style="font-size:1.5rem"></i><p class="mt-1">All servers processed.</p></div>';
+  } else {
+    titleEl.textContent = 'Prepare FINISHED WITH FAILURES';
+    stepEl.textContent = `${failures.length}/${selectedIds.length} failed`;
+    stepEl.className = 'badge bg-danger';
+    const failList = failures.map(f =>
+      `<li><strong>${escHtml(f.label)}</strong>: ${escHtml(f.error)}</li>`
+    ).join('');
+    const okSummary = successes.length > 0
+      ? `<p class="mb-1 text-muted">Succeeded (${successes.length}): ${successes.map(escHtml).join(', ')}</p>`
+      : '';
+    bodyEl.innerHTML = `
+      <div class="py-2">
+        <div class="text-center mb-2">
+          <i class="bi bi-x-circle-fill text-danger" style="font-size:1.5rem"></i>
+        </div>
+        ${okSummary}
+        <p class="mb-1"><strong>Failed (${failures.length}):</strong></p>
+        <ul class="mb-0 small">${failList}</ul>
+      </div>
+    `;
+  }
   await loadServers();
 }
 

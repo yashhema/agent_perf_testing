@@ -753,7 +753,7 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
                 BaselineExecutionResultORM, BaselineTestRunLoadProfileORM,
                 BaselineTestRunORM, BaselineTestRunTargetORM,
                 CalibrationResultORM, ComparisonResultORM,
-                SnapshotProfileDataORM,
+                SnapshotProfileDataORM, TestRunStageRetryORM,
             )
 
             # Find all test runs that reference this server (as target)
@@ -762,9 +762,22 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
             ).all()
             test_run_ids = list({tl.baseline_test_run_id for tl in target_links})
 
+            # TestRunStageRetryORM has FKs to both baseline_test_runs.id
+            # AND servers.id. Wipe rows for THIS server up front (covers
+            # both the test_run path below AND any straggler rows whose
+            # test_run no longer exists but server FK still pins them).
+            session.query(TestRunStageRetryORM).filter(
+                TestRunStageRetryORM.server_id == server_id,
+            ).delete(synchronize_session='fetch')
+
             if test_run_ids:
                 logger.info("Deleting %d test runs referencing server %d", len(test_run_ids), server_id)
                 for run_id in test_run_ids:
+                    # Stage retries reference test_run_id too — clear
+                    # before deleting the test_run.
+                    session.query(TestRunStageRetryORM).filter(
+                        TestRunStageRetryORM.test_run_id == run_id,
+                    ).delete(synchronize_session='fetch')
                     session.query(CalibrationResultORM).filter(
                         CalibrationResultORM.baseline_test_run_id == run_id,
                     ).delete(synchronize_session='fetch')
