@@ -2991,6 +2991,85 @@ def list_test_batch_agent_steps(
     return rows
 
 
+@router.post("/test-batches/{batch_id}/delete-snapshots")
+def delete_test_batch_snapshots(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Delete every per-(server, agent_set) snapshot taken by Phase A
+    for this batch. Refuses if any child runs reference these snapshots.
+    Resets each TBSSS row back to 'pending' so the batch can be re-run
+    or cleanly cancelled."""
+    from orchestrator.services.snapshot_manager import SnapshotManager
+    from orchestrator import app as _app
+
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status in ("generating_snapshots", "creating_tests", "running"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Refusing to delete snapshots while batch is '{batch.status}'. Cancel first.",
+        )
+
+    children = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .all()
+    )
+    if children:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot delete snapshots: {len(children)} child test run(s) "
+                f"already reference them. Delete child runs first."
+            ),
+        )
+
+    rows = (
+        session.query(TestBatchServerSnapshotStatusORM)
+        .filter(TestBatchServerSnapshotStatusORM.batch_id == batch_id)
+        .all()
+    )
+
+    lab = session.get(LabORM, batch.lab_id)
+    snap_mgr = SnapshotManager(_app.credentials)
+
+    deleted, skipped, failures = 0, 0, []
+    for row in rows:
+        if not row.snapshot_id:
+            skipped += 1
+            row.status = "pending"
+            continue
+        snap = session.get(SnapshotORM, row.snapshot_id)
+        server = session.get(ServerORM, row.server_id)
+        if snap is None or server is None:
+            failures.append({
+                "row_id": row.id,
+                "reason": "snapshot or server row missing",
+            })
+            continue
+        try:
+            snap_mgr.delete_snapshot(session, server, lab, snap)
+            row.snapshot_id = None
+            row.status = "pending"
+            row.completed_at = None
+            row.failure_reason = None
+            deleted += 1
+        except Exception as e:
+            failures.append({
+                "row_id": row.id, "snapshot_id": snap.id,
+                "snapshot_name": snap.name, "reason": str(e),
+            })
+
+    session.commit()
+    return {
+        "batch_id": batch_id,
+        "deleted": deleted,
+        "skipped_no_snapshot": skipped,
+        "failed": failures,
+    }
+
+
 @router.delete("/test-batches/{batch_id}", status_code=status.HTTP_204_NO_CONTENT)
 def cancel_test_batch(batch_id: int, session: Session = Depends(get_session)):
     batch = session.get(TestBatchORM, batch_id)

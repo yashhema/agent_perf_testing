@@ -28,6 +28,10 @@
   <button class="btn btn-sm btn-outline-danger" id="btn-cancel" onclick="actCancel()">
     <i class="bi bi-x-circle me-1"></i>Cancel
   </button>
+  <button class="btn btn-sm btn-outline-danger" id="btn-delete-snapshots" onclick="actDeleteSnapshots()"
+          title="Delete every snapshot Phase A took for this batch (hypervisor + DB archive). Refused if child runs reference them.">
+    <i class="bi bi-trash me-1"></i>Delete All Snapshots
+  </button>
   <a class="btn btn-sm btn-outline-secondary" id="btn-logs" href="#" onclick="loadLogs(event)">
     <i class="bi bi-journal-text me-1"></i>View Logs
   </a>
@@ -338,6 +342,23 @@ async function actCancel() {
   if (!confirm('Cancel this grouped test?')) return;
   try { await API.delete('/api/admin/test-batches/' + BATCH_ID); showToast('Cancelled'); await refreshAll(); }
   catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function actDeleteSnapshots() {
+  if (!confirm(
+    'Delete EVERY Phase A snapshot for this batch from the hypervisor?\n\n' +
+    'This is destructive. DB rows are archived (is_archived=true) so the\n' +
+    'history is preserved, but the snapshots themselves go away. Refused\n' +
+    'if any child test runs already reference them.'
+  )) return;
+  try {
+    const r = await API.post('/api/admin/test-batches/' + BATCH_ID + '/delete-snapshots', {});
+    let msg = `Deleted ${r.deleted} snapshot(s); skipped ${r.skipped_no_snapshot}`;
+    if (r.failed && r.failed.length) msg += `; ${r.failed.length} failed (see console)`;
+    showToast(msg, r.failed && r.failed.length ? 'warning' : 'success');
+    if (r.failed && r.failed.length) console.warn('delete-snapshots failures', r.failed);
+    await refreshAll();
+  } catch (e) { showToast(e.message, 'danger'); }
 }
 
 async function loadLogs(ev) {
