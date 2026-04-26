@@ -23,6 +23,7 @@ const API = {
     if (resp.status === 204) return null;
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+      console.error('API error', method, path, resp.status, err);
       throw new Error(formatApiError(err));
     }
     return resp.json();
