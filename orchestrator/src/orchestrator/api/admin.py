@@ -398,13 +398,15 @@ def _revert_to_os_bg(server_id: int):
     after the revert. Status is published via the same _prepare_status
     dict the prepare flow uses, so the UI polling code can be reused.
     """
-    TOTAL = 4
+    TOTAL = 5
     session = SessionLocal()
     try:
         from orchestrator.config.settings import load_config
         from orchestrator.config.credentials import CredentialsStore
         from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
         from orchestrator.infra.hypervisor import create_hypervisor_provider
+        from orchestrator.infra.remote_executor import create_executor
+        from orchestrator.services.agent_presence import detect_all_agents
         import os as _os
 
         server = session.get(ServerORM, server_id)
@@ -489,13 +491,52 @@ def _revert_to_os_bg(server_id: int):
             server.ip_address, server.os_family.value, timeout_sec=120,
         )
 
+        # Step 5: agent presence check — OS baseline is supposed to be
+        # clean. If anything is detected, the snapshot itself is dirty
+        # (or revert restored the wrong one). Fail with details so the
+        # user can fix the baseline rather than silently building on top.
+        _update_status(
+            server_id, f"5/{TOTAL}",
+            "Verifying OS baseline is clean (no agents running)...",
+        )
+        cred = credentials.get_server_credential(server.id, server.os_family.value)
+        executor = create_executor(
+            os_family=server.os_family.value,
+            host=server.ip_address,
+            username=cred.username,
+            password=cred.password,
+        )
+        try:
+            results = detect_all_agents(session, executor, server)
+            running = [r for r in results if r.running]
+        finally:
+            try: executor.close()
+            except Exception: pass
+
+        if running:
+            details = "; ".join(
+                f"{r.agent_name} ({r.evidence})" for r in running
+            )
+            msg = (
+                f"OS baseline is DIRTY — {len(running)} agent(s) detected "
+                f"running after revert to '{snap.name}': {details}. "
+                f"Fix the baseline snapshot before using it for tests."
+            )
+            logger.warning(msg)
+            _update_status(
+                server_id, f"{TOTAL}/{TOTAL}", msg,
+                state="failed", error=msg,
+            )
+            return
+
         _update_status(
             server_id, f"{TOTAL}/{TOTAL}",
-            f"Reverted to {snap.name!r}, VM reachable at {server.ip_address}",
+            f"Reverted to {snap.name!r}; VM reachable at {server.ip_address}; "
+            f"OS baseline verified clean (no agents running)",
             state="completed",
         )
         logger.info(
-            "Revert-to-OS complete: server=%s host=%s",
+            "Revert-to-OS complete: server=%s host=%s (baseline clean)",
             server.hostname, server.ip_address,
         )
 
