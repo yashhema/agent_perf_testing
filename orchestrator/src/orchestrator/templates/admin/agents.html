@@ -122,7 +122,7 @@
   <div class="modal-dialog">
     <div class="modal-content">
       <div class="modal-header">
-        <h5 class="modal-title">Add Detection Rule</h5>
+        <h5 class="modal-title" id="detection-modal-title">Add Detection Rule</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
       </div>
       <div class="modal-body">
@@ -168,7 +168,7 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-primary" onclick="saveDetectionRule()">Add Detection Rule</button>
+        <button type="button" class="btn btn-primary" id="detection-modal-save" onclick="saveDetectionRule()">Add Detection Rule</button>
       </div>
     </div>
   </div>
@@ -335,7 +335,10 @@ async function loadDetectionRules() {
                     : ''}
               </small>
             </div>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteDetectionRule(${r.id})" title="Delete"><i class="bi bi-trash"></i></button>
+            <div class="btn-group btn-group-sm">
+              <button class="btn btn-outline-secondary" onclick='editDetectionRule(${JSON.stringify(r)})' title="Edit"><i class="bi bi-pencil"></i></button>
+              <button class="btn btn-outline-danger" onclick="deleteDetectionRule(${r.id})" title="Delete"><i class="bi bi-trash"></i></button>
+            </div>
           </div>
         </div>
       </div>
@@ -343,13 +346,32 @@ async function loadDetectionRules() {
   } catch (e) { showToast(e.message, 'danger'); }
 }
 
+let _editingRuleId = null;
+
 function showAddDetectionRule() {
   if (!selectedAgentId) return;
+  _editingRuleId = null;
+  document.getElementById('detection-modal-title').textContent = 'Add Detection Rule';
+  document.getElementById('detection-modal-save').textContent = 'Add Detection Rule';
   document.getElementById('det-os-regex').value = '';
   document.getElementById('det-cmd-type').value = 'bash';
   document.getElementById('det-service-regex').value = '';
   document.getElementById('det-version-cmd').value = '';
   document.getElementById('det-monitored-dirs').value = '';
+  new bootstrap.Modal(document.getElementById('detection-modal')).show();
+}
+
+function editDetectionRule(rule) {
+  if (!selectedAgentId) return;
+  _editingRuleId = rule.id;
+  document.getElementById('detection-modal-title').textContent = `Edit Detection Rule #${rule.id}`;
+  document.getElementById('detection-modal-save').textContent = 'Save Changes';
+  document.getElementById('det-os-regex').value = rule.os_regex || '';
+  document.getElementById('det-cmd-type').value = rule.cmd_type || 'bash';
+  document.getElementById('det-service-regex').value = rule.service_regex || '';
+  document.getElementById('det-version-cmd').value = rule.version_cmd || '';
+  document.getElementById('det-monitored-dirs').value =
+    (rule.monitored_directories || []).join('\n');
   new bootstrap.Modal(document.getElementById('detection-modal')).show();
 }
 
@@ -361,16 +383,24 @@ async function saveDetectionRule() {
   const dirsRaw = document.getElementById('det-monitored-dirs').value;
   const monitoredDirs = dirsRaw.split('\n').map(s => s.trim()).filter(s => s.length > 0);
 
+  const body = {
+    os_regex: osRegex,
+    cmd_type: document.getElementById('det-cmd-type').value,
+    service_regex: serviceRegex,
+    version_cmd: document.getElementById('det-version-cmd').value.trim() || null,
+    monitored_directories: monitoredDirs.length > 0 ? monitoredDirs : null,
+  };
+
   try {
-    await API.post('/api/admin/agents/' + selectedAgentId + '/detection-rules', {
-      os_regex: osRegex,
-      cmd_type: document.getElementById('det-cmd-type').value,
-      service_regex: serviceRegex,
-      version_cmd: document.getElementById('det-version-cmd').value.trim() || null,
-      monitored_directories: monitoredDirs.length > 0 ? monitoredDirs : null,
-    });
-    showToast('Detection rule added');
+    if (_editingRuleId) {
+      await API.put('/api/admin/agent-detection-rules/' + _editingRuleId, body);
+      showToast('Detection rule updated');
+    } else {
+      await API.post('/api/admin/agents/' + selectedAgentId + '/detection-rules', body);
+      showToast('Detection rule added');
+    }
     bootstrap.Modal.getInstance(document.getElementById('detection-modal')).hide();
+    _editingRuleId = null;
     await loadDetectionRules();
     await loadAgents();
   } catch (e) { showToast(e.message, 'danger'); }

@@ -351,6 +351,43 @@ def _server_os_string(server) -> str:
     return f"{vendor} {fam}".strip().lower()
 
 
+def _print_monitoring_preview(server, agent_sets) -> None:
+    """For each (agent_set, agent), show which detection rule's
+    service_regex + monitored_directories will be used during real
+    tests. Helps the operator catch a missing rule, a wrong regex,
+    or empty monitored_directories BEFORE creating snapshots.
+    Pure-display helper; no DB writes, no remote commands."""
+    os_str = _server_os_string(server)
+    for s in agent_sets:
+        _emit("")
+        _emit(f"  agent_set: {s.name!r}  ({len(s.agents)} agent(s))")
+        for rel in s.agents:
+            agent = rel.agent
+            rules = list(agent.detection_rules or [])
+            matched = [
+                r for r in rules
+                if _os_regex_matches(r.os_regex, os_str)
+            ]
+            if not matched:
+                _warn(
+                    f"    {agent.name}: NO detection rule matches "
+                    f"server OS {os_str!r}. Tests will not capture this "
+                    f"agent's CPU/mem. Add a rule on the Agents page."
+                )
+                continue
+            for r in matched:
+                dirs = r.monitored_directories or []
+                dirs_str = (
+                    "[" + ", ".join(repr(d) for d in dirs) + "]"
+                    if dirs else "(none — syscall-hooking agent / no file workload)"
+                )
+                _emit(
+                    f"    {agent.name}  rule#{r.id}  "
+                    f"service_regex={r.service_regex!r}  "
+                    f"monitored_directories={dirs_str}"
+                )
+
+
 # ---------------------------------------------------------------------------
 # Service-running check (for CREATE mode)
 # ---------------------------------------------------------------------------
@@ -807,6 +844,16 @@ def mode_create(session, credentials, run_root: Path):
         "For each agent_set: revert to OS baseline -> install each agent -> "
         "verify services -> take snapshot test_{host}_{runname}_{setname}."
     )
+
+    _section("Monitoring coverage preview")
+    _info(
+        "What the emulator will track during tests against these snapshots. "
+        "service_regex feeds process_stats CPU/mem aggregation; "
+        "monitored_directories tells the emulator where to write file workload "
+        "for file-watching agents (CTE, PKWare, etc.)."
+    )
+    _print_monitoring_preview(server, agent_sets)
+
     if not _ask_yes_no("Proceed?", default_yes=False):
         _info("User cancelled.")
         return
