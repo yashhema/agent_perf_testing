@@ -350,12 +350,33 @@ async function loadViewMode(runId) {
     document.getElementById('sel-lab').value = run.lab_id;
     document.getElementById('sel-lab').dispatchEvent(new Event('change'));
 
+    // Set template type (denormalized from scenario.template_type by API)
+    if (run.template_type) {
+      const tmplSel = document.getElementById('sel-template');
+      if (tmplSel) tmplSel.value = run.template_type;
+    }
+
     // Set test type
     const ttRadio = document.querySelector(`input[name="test-type"][value="${run.test_type}"]`);
     if (ttRadio) { ttRadio.checked = true; onTestTypeChange(); }
 
     // Set cycle count
     document.getElementById('inp-cycle-count').value = run.cycle_count || 1;
+
+    // Surface agent_set context for grouped-test children — banner under
+    // the header so it's visible without per-target dropdown gymnastics.
+    if (run.agent_set_id) {
+      const banner = document.getElementById('inp-name')
+        .closest('.wizard-step') || document.body;
+      const note = document.createElement('div');
+      note.className = 'alert alert-info py-2 small mb-2';
+      note.innerHTML =
+        '<i class="bi bi-collection me-1"></i> This is a <strong>Grouped Test child</strong>'
+        + ' — agent set: <code>' + escHtml(run.agent_set_name || ('#' + run.agent_set_id))
+        + '</code>. Test snapshot has the agents installed; compare snapshot'
+        + ' is the parent OS baseline.';
+      banner.insertBefore(note, banner.firstChild);
+    }
 
     // Load parent run if set
     if (run.parent_run_id) {

@@ -185,7 +185,31 @@ def get_baseline_test_run(run_id: int, session: Session = Depends(get_session)):
     obj = session.get(BaselineTestRunORM, run_id)
     if not obj:
         raise HTTPException(status_code=404, detail="Baseline test run not found")
-    return obj
+    return _augment_baseline_test_run_response(session, obj)
+
+
+def _augment_baseline_test_run_response(session: Session, obj: BaselineTestRunORM):
+    """Augment ORM with denormalized fields not stored on the run itself:
+    - template_type    from scenario
+    - agent_set_id/name from TestBatchChildRunORM (only set for grouped-test
+                       children; None otherwise)
+    """
+    from orchestrator.api.schemas import BaselineTestRunResponse
+    from orchestrator.models.orm import ScenarioORM, TestBatchChildRunORM
+
+    resp = BaselineTestRunResponse.model_validate(obj)
+    scenario = session.get(ScenarioORM, obj.scenario_id) if obj.scenario_id else None
+    if scenario is not None:
+        resp.template_type = scenario.template_type
+    child_link = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.baseline_test_run_id == obj.id)
+        .first()
+    )
+    if child_link is not None:
+        resp.agent_set_id = child_link.agent_set_id
+        resp.agent_set_name = child_link.agent_set_name
+    return resp
 
 
 @router.post("/{run_id}/start")

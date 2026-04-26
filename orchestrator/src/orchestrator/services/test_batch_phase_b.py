@@ -17,6 +17,7 @@ from typing import Dict, List
 
 from sqlalchemy.orm import Session
 
+from orchestrator.models.enums import BaselineTestType
 from orchestrator.models.orm import (
     BaselineTestRunLoadProfileORM,
     BaselineTestRunORM,
@@ -93,12 +94,16 @@ def run_phase_b(session: Session, batch_id: int) -> None:
     batch_label = batch.name or f"batch{batch.id}"
 
     for order, agent_set in enumerate(agent_sets, start=1):
+        # Children always compare an agent-installed snapshot against the
+        # parent OS baseline. test_type is fixed to 'compare' regardless
+        # of the parent's type (the parent is always a 'new_baseline'
+        # OS test). scenario_id (and thus template_type) inherits.
         child = BaselineTestRunORM(
             name=f"{batch_label}/{agent_set.name}",
             description=parent.description,
             lab_id=parent.lab_id,
             scenario_id=parent.scenario_id,
-            test_type=parent.test_type,
+            test_type=BaselineTestType.compare,
             parent_run_id=parent.id,
             cycle_count=parent.cycle_count,
         )
@@ -128,11 +133,17 @@ def run_phase_b(session: Session, batch_id: int) -> None:
             # Parent's values pass through as fallback (explicit override).
             from orchestrator.services.agent_set_config import resolve_target_config
             server_orm = session.get(ServerORM, server_id)
+            # Coerce empty list/string to None so resolve_target_config
+            # treats them as "no override" and falls through to the
+            # agent_set derivation. resolve_target_config's check is
+            # "if request_patterns is not None" — passing [] from the
+            # parent (which is what new_baseline parents store) would
+            # mask derivation entirely.
             patterns, output_folders_csv = resolve_target_config(
                 session, server_orm,
                 agent_set_ids=[agent_set.id],
-                request_patterns=parent_tgt.service_monitor_patterns,
-                request_folders=parent_tgt.output_folders,
+                request_patterns=parent_tgt.service_monitor_patterns or None,
+                request_folders=parent_tgt.output_folders or None,
             )
             session.add(BaselineTestRunTargetORM(
                 baseline_test_run_id=child.id,
@@ -140,7 +151,11 @@ def run_phase_b(session: Session, batch_id: int) -> None:
                 loadgenerator_id=parent_tgt.loadgenerator_id,
                 partner_id=parent_tgt.partner_id,
                 test_snapshot_id=snap_row.snapshot_id,
-                compare_snapshot_id=parent_tgt.compare_snapshot_id,
+                # Compare-mode children compare AGAINST the parent OS
+                # baseline snapshot for this server (parent_tgt.test_snapshot_id),
+                # not the parent's compare_snapshot_id (which is None for
+                # new_baseline parents and would fail validation).
+                compare_snapshot_id=parent_tgt.test_snapshot_id,
                 prev_run_snapshot_id=parent_tgt.prev_run_snapshot_id,
                 tested_agent_id=parent_tgt.tested_agent_id,
                 service_monitor_patterns=patterns,

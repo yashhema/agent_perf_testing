@@ -1040,6 +1040,7 @@ class BaselineTestRunResponse(BaseModel):
     description: Optional[str] = None
     lab_id: int
     scenario_id: int
+    template_type: Optional[TemplateType] = None  # denormalized from scenario
     test_type: BaselineTestType
     parent_run_id: Optional[int] = None
     state: BaselineTestState
@@ -1051,6 +1052,10 @@ class BaselineTestRunResponse(BaseModel):
     verdict: Optional[Verdict] = None
     targets: List[BaselineTestRunTargetResponse] = []
     load_profiles: List[BaselineTestRunLoadProfileResponse] = []
+    # If this run is a child of a TestBatch, expose the agent_set so
+    # the UI can show the Group/agent_set context without a separate fetch.
+    agent_set_id: Optional[int] = None
+    agent_set_name: Optional[str] = None
     created_at: datetime
     started_at: Optional[datetime]
     completed_at: Optional[datetime]
