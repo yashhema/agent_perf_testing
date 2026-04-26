@@ -23,7 +23,7 @@ const API = {
     if (resp.status === 204) return null;
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-      throw new Error(err.detail || JSON.stringify(err));
+      throw new Error(formatApiError(err));
     }
     return resp.json();
   },
@@ -34,6 +34,32 @@ const API = {
   del(p)    { return API.request('DELETE', p); },
   delete(p) { return API.request('DELETE', p); },
 };
+
+// Format any FastAPI/HTTPException error body into a readable string.
+// Handles: string detail, FastAPI 422 [{loc, msg, ...}], precheck
+// {errors:[{code,message,...}]}, and arbitrary nested objects.
+function formatApiError(err) {
+  if (!err) return 'Unknown error';
+  const d = err.detail !== undefined ? err.detail : err;
+  if (typeof d === 'string') return d;
+  if (Array.isArray(d)) {
+    return d.map(item => {
+      if (typeof item === 'string') return item;
+      if (item && item.msg) {
+        const loc = Array.isArray(item.loc) ? item.loc.join('.') : '';
+        return loc ? `${loc}: ${item.msg}` : item.msg;
+      }
+      if (item && item.message) return item.message;
+      return JSON.stringify(item);
+    }).join('; ');
+  }
+  if (typeof d === 'object') {
+    if (Array.isArray(d.errors)) return formatApiError({ detail: d.errors });
+    if (d.message) return d.message;
+    return JSON.stringify(d);
+  }
+  return String(d);
+}
 
 // ---- Logout ----
 function doLogout() {
