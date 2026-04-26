@@ -3032,6 +3032,70 @@ def list_test_batch_agent_steps(
     return rows
 
 
+@router.post("/test-batches/{batch_id}/delete-children")
+def delete_test_batch_children(
+    batch_id: int, session: Session = Depends(get_session),
+):
+    """Delete every child BaselineTestRunORM created by Phase B for this
+    batch. Only deletes children still in state='created' — refuses if
+    any child has started executing. Also drops the TestBatchChildRunORM
+    junction rows. Safe to re-run Phase B afterwards (batch goes back
+    to 'creating_tests' if it was 'ready')."""
+    from orchestrator.models.orm import BaselineTestRunORM
+    from orchestrator.models.enums import BaselineTestState
+
+    batch = session.get(TestBatchORM, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Test batch not found")
+    if batch.status == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Refusing to delete children while batch is 'running'. Cancel first.",
+        )
+
+    links = (
+        session.query(TestBatchChildRunORM)
+        .filter(TestBatchChildRunORM.batch_id == batch_id)
+        .all()
+    )
+    if not links:
+        return {"batch_id": batch_id, "deleted": 0, "message": "No child runs to delete."}
+
+    blocked = []
+    for link in links:
+        child = session.get(BaselineTestRunORM, link.baseline_test_run_id)
+        if child and child.state != BaselineTestState.created:
+            blocked.append({
+                "child_id": child.id, "name": child.name,
+                "state": child.state.value if hasattr(child.state, "value") else str(child.state),
+            })
+    if blocked:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    f"{len(blocked)} child run(s) have moved past 'created'. "
+                    f"Cancel them individually first."
+                ),
+                "blocked": blocked,
+            },
+        )
+
+    deleted = 0
+    for link in links:
+        child = session.get(BaselineTestRunORM, link.baseline_test_run_id)
+        session.delete(link)
+        if child is not None:
+            session.delete(child)
+            deleted += 1
+
+    if batch.status == "ready":
+        batch.status = "creating_tests"
+        batch.completed_at = None
+    session.commit()
+    return {"batch_id": batch_id, "deleted": deleted}
+
+
 @router.post("/test-batches/{batch_id}/delete-snapshots")
 def delete_test_batch_snapshots(
     batch_id: int, session: Session = Depends(get_session),

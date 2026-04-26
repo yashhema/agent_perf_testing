@@ -38,6 +38,10 @@
   <button class="btn btn-sm btn-outline-danger" id="btn-cancel" onclick="actCancel()">
     <i class="bi bi-x-circle me-1"></i>Cancel
   </button>
+  <button class="btn btn-sm btn-outline-danger" id="btn-delete-children" onclick="actDeleteChildren()"
+          title="Delete the child baseline test runs created by Phase B (only when state='created'). Snapshots are kept; batch goes back to 'creating_tests'.">
+    <i class="bi bi-trash me-1"></i>Delete Child Tests
+  </button>
   <button class="btn btn-sm btn-outline-danger" id="btn-delete-snapshots" onclick="actDeleteSnapshots()"
           title="Delete every snapshot Phase A took for this batch (hypervisor + DB archive). Refused if child runs reference them.">
     <i class="bi bi-trash me-1"></i>Delete All Snapshots
@@ -393,6 +397,20 @@ async function actCancel() {
   if (!confirm('Cancel this grouped test?')) return;
   try { await API.delete('/api/admin/test-batches/' + BATCH_ID); showToast('Cancelled'); await refreshAll(); }
   catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function actDeleteChildren() {
+  if (!confirm(
+    'Delete the child baseline test runs created by Phase B?\n\n' +
+    'Only deletes children still in state="created" (not yet executed).\n' +
+    'Snapshots are kept. Batch returns to "creating_tests" so you can\n' +
+    'click Create Child Tests again with the latest Phase B logic.'
+  )) return;
+  try {
+    const r = await API.post('/api/admin/test-batches/' + BATCH_ID + '/delete-children', {});
+    showToast(`Deleted ${r.deleted} child run(s)`);
+    await refreshAll();
+  } catch (e) { showToast(e.message, 'danger'); }
 }
 
 async function actDeleteSnapshots() {

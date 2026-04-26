@@ -161,31 +161,128 @@ async function loadRuns() {
     if (stateFilter) params.push('state=' + stateFilter);
     if (params.length) path += '?' + params.join('&');
 
-    const runs = await API.get(path);
+    const [runs, batches] = await Promise.all([
+      API.get(path),
+      API.get('/api/admin/test-batches').catch(() => []),
+    ]);
     const tbody = document.getElementById('runs-table-body');
     if (runs.length === 0) {
       tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">No baseline tests found</td></tr>';
       return;
     }
 
-    tbody.innerHTML = runs.map(r => {
-      const verdictBadge = r.verdict
-        ? `<span class="badge bg-${r.verdict === 'passed' ? 'success' : r.verdict === 'failed' ? 'danger' : 'warning'}">${r.verdict}</span>`
-        : '<span class="badge bg-secondary">-</span>';
-      const actions = buildActions(r);
-      const displayName = r.name ? escHtml(r.name) : '<span class="text-muted">Untitled</span>';
-      return `<tr>
-        <td>${r.id}</td>
-        <td>${displayName}</td>
-        <td>${testTypeBadge(r.test_type)}</td>
-        <td>${formatTargets(r.targets)}</td>
-        <td>${stateBadge(r.state)}</td>
-        <td>${verdictBadge}</td>
-        <td>${fmtDate(r.created_at)}</td>
-        <td class="text-nowrap">${actions}</td>
-      </tr>`;
-    }).join('');
+    tbody.innerHTML = renderHierarchy(runs, batches);
   } catch (e) { showToast(e.message, 'danger'); }
+}
+
+// Render OS-level test -> Grouped Test (TestBatch) -> child run, AND
+// OS-level test -> direct compare child (no batch). Top-level rows
+// include orphan compare runs whose parent is filtered out.
+function renderHierarchy(runs, batches) {
+  const byParent = new Map();           // parent_run_id -> [child runs]
+  const byId = new Map();               // run id -> run
+  for (const r of runs) {
+    byId.set(r.id, r);
+    if (r.parent_run_id) {
+      if (!byParent.has(r.parent_run_id)) byParent.set(r.parent_run_id, []);
+      byParent.get(r.parent_run_id).push(r);
+    }
+  }
+  const batchesByParent = new Map();    // os_parent_test_id -> [batches]
+  for (const b of batches) {
+    if (!batchesByParent.has(b.os_parent_test_id)) batchesByParent.set(b.os_parent_test_id, []);
+    batchesByParent.get(b.os_parent_test_id).push(b);
+  }
+
+  const topLevel = runs.filter(r => !r.parent_run_id);
+  // Orphan children whose parent isn't in the filtered result still
+  // need a row — append them at the bottom as "(orphan)" tier-0 rows.
+  const renderedIds = new Set();
+
+  let html = '';
+  for (const os of topLevel) {
+    html += rowHtml(os, 0, null);
+    renderedIds.add(os.id);
+    const groupedBatches = batchesByParent.get(os.id) || [];
+    const directChildren = (byParent.get(os.id) || []).filter(c => !c.agent_set_id);
+
+    for (const b of groupedBatches) {
+      html += batchRowHtml(b, 1);
+      const batchChildren = (byParent.get(os.id) || []).filter(
+        c => c.agent_set_id && batchOwnsChild(b, c)
+      );
+      for (const c of batchChildren) {
+        html += rowHtml(c, 2, b);
+        renderedIds.add(c.id);
+      }
+    }
+    for (const c of directChildren) {
+      html += rowHtml(c, 1, null);
+      renderedIds.add(c.id);
+    }
+  }
+  for (const r of runs) {
+    if (renderedIds.has(r.id)) continue;
+    html += rowHtml(r, 0, null);
+  }
+  return html || '<tr><td colspan="8" class="text-center text-muted py-4">No baseline tests found</td></tr>';
+}
+
+function batchOwnsChild(batch, child) {
+  // child.agent_set_id is set if it came from any TestBatch; we narrow
+  // to THIS batch by matching agent_set_id against the batch's set list.
+  if (!Array.isArray(batch.agent_set_ids)) return false;
+  return batch.agent_set_ids.includes(child.agent_set_id);
+}
+
+function batchRowHtml(b, depth) {
+  const indent = '&nbsp;'.repeat(depth * 4);
+  const branch = '<span class="text-muted">└─</span> ';
+  const cls = b.status === 'completed' ? 'success'
+    : b.status === 'failed' || b.status === 'cancelled' ? 'danger'
+    : (b.status === 'creating_tests' || b.status === 'ready') ? 'warning text-dark'
+    : 'primary';
+  const label = b.name ? escHtml(b.name) : `Grouped Test #${b.id}`;
+  const link = `/admin/test-batches/${b.id}`;
+  return `<tr class="table-light">
+    <td class="text-muted">B${b.id}</td>
+    <td>${indent}${branch}<i class="bi bi-collection me-1 text-secondary"></i><a href="${link}">${label}</a></td>
+    <td><span class="badge bg-secondary">grouped test</span></td>
+    <td><small class="text-muted">${(b.server_ids || []).length} servers · ${(b.agent_set_ids || []).length} agent sets</small></td>
+    <td><span class="badge bg-${cls}">${b.status}</span></td>
+    <td>-</td>
+    <td>${fmtDate(b.created_at)}</td>
+    <td class="text-nowrap"><a href="${link}" class="btn btn-sm btn-outline-secondary me-1" title="Open"><i class="bi bi-box-arrow-up-right"></i></a></td>
+  </tr>`;
+}
+
+function rowHtml(r, depth, parentBatch) {
+  const indent = '&nbsp;'.repeat(depth * 4);
+  const branch = depth > 0 ? '<span class="text-muted">└─</span> ' : '';
+  const verdictBadge = r.verdict
+    ? `<span class="badge bg-${r.verdict === 'passed' ? 'success' : r.verdict === 'failed' ? 'danger' : 'warning'}">${r.verdict}</span>`
+    : '<span class="badge bg-secondary">-</span>';
+  const actions = buildActions(r);
+  let displayName = r.name ? escHtml(r.name) : '<span class="text-muted">Untitled</span>';
+  let icon = '';
+  if (depth === 0 && r.test_type === 'new_baseline') {
+    icon = '<i class="bi bi-hdd-rack me-1 text-primary"></i>';
+  } else if (depth >= 1) {
+    icon = '<i class="bi bi-file-earmark-bar-graph me-1 text-info"></i>';
+    if (r.agent_set_name) {
+      displayName += ` <small class="text-muted">(agent set: ${escHtml(r.agent_set_name)})</small>`;
+    }
+  }
+  return `<tr>
+    <td>${r.id}</td>
+    <td>${indent}${branch}${icon}${displayName}</td>
+    <td>${testTypeBadge(r.test_type)}</td>
+    <td>${formatTargets(r.targets)}</td>
+    <td>${stateBadge(r.state)}</td>
+    <td>${verdictBadge}</td>
+    <td>${fmtDate(r.created_at)}</td>
+    <td class="text-nowrap">${actions}</td>
+  </tr>`;
 }
 
 function buildActions(r) {
