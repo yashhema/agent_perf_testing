@@ -746,7 +746,7 @@ async function revertToOsSnapshot(serverId) {
 
   try {
     await API.post(`/api/admin/servers/${serverId}/revert-to-os-snapshot`, {});
-    showPrepareProgress();
+    showPrepareProgress({preserveTitle: true});
   } catch (e) {
     document.getElementById('prepare-panel-step').textContent = 'Failed';
     document.getElementById('prepare-panel-step').className = 'badge bg-danger';
@@ -779,13 +779,16 @@ async function takeRootSnapshot(serverId) {
   }
 }
 
-function showPrepareProgress() {
+function showPrepareProgress(opts) {
+  // opts.preserveTitle = true when caller (e.g. revertToOsSnapshot) has
+  // already set a context-specific title we shouldn't overwrite.
   const s = _servers.find(x => x.id === _prepareServerId);
   const panel = document.getElementById('prepare-panel');
   panel.style.display = '';
-  document.getElementById('prepare-panel-title').textContent = `Preparing: ${s ? s.hostname : ''}`;
+  if (!(opts && opts.preserveTitle)) {
+    document.getElementById('prepare-panel-title').textContent = `Preparing: ${s ? s.hostname : ''}`;
+  }
 
-  // Start polling
   if (_prepareTimer) clearInterval(_prepareTimer);
   _prepareTimer = setInterval(pollPrepareStatus, 3000);
   pollPrepareStatus();
@@ -806,7 +809,7 @@ async function pollPrepareStatus() {
       body.innerHTML = `
         <div class="text-center py-3">
           <i class="bi bi-check-circle-fill text-success" style="font-size:2rem"></i>
-          <p class="mt-2">Server prepared and root snapshot taken successfully.</p>
+          <p class="mt-2">${escHtml(status.message || 'Operation complete.')}</p>
         </div>`;
       clearInterval(_prepareTimer);
       _prepareTimer = null;
@@ -818,8 +821,8 @@ async function pollPrepareStatus() {
       body.innerHTML = `
         <div class="text-center py-3">
           <i class="bi bi-x-circle-fill text-danger" style="font-size:2rem"></i>
-          <p class="mt-2">Preparation failed.</p>
-          <pre class="text-start bg-light p-2 rounded" style="font-size:.8rem">${escHtml(status.error || 'Unknown error')}</pre>
+          <p class="mt-2">Operation failed.</p>
+          <pre class="text-start bg-light p-2 rounded" style="font-size:.8rem;white-space:pre-wrap">${escHtml(status.error || status.message || 'Unknown error')}</pre>
         </div>`;
       clearInterval(_prepareTimer);
       _prepareTimer = null;
