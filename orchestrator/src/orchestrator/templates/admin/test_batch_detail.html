@@ -3,6 +3,16 @@
 {% block page_header %}<strong>Grouped Test #{{ batch_id }}</strong> — status & drill-down{% endblock %}
 
 {% block content %}
+<style>
+  /* Subtle pulse on the next-action button so it's unmissable when
+     the batch is parked at a manual gate (creating_tests / ready). */
+  @keyframes pulseAttention {
+    0%   { box-shadow: 0 0 0 0   rgba(255,193,7,0.7); }
+    70%  { box-shadow: 0 0 0 8px rgba(255,193,7,0);   }
+    100% { box-shadow: 0 0 0 0   rgba(255,193,7,0);   }
+  }
+  .pulse-attention { animation: pulseAttention 1.6s infinite; }
+</style>
 <!-- Header -->
 <div class="card shadow-sm mb-3">
   <div class="card-body" id="header-body">
@@ -127,12 +137,45 @@ async function refreshAll() {
 
 function renderHeader() {
   const b = _detail.batch;
+  // Color: waiting-for-user states get warning (yellow) so they're
+  // visually distinct from in-progress (blue) and terminal (green/red).
+  const WAITING = new Set(['creating_tests', 'ready']);
   const cls = b.status === 'completed' ? 'success'
     : (b.status === 'failed' || b.status === 'cancelled') ? 'danger'
+    : WAITING.has(b.status) ? 'warning text-dark'
     : 'primary';
   const snapTotal = _detail.snapshot_statuses.length;
   const snapDone = _detail.snapshot_statuses.filter(s => s.status === 'completed').length;
   const childTotal = _detail.child_runs.length;
+
+  // Inline hint: tell the operator exactly what to do next when the
+  // batch is parked at a manual gate.
+  let nextActionBanner = '';
+  if (b.status === 'creating_tests') {
+    nextActionBanner = `
+      <div class="col-12 mt-2"><div class="alert alert-warning py-2 mb-0 small">
+        <i class="bi bi-hand-index-thumb me-1"></i>
+        <strong>Phase A complete — waiting for you.</strong> Click
+        <strong>Create Child Tests</strong> above to spawn one baseline
+        test run per agent_set (Phase B). The batch is NOT doing this
+        automatically.
+      </div></div>`;
+  } else if (b.status === 'ready') {
+    nextActionBanner = `
+      <div class="col-12 mt-2"><div class="alert alert-warning py-2 mb-0 small">
+        <i class="bi bi-hand-index-thumb me-1"></i>
+        <strong>Children created — waiting for you.</strong> Click
+        <strong>Run</strong> to execute child test runs serially (Phase C).
+      </div></div>`;
+  } else if (b.status === 'generating_snapshots' || b.status === 'running') {
+    nextActionBanner = `
+      <div class="col-12 mt-2"><div class="alert alert-info py-2 mb-0 small">
+        <span class="spinner-border spinner-border-sm me-2" role="status"></span>
+        <strong>${b.status === 'generating_snapshots' ? 'Phase A in progress' : 'Phase C in progress'}</strong> —
+        the orchestrator is working. This panel auto-refreshes every 5s.
+      </div></div>`;
+  }
+
   document.getElementById('header-body').innerHTML = `
     <div class="d-flex flex-wrap gap-3 align-items-center mb-2">
       <h5 class="mb-0">${escHtml(b.name || 'Grouped Test #' + b.id)}</h5>
@@ -147,6 +190,7 @@ function renderHeader() {
       <div class="col-md-3 mt-1"><strong>Created:</strong> ${fmtDate(b.created_at)}</div>
       <div class="col-md-3 mt-1"><strong>Started:</strong> ${b.started_at ? fmtDate(b.started_at) : '-'}</div>
       <div class="col-md-3 mt-1"><strong>Completed:</strong> ${b.completed_at ? fmtDate(b.completed_at) : '-'}</div>
+      ${nextActionBanner}
       ${b.failure_reason ? `<div class="col-12 mt-2"><div class="alert alert-danger py-2 mb-0 small"><strong>Failure:</strong> ${escHtml(b.failure_reason)}</div></div>` : ''}
     </div>`;
   const osSummary = document.getElementById('os-summary');
@@ -159,15 +203,22 @@ function renderActionButtons() {
   const b = _detail.batch;
   const bar = document.getElementById('action-buttons');
   bar.style.cssText = '';
-  // Enable/disable based on status
-  document.getElementById('btn-create-tests').disabled = b.status !== 'creating_tests';
-  document.getElementById('btn-run').disabled = b.status !== 'ready';
   const childCount = (_detail.child_runs || []).length;
-  // Retry Snapshots: Phase A retry. Only valid when failed AND no children created.
-  document.getElementById('btn-retry-snapshots').disabled = !(b.status === 'failed' && childCount === 0);
-  // Resume: Phase C recovery. Only valid when failed AND children exist.
-  document.getElementById('btn-resume').disabled = !(b.status === 'failed' && childCount > 0);
-  document.getElementById('btn-cancel').disabled = TERMINAL_STATUSES.has(b.status);
+
+  const setBtn = (id, enabled, primary=false) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !enabled;
+    // Subtle pulse on the one button the operator should click next.
+    if (primary && enabled) el.classList.add('pulse-attention');
+    else el.classList.remove('pulse-attention');
+  };
+
+  setBtn('btn-create-tests', b.status === 'creating_tests', true);
+  setBtn('btn-run', b.status === 'ready', true);
+  setBtn('btn-retry-snapshots', b.status === 'failed' && childCount === 0);
+  setBtn('btn-resume', b.status === 'failed' && childCount > 0);
+  setBtn('btn-cancel', !TERMINAL_STATUSES.has(b.status));
 }
 
 // ---------- Tree: OS -> AgentSet -> Agent ----------
