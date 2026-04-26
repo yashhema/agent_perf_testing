@@ -45,6 +45,9 @@ from orchestrator.models.orm import (
     TestBatchORM,
     TestBatchServerSnapshotStatusORM,
 )
+from orchestrator.services.agent_presence import (
+    detect_agent, enumerate_processes,
+)
 from orchestrator.services.snapshot_manager import SnapshotManager
 
 logger = logging.getLogger(__name__)
@@ -240,6 +243,20 @@ def _process_server(
                 )
                 if not ok:
                     return _row_fail(session, row, f"agent {agent_id}: {reason}")
+
+            # --- verify running BEFORE snapshot ---
+            # Active process-presence check via agent_detection_rules.service_regex
+            # (mirrors api/admin.py server-prep Step 10 + setup/snapshot_tester).
+            row.status = "verifying"
+            row.current_agent_id = None
+            session.commit()
+
+            ok, reason = _verify_agents_running(
+                session, batch_id, server_id, agent_set_id,
+                server=server, agent_set=agent_set, executor=executor,
+            )
+            if not ok:
+                return _row_fail(session, row, reason)
         finally:
             try:
                 executor.close()
@@ -451,6 +468,73 @@ def _pick_installer(session, agent_id: int, server: ServerORM):
         except re.error:
             continue
     return None
+
+
+def _verify_agents_running(
+    session, batch_id, server_id, agent_set_id,
+    *, server, agent_set, executor,
+) -> Tuple[bool, Optional[str]]:
+    """Probe each agent in agent_set; refuse to snapshot if any not running.
+    Always dumps full process table + per-agent probe output to disk for
+    post-mortem visibility.
+    """
+    log_dir = (
+        _LOG_ROOT / str(batch_id) / str(server_id) / str(agent_set_id)
+        / "verify_running"
+    )
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    os_family = (
+        server.os_family.value
+        if hasattr(server.os_family, "value") else server.os_family
+    )
+
+    # Always dump the live process table first — invaluable when a probe
+    # comes up "not running" but the binary is actually present.
+    proc_dump = enumerate_processes(executor, os_family)
+    (log_dir / "process_enumeration.txt").write_text(
+        proc_dump or "<empty>", encoding="utf-8", errors="replace",
+    )
+
+    not_running: list[str] = []
+    summary_lines: list[str] = []
+    for sa in agent_set.agents:
+        from orchestrator.models.orm import AgentORM
+        agent = session.get(AgentORM, sa.agent_id)
+        if agent is None:
+            not_running.append(f"agent_id={sa.agent_id} (not found in DB)")
+            continue
+        presence = detect_agent(session, executor, server, agent)
+        # Per-agent probe transcript
+        (log_dir / f"agent_{agent.id}_{agent.name}.txt").write_text(
+            f"running={presence.running}\n"
+            f"rule_id={presence.rule_id}\n"
+            f"evidence={presence.evidence}\n"
+            f"---raw probe stdout---\n{presence.raw_probe_output}\n",
+            encoding="utf-8", errors="replace",
+        )
+        line = (
+            f"  - {agent.name} (id={agent.id}): "
+            f"{'RUNNING' if presence.running else 'NOT RUNNING'}"
+            f" — {presence.evidence or '(no service matched)'}"
+        )
+        summary_lines.append(line)
+        logger.info("verify_running %s", line.strip())
+        if not presence.running:
+            not_running.append(agent.name)
+
+    (log_dir / "summary.txt").write_text(
+        "\n".join(summary_lines) + "\n", encoding="utf-8", errors="replace",
+    )
+
+    if not_running:
+        return (
+            False,
+            "post-install verification failed — agent(s) not running: "
+            + ", ".join(not_running)
+            + f". See {log_dir} for process_enumeration.txt + per-agent probes.",
+        )
+    return (True, None)
 
 
 def _resolve_os_baseline(session, server_id: int, name: str):

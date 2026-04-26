@@ -140,8 +140,16 @@
         </div>
         <div class="mb-3">
           <label class="form-label">Service Regex *</label>
-          <input type="text" class="form-control" id="det-service-regex" placeholder="e.g. falcon-sensor*">
-          <small class="text-muted">Pattern to check if the agent's service/process is running.</small>
+          <input type="text" class="form-control" id="det-service-regex" placeholder="e.g. ^(falcon-sensor|falconctl|falcon-doctor)">
+          <small class="text-muted">
+            Pattern to check if the agent's service/process is running.
+            <strong>Must match EVERY child process the agent spawns</strong>
+            (Tanium, Falcon, etc. spawn several). Use alternation:
+            <code>^(name1|name2|name3)</code>. Names are case-sensitive
+            and must match what <code>Get-Service</code> /
+            <code>systemctl</code> returns. Patterns that miss children
+            will under-count CPU% during tests.
+          </small>
         </div>
         <div class="mb-3">
           <label class="form-label">Version Command</label>

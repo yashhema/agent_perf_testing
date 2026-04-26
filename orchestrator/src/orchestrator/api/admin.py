@@ -1404,69 +1404,47 @@ def _open_firewall_inline(executor, os_family, port=8080):
 def _detect_running_agents(executor, os_family, os_vendor_family, session):
     """Walk every AgentORM and probe its os_regex-matching detection
     rules on the live target. Returns list of dicts:
-        {agent, rule, evidence_str}
-    Each item represents one running agent (one entry per agent at most;
-    we break after first matching rule). Empty list = clean."""
-    import re as _re
-    from orchestrator.models.orm import AgentORM, AgentDetectionRuleORM
+        {agent, rule, evidence}
+    One entry per running agent. Empty list = clean.
 
-    os_str = f"{os_vendor_family or ''} {os_family}".strip().lower()
-    logger.info("Pre-snapshot agent check: os_string=%r", os_str)
+    Delegates to services.agent_presence; resolves the rule_id back to
+    an ORM row to preserve the legacy return shape used by callers.
+    """
+    from orchestrator.models.orm import (
+        AgentORM, AgentDetectionRuleORM, ServerORM,
+    )
+    from orchestrator.services.agent_presence import detect_all_agents
 
-    agents = session.query(AgentORM).all()
+    server = session.query(ServerORM).filter(
+        ServerORM.os_vendor_family == os_vendor_family,
+        ServerORM.os_family == os_family,
+    ).first()
+    if server is None:
+        # Fallback: synthesize a minimal stand-in so detect_all_agents has
+        # the OS strings it needs. (Same behavior as old code which built
+        # os_str directly from the args.)
+        class _Stub:
+            pass
+        server = _Stub()
+        server.os_vendor_family = (os_vendor_family or "").strip()
+        server.os_family = os_family
+
+    logger.info(
+        "Pre-snapshot agent check: vendor=%r family=%r",
+        os_vendor_family, os_family,
+    )
     found = []
-    for agent in agents:
-        rules = (
-            session.query(AgentDetectionRuleORM)
-            .filter(AgentDetectionRuleORM.agent_id == agent.id)
-            .all()
-        )
-        matched_rules = []
-        for r in rules:
-            try:
-                if _re.search(r.os_regex, os_str, _re.IGNORECASE):
-                    matched_rules.append(r)
-            except _re.error:
-                continue
-        if not matched_rules:
+    for presence in detect_all_agents(session, executor, server):
+        if not presence.running:
             continue
-        for rule in matched_rules:
-            if os_family == "windows":
-                probe_cmd = (
-                    'powershell -Command "'
-                    f"$matches = Get-Service | Where-Object {{ $_.Name -match '{rule.service_regex}' }}; "
-                    "$running = $matches | Where-Object { $_.Status -eq 'Running' }; "
-                    "if ($running) { foreach ($s in $running) { Write-Host ('RUNNING: ' + $s.Name) } } "
-                    "else { Write-Host 'NONE' }"
-                    '"'
-                )
-            else:
-                probe_cmd = (
-                    "systemctl list-units --type=service --state=running --no-pager --no-legend "
-                    f"2>/dev/null | grep -iE '{rule.service_regex}' || echo NONE"
-                )
-            try:
-                result = executor.execute(probe_cmd, timeout_sec=30)
-            except Exception as e:
-                logger.warning("Agent probe raised for %s rule#%d: %s", agent.name, rule.id, e)
-                continue
-            stdout = (result.stdout or "").strip()
-            if os_family == "windows":
-                running_lines = [l for l in stdout.splitlines() if l.startswith("RUNNING:")]
-                if running_lines:
-                    found.append({
-                        "agent": agent, "rule": rule,
-                        "evidence": "; ".join(running_lines),
-                    })
-                    break
-            else:
-                if stdout and stdout != "NONE":
-                    first_line = stdout.splitlines()[0]
-                    found.append({
-                        "agent": agent, "rule": rule,
-                        "evidence": first_line,
-                    })
-                    break
+        rule = (
+            session.get(AgentDetectionRuleORM, presence.rule_id)
+            if presence.rule_id else None
+        )
+        agent = session.get(AgentORM, presence.agent_id)
+        found.append({
+            "agent": agent, "rule": rule, "evidence": presence.evidence,
+        })
     return found
 
 
