@@ -351,6 +351,134 @@ def _server_os_string(server) -> str:
     return f"{vendor} {fam}".strip().lower()
 
 
+def _enumerate_processes_for_match(executor, os_family: str) -> List[Tuple[str, str]]:
+    """Return [(process_name, raw_line), ...] from the live target.
+    process_name is what the emulator's psutil-based collector would
+    see in proc.info['name'] — that's what service_monitor_patterns is
+    matched against at runtime."""
+    if os_family == "windows":
+        cmd = (
+            'powershell -Command "'
+            "Get-Process | Sort-Object -Property CPU -Descending | "
+            "Select-Object Id, ProcessName, CPU, "
+            "@{N=\\\"WS_MB\\\";E={[math]::Round($_.WorkingSet64/1MB,1)}} | "
+            'Format-Table -AutoSize | Out-String"'
+        )
+        try:
+            r = executor.execute(cmd, timeout_sec=30)
+        except Exception as e:
+            return [("<probe-failed>", f"{e}")]
+        out = []
+        for line in (r.stdout or "").splitlines():
+            line = line.rstrip()
+            if not line.strip() or line.lstrip().startswith("Id ") or line.lstrip().startswith("--"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit():
+                # cols: Id ProcessName CPU WS_MB
+                out.append((parts[1], line))
+        return out
+    cmd = "ps -eo pid,pcpu,pmem,rss,comm --sort=-pcpu | head -300"
+    try:
+        r = executor.execute(cmd, timeout_sec=30)
+    except Exception as e:
+        return [("<probe-failed>", f"{e}")]
+    out = []
+    for line in (r.stdout or "").splitlines()[1:]:  # skip header
+        parts = line.split(None, 4)
+        if len(parts) >= 5:
+            out.append((parts[4].strip(), line))
+    return out
+
+
+def _print_post_revert_monitoring(session, credentials, server) -> None:
+    """After reverting to a test_* snapshot, show — per agent that has a
+    detection rule matching this OS — which currently-running processes
+    the emulator's process_stats collector WILL pick up at test time
+    (regex matched against psutil process name) and which monitored
+    directories will be written to. If a regex matches zero running
+    processes, that's the warning the operator needs to see now, not
+    after a 30-min test run produces empty stats."""
+    from orchestrator.infra.remote_executor import create_executor
+    from orchestrator.models.orm import AgentORM
+
+    os_family = server.os_family.value
+    cred = credentials.get_server_credential(server.id, os_family)
+    if not cred:
+        _warn(f"No credentials for {server.hostname}; cannot enumerate processes")
+        return
+
+    executor = create_executor(
+        os_family=os_family, host=server.ip_address,
+        username=cred.username, password=cred.password,
+    )
+    try:
+        procs = _enumerate_processes_for_match(executor, os_family)
+    finally:
+        try: executor.close()
+        except Exception: pass
+
+    if not procs:
+        _warn("Process table came back empty — nothing to match against.")
+        return
+
+    os_str = _server_os_string(server)
+    agents = session.query(AgentORM).all()
+    _section(f"Post-revert: monitored processes on {server.hostname}")
+    _info(
+        f"Enumerated {len(procs)} processes. Matching each agent's "
+        f"service_regex against psutil-style process names — this is what "
+        f"the emulator process_stats collector will see during real tests."
+    )
+
+    any_agent_relevant = False
+    for agent in agents:
+        rules = list(agent.detection_rules or [])
+        matching_rules = [r for r in rules if _os_regex_matches(r.os_regex, os_str)]
+        if not matching_rules:
+            continue
+        any_agent_relevant = True
+        for rule in matching_rules:
+            try:
+                pat = re.compile(rule.service_regex)
+            except re.error as ee:
+                _warn(
+                    f"  {agent.name} rule#{rule.id}: invalid service_regex "
+                    f"{rule.service_regex!r}: {ee}"
+                )
+                continue
+            hits = [(name, raw) for (name, raw) in procs if pat.search(name)]
+            if hits:
+                _ok(
+                    f"  {agent.name} rule#{rule.id} "
+                    f"service_regex={rule.service_regex!r} -> "
+                    f"{len(hits)} process(es) match"
+                )
+                for name, raw in hits[:25]:
+                    _emit(f"      {raw.strip()}")
+                if len(hits) > 25:
+                    _emit(f"      ... and {len(hits) - 25} more")
+            else:
+                _warn(
+                    f"  {agent.name} rule#{rule.id} "
+                    f"service_regex={rule.service_regex!r} -> 0 matches. "
+                    f"Tests will record EMPTY CPU/mem for this agent. "
+                    f"Either the regex is wrong, or the agent isn't running."
+                )
+            dirs = rule.monitored_directories or []
+            if dirs:
+                _info(
+                    f"      monitored_directories={dirs} (file workload "
+                    f"target — emulator will write here during tests)"
+                )
+    if not any_agent_relevant:
+        _info(
+            "  No agents have a detection rule matching this server's OS. "
+            "Nothing will be monitored at test time. Add a rule on the "
+            "Agents page."
+        )
+
+
 def _print_monitoring_preview(server, agent_sets) -> None:
     """For each (agent_set, agent), show which detection rule's
     service_regex + monitored_directories will be used during real
@@ -1093,6 +1221,10 @@ def mode_revert(session, credentials):
                 timeout_sec=120,
             )
             _ok(f"{server.hostname} reverted and reachable at {server.ip_address}")
+            try:
+                _print_post_revert_monitoring(session, credentials, server)
+            except Exception as me:
+                _warn(f"Could not enumerate monitored processes: {me}")
             results.append((server, snap, "ok", server.ip_address))
         except Exception as e:
             _fail(f"Revert failed: {e}")
