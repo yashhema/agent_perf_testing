@@ -122,7 +122,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const firstTarget = (_parent.targets || [])[0];
     if (firstTarget && firstTarget.test_snapshot_id) {
       try {
-        const snaps = await API.get('/api/snapshots/' + firstTarget.target_id + '/snapshots');
+        const snaps = await API.get('/api/servers/' + firstTarget.target_id + '/snapshots');
         const match = (snaps || []).find(s => s.id === firstTarget.test_snapshot_id);
         if (match) document.getElementById('inp-snapshot').value = match.name;
         else document.getElementById('inp-snapshot').value = '';
