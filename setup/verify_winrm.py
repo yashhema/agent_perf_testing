@@ -616,7 +616,8 @@ def main():
     session = SessionLocal()
 
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    run_root = Path(SCRIPT_DIR) / "verify_winrm_runs" / ts
+    # Per-user home so sudo runs don't leave root-owned dirs in the repo.
+    run_root = Path(os.path.expanduser("~")) / ".verify_winrm_runs" / ts
     T = Transcript(run_root)
     _section(f"verify_winrm.py  run={ts}")
     _info(f"Transcript: {run_root / 'transcript.log'}")

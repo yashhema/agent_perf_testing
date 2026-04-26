@@ -41,7 +41,8 @@ No DB writes at any point.
 Every command prints its full stdout, stderr, downloaded log file (if
 log_path is set on the step), exit code, duration, and regex-match
 verdict. A full transcript plus per-step log artifacts are persisted
-under setup/verify_agent_installer_runs/<timestamp>/.
+under ~/.verify_agent_installer_runs/<timestamp>/ (per-user home, so
+sudo runs don't leave root-owned dirs in the repo).
 
 Usage:
     python verify_agent_installer.py
@@ -607,7 +608,13 @@ def main():
     session = SessionLocal()
 
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    run_root = Path(SCRIPT_DIR) / "verify_agent_installer_runs" / ts
+    # Per-user home so `sudo python verify_agent_installer.py` does not
+    # leave root-owned dirs inside the repo (matches snapshot_tester +
+    # verify_winrm_soak conventions).
+    run_root = (
+        Path(os.path.expanduser("~"))
+        / ".verify_agent_installer_runs" / ts
+    )
     T = Transcript(run_root)
     _section(f"verify_agent_installer.py  run={ts}")
     _info(f"Transcript and per-stage logs: {run_root}")
