@@ -33,10 +33,10 @@
         <input type="text" class="form-control" id="inp-desc" placeholder="Optional">
       </div>
       <div class="col-md-6">
-        <label class="form-label">OS Baseline Snapshot Name *</label>
+        <label class="form-label">OS Baseline Snapshot Name</label>
         <input type="text" class="form-control" id="inp-snapshot" maxlength="255"
-               placeholder="Populated from parent test">
-        <small class="text-muted">Pre-filled from parent test's first target snapshot. Editable.</small>
+               placeholder="Loading from parent test…" readonly>
+        <small class="text-muted">Inherited from parent OS baseline test (read-only).</small>
       </div>
       <div class="col-md-6">
         <label class="form-label">Lab</label>
@@ -107,7 +107,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       API.get('/api/admin/agents'),
       API.get('/api/admin/agent-installers'),
     ]);
-    _servers = allServers.filter(s => s.lab_id === _parent.lab_id && s.role === 'target');
+    // Restrict to servers that were actual targets in the parent OS baseline test
+    const parentServerIds = new Set((_parent.targets || []).map(t => t.target_id));
+    _servers = allServers.filter(s => parentServerIds.has(s.id));
     _subgroups = subgroups;
     _agents = agents;
     _installers = installers;
@@ -115,8 +117,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     const lab = labs.find(l => l.id === _parent.lab_id);
     document.getElementById('inp-lab').value = lab ? `${lab.name} (ID: ${lab.id})` : ('ID: ' + _parent.lab_id);
 
-    const firstSnap = (_parent.targets || []).map(t => t.test_snapshot_name || t.snapshot_name).find(x => x);
-    if (firstSnap) document.getElementById('inp-snapshot').value = firstSnap;
+    // Resolve OS baseline snapshot NAME from parent target's snapshot id
+    // (BaselineTestRunResponse exposes test_snapshot_id, not the name).
+    const firstTarget = (_parent.targets || [])[0];
+    if (firstTarget && firstTarget.test_snapshot_id) {
+      try {
+        const snaps = await API.get('/api/snapshots/' + firstTarget.target_id + '/snapshots');
+        const match = (snaps || []).find(s => s.id === firstTarget.test_snapshot_id);
+        if (match) document.getElementById('inp-snapshot').value = match.name;
+        else document.getElementById('inp-snapshot').value = '';
+      } catch (e) {
+        showToast('Could not resolve OS baseline snapshot name: ' + e.message, 'warning');
+      }
+    }
 
     renderServers();
     renderAgentSets();
@@ -142,15 +155,23 @@ function renderServers() {
     body.innerHTML = '<div class="text-muted small">No target servers in this lab.</div>';
     return;
   }
-  body.innerHTML = _servers.map(s => `
+  body.innerHTML = _servers.map(s => {
+    const osStr = `${s.os_vendor_family || '?'}/${s.os_major_ver || '?'}`;
+    return `
     <div class="form-check">
       <input class="form-check-input server-cb" type="checkbox" id="srv-${s.id}" value="${s.id}"
-             data-os="${escHtml(s.os_vendor || '')}" onchange="updateInstallerSummary()">
+             onchange="updateInstallerSummary()">
       <label class="form-check-label" for="srv-${s.id}">
         <strong>${escHtml(s.hostname)}</strong>
-        <small class="text-muted ms-2">${escHtml(s.os_vendor || '?')} · ${escHtml(s.ip_address || '')}</small>
+        <small class="text-muted ms-2"><code>${escHtml(osStr)}</code> · ${escHtml(s.ip_address || '')}</small>
       </label>
-    </div>`).join('');
+    </div>`;
+  }).join('');
+}
+
+function serverOsString(srv) {
+  // Mirror services/test_batch_precheck._server_os_string — vendor_family/major_ver only.
+  return `${(srv && srv.os_vendor_family) || ''}/${(srv && srv.os_major_ver) || ''}`;
 }
 
 function renderAgentSets() {
@@ -201,15 +222,15 @@ function updateInstallerSummary() {
   const rows = [];
   for (const srvId of serverIds) {
     const srv = _servers.find(s => s.id === srvId);
-    const osVendor = (srv && srv.os_vendor) || '';
+    const osStr = serverOsString(srv);
     for (const aid of agentIdsFromSets) {
       const agent = _agents.find(x => x.id === aid);
       const match = _installers.find(i => {
         if (i.agent_id !== aid) return false;
-        try { return new RegExp(i.os_match_regex, 'i').test(osVendor); }
+        try { return new RegExp(i.os_match_regex).test(osStr); }
         catch { return false; }
       });
-      rows.push({ srv, agent, osVendor, match });
+      rows.push({ srv, agent, osStr, match });
     }
   }
 
@@ -227,7 +248,7 @@ function updateInstallerSummary() {
           ${rows.map(r => `
             <tr class="${r.match ? '' : 'table-danger'}">
               <td>${escHtml(r.srv ? r.srv.hostname : '-')}</td>
-              <td><code>${escHtml(r.osVendor || '?')}</code></td>
+              <td><code>${escHtml(r.osStr || '?')}</code></td>
               <td>${escHtml(r.agent ? r.agent.name : '-')}</td>
               <td>${r.match ? `#${r.match.id} <code>${escHtml(r.match.os_match_regex)}</code>` : '<span class="text-danger">no installer matches</span>'}</td>
             </tr>`).join('')}
