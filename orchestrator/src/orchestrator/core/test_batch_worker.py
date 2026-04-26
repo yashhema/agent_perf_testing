@@ -56,6 +56,48 @@ _LOG_ROOT = Path("artifacts") / "batch_logs"
 _MAX_SNAPSHOT_NAME_LEN = 80
 _STEP_TIMEOUT_SEC = 1800
 
+# Substrings (in repr of an exception) that mean "the WinRM/SSH transport
+# went away mid-call" — typically the agent installer rebooted the VM,
+# bounced WinRM, or reset the firewall. Treated as recoverable: wait for
+# the listener to come back, recreate the executor, retry the step once.
+_CONNECTIVITY_HINTS = (
+    "HTTPConnectionPool", "Max retries exceeded", "Connection aborted",
+    "ConnectionRefusedError", "ConnectionResetError", "ConnectionError",
+    "EOFError", "TimeoutError", "Read timed out",
+    "WinRMTransportError", "WSManFault", "InvalidCredentialsError",
+    "NoValidConnectionsError", "Unable to connect",
+    "/wsman", "TransportError", "BrokenPipeError",
+    "SSHException",  # paramiko top-level
+)
+
+
+def _is_connectivity_error(exc: BaseException) -> bool:
+    s = f"{type(exc).__name__}: {exc}"
+    return any(h in s for h in _CONNECTIVITY_HINTS)
+
+
+def _make_executor(server, cred):
+    return create_executor(
+        os_family=server.os_family.value,
+        host=server.ip_address,
+        username=cred.username,
+        password=cred.password,
+    )
+
+
+def _wait_for_transport_back(provider, server, timeout_sec: int = 300):
+    """Run the canonical post-revert ladder so a rebooting/installing VM
+    has a chance to bring SSH/WinRM back before we retry."""
+    from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+    os_family = (
+        server.os_family.value
+        if hasattr(server.os_family, "value") else server.os_family
+    )
+    post_revert_wait_for_ssh(
+        provider, server.server_infra_ref, server.ip_address,
+        os_family, timeout_sec=timeout_sec,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Public entry point
@@ -217,12 +259,10 @@ def _process_server(
 
         session.refresh(server)  # picks up Vultr IP change if any
         cred = creds.get_server_credential(server.id, server.os_family.value)
-        executor = create_executor(
-            os_family=server.os_family.value,
-            host=server.ip_address,
-            username=cred.username,
-            password=cred.password,
-        )
+        # executor_box is mutable so step closures see the post-recovery
+        # session if the install reboots the VM and we recreate the
+        # underlying winrm.Session / paramiko.SSHClient mid-flight.
+        executor_box = [_make_executor(server, cred)]
 
         # --- install each agent in order ---
         row.status = "installing"
@@ -240,7 +280,8 @@ def _process_server(
                     )
                 ok, reason = _install_agent_with_retry(
                     session, batch_id, server_id, agent_set_id, agent_id,
-                    installer=installer, executor=executor,
+                    installer=installer, executor_box=executor_box,
+                    provider=provider, server=server, cred=cred,
                 )
                 if not ok:
                     return _row_fail(session, row, f"agent {agent_id}: {reason}")
@@ -254,13 +295,14 @@ def _process_server(
 
             ok, reason = _verify_agents_running(
                 session, batch_id, server_id, agent_set_id,
-                server=server, agent_set=agent_set, executor=executor,
+                server=server, agent_set=agent_set,
+                executor_box=executor_box, provider=provider, cred=cred,
             )
             if not ok:
                 return _row_fail(session, row, reason)
         finally:
             try:
-                executor.close()
+                executor_box[0].close()
             except Exception:
                 pass
 
@@ -299,12 +341,17 @@ def _install_agent_with_retry(
     agent_id: int,
     *,
     installer: AgentInstallerORM,
-    executor,
+    executor_box: list,
+    provider,
+    server,
+    cred,
 ) -> Tuple[bool, Optional[str]]:
     for attempt in (1, 2):
         ok, step, err = _install_agent_once(
             session, batch_id, server_id, agent_set_id, agent_id,
-            installer=installer, executor=executor, attempt=attempt,
+            installer=installer, executor_box=executor_box,
+            provider=provider, server=server, cred=cred,
+            attempt=attempt,
         )
         if ok:
             return (True, None)
@@ -321,7 +368,10 @@ def _install_agent_once(
     agent_id: int,
     *,
     installer: AgentInstallerORM,
-    executor,
+    executor_box: list,
+    provider,
+    server,
+    cred,
     attempt: int,
 ) -> Tuple[bool, Optional[str], Optional[str]]:
     """Returns (ok, failed_step_or_None, error_or_None)."""
@@ -349,51 +399,54 @@ def _install_agent_once(
         })
 
     ctx = (batch_id, server_id, agent_set_id, agent_id, attempt)
+    rec = (provider, server, cred, executor_box)
 
-    r = _do_step(
-        session, ctx, "download_agent",
-        lambda d: run_single(
+    r = _do_step_recoverable(
+        session, ctx, "download_agent", rec,
+        lambda: run_single(
             installer.agent_package_download_command,
-            executor=executor, placeholders=placeholders,
-            log_dir=d, timeout_sec=timeout,
+            executor=executor_box[0], placeholders=placeholders,
+            log_dir=_log_dir(*ctx[:-1], "download_agent", attempt),
+            timeout_sec=timeout,
         ),
     )
     if not r.success:
         return (False, "download_agent", r.failure_reason)
 
     if installer.agent_package_extraction_command and installer.agent_package_extraction_command.strip():
-        r = _do_step(
-            session, ctx, "extract_agent",
-            lambda d: run_single(
+        r = _do_step_recoverable(
+            session, ctx, "extract_agent", rec,
+            lambda: run_single(
                 installer.agent_package_extraction_command,
-                executor=executor, placeholders=placeholders,
-                log_dir=d, timeout_sec=timeout,
+                executor=executor_box[0], placeholders=placeholders,
+                log_dir=_log_dir(*ctx[:-1], "extract_agent", attempt),
+                timeout_sec=timeout,
             ),
         )
         if not r.success:
             return (False, "extract_agent", r.failure_reason)
     else:
-        # RPM/DEB/MSI packages install directly from the downloaded file;
-        # nothing to extract. install_command handles installation.
         _record_skipped(session, ctx, "extract_agent")
 
     if has_script:
-        r = _do_step(
-            session, ctx, "download_script",
-            lambda d: run_single(
+        r = _do_step_recoverable(
+            session, ctx, "download_script", rec,
+            lambda: run_single(
                 installer.script_package_download_command,
-                executor=executor, placeholders=placeholders,
-                log_dir=d, timeout_sec=timeout,
+                executor=executor_box[0], placeholders=placeholders,
+                log_dir=_log_dir(*ctx[:-1], "download_script", attempt),
+                timeout_sec=timeout,
             ),
         )
         if not r.success:
             return (False, "download_script", r.failure_reason)
-        r = _do_step(
-            session, ctx, "extract_script",
-            lambda d: run_single(
+        r = _do_step_recoverable(
+            session, ctx, "extract_script", rec,
+            lambda: run_single(
                 installer.script_package_extraction_command,
-                executor=executor, placeholders=placeholders,
-                log_dir=d, timeout_sec=timeout,
+                executor=executor_box[0], placeholders=placeholders,
+                log_dir=_log_dir(*ctx[:-1], "extract_script", attempt),
+                timeout_sec=timeout,
             ),
         )
         if not r.success:
@@ -402,23 +455,25 @@ def _install_agent_once(
         _record_skipped(session, ctx, "download_script")
         _record_skipped(session, ctx, "extract_script")
 
-    r = _do_step(
-        session, ctx, "install",
-        lambda d: run_command_list(
+    r = _do_step_recoverable(
+        session, ctx, "install", rec,
+        lambda: run_command_list(
             installer.install_command,
-            executor=executor, placeholders=placeholders,
-            log_dir=d, timeout_sec=timeout,
+            executor=executor_box[0], placeholders=placeholders,
+            log_dir=_log_dir(*ctx[:-1], "install", attempt),
+            timeout_sec=timeout,
         ),
     )
     if not r.success:
         return (False, "install", r.failure_reason)
 
-    r = _do_step(
-        session, ctx, "status_check",
-        lambda d: run_single(
+    r = _do_step_recoverable(
+        session, ctx, "status_check", rec,
+        lambda: run_single(
             installer.status_command,
-            executor=executor, placeholders=placeholders,
-            log_dir=d, timeout_sec=timeout,
+            executor=executor_box[0], placeholders=placeholders,
+            log_dir=_log_dir(*ctx[:-1], "status_check", attempt),
+            timeout_sec=timeout,
         ),
     )
     if not r.success:
@@ -453,6 +508,80 @@ def _do_step(session, ctx, step: str, run_fn):
     return result
 
 
+def _do_step_recoverable(session, ctx, step: str, recovery_ctx, run_fn):
+    """Like _do_step but tolerates one mid-step WinRM/SSH outage.
+
+    On a connectivity-class exception, runs post_revert_wait_for_ssh
+    (the same recovery ladder revert paths use), recreates the
+    executor in executor_box, then retries run_fn ONCE with the fresh
+    session. The single TestBatchAgentStepStatusORM row reflects the
+    final outcome (no second row for the recovered attempt).
+
+    recovery_ctx = (provider, server, cred, executor_box).
+
+    run_fn is parameterless — it should read executor_box[0] each
+    call so the retry uses the recreated session.
+    """
+    provider, server, cred, executor_box = recovery_ctx
+    batch_id, server_id, agent_set_id, agent_id, attempt = ctx
+    row = TestBatchAgentStepStatusORM(
+        batch_id=batch_id, server_id=server_id, agent_set_id=agent_set_id,
+        agent_id=agent_id, step=step, attempt=attempt,
+        status="running", started_at=datetime.utcnow(),
+    )
+    session.add(row)
+    session.commit()
+
+    try:
+        result = run_fn()
+    except Exception as e:
+        if not _is_connectivity_error(e):
+            row.status = "failed"
+            row.error_message = f"exception: {e}"
+            row.completed_at = datetime.utcnow()
+            session.commit()
+            raise
+        logger.warning(
+            "step '%s' agent=%d server=%d: connectivity lost mid-call (%s); "
+            "waiting for transport to come back",
+            step, agent_id, server_id, e,
+        )
+        try:
+            executor_box[0].close()
+        except Exception:
+            pass
+        try:
+            _wait_for_transport_back(provider, server)
+            executor_box[0] = _make_executor(server, cred)
+        except Exception as ww:
+            row.status = "failed"
+            row.error_message = (
+                f"connectivity recovery failed after step '{step}': {ww}"
+            )
+            row.completed_at = datetime.utcnow()
+            session.commit()
+            raise
+        logger.info(
+            "step '%s' agent=%d server=%d: transport back; retrying with "
+            "fresh executor", step, agent_id, server_id,
+        )
+        try:
+            result = run_fn()
+        except Exception as e2:
+            row.status = "failed"
+            row.error_message = f"exception after recovery: {e2}"
+            row.completed_at = datetime.utcnow()
+            session.commit()
+            raise
+
+    row.status = "succeeded" if result.success else "failed"
+    row.completed_at = datetime.utcnow()
+    if not result.success:
+        row.error_message = result.failure_reason
+    session.commit()
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -473,11 +602,16 @@ def _pick_installer(session, agent_id: int, server: ServerORM):
 
 def _verify_agents_running(
     session, batch_id, server_id, agent_set_id,
-    *, server, agent_set, executor,
+    *, server, agent_set, executor_box, provider, cred,
 ) -> Tuple[bool, Optional[str]]:
     """Probe each agent in agent_set; refuse to snapshot if any not running.
     Always dumps full process table + per-agent probe output to disk for
     post-mortem visibility.
+
+    Tolerant of connectivity loss: if a probe raises a transport error
+    (installer rebooted the box just before verify), waits for the
+    listener to come back via the same post_revert ladder, recreates
+    the executor, and retries the probe once.
     """
     log_dir = (
         _LOG_ROOT / str(batch_id) / str(server_id) / str(agent_set_id)
@@ -490,9 +624,30 @@ def _verify_agents_running(
         if hasattr(server.os_family, "value") else server.os_family
     )
 
+    def _with_recovery(label, fn):
+        try:
+            return fn(executor_box[0])
+        except Exception as e:
+            if not _is_connectivity_error(e):
+                raise
+            logger.warning(
+                "verify_running %s: connectivity lost (%s); waiting", label, e,
+            )
+            try: executor_box[0].close()
+            except Exception: pass
+            _wait_for_transport_back(provider, server)
+            executor_box[0] = _make_executor(server, cred)
+            logger.info("verify_running %s: transport back; retrying", label)
+            return fn(executor_box[0])
+
     # Always dump the live process table first — invaluable when a probe
     # comes up "not running" but the binary is actually present.
-    proc_dump = enumerate_processes(executor, os_family)
+    try:
+        proc_dump = _with_recovery(
+            "enumerate", lambda ex: enumerate_processes(ex, os_family),
+        )
+    except Exception as e:
+        proc_dump = f"<process enumeration failed even after recovery: {e}>"
     (log_dir / "process_enumeration.txt").write_text(
         proc_dump or "<empty>", encoding="utf-8", errors="replace",
     )
@@ -505,7 +660,18 @@ def _verify_agents_running(
         if agent is None:
             not_running.append(f"agent_id={sa.agent_id} (not found in DB)")
             continue
-        presence = detect_agent(session, executor, server, agent)
+        try:
+            presence = _with_recovery(
+                f"agent={agent.name}",
+                lambda ex: detect_agent(session, ex, server, agent),
+            )
+        except Exception as e:
+            not_running.append(f"{agent.name} (probe error: {e})")
+            (log_dir / f"agent_{agent.id}_{agent.name}.txt").write_text(
+                f"PROBE ERROR (after recovery attempt): {e}\n",
+                encoding="utf-8", errors="replace",
+            )
+            continue
         # Per-agent probe transcript
         (log_dir / f"agent_{agent.id}_{agent.name}.txt").write_text(
             f"running={presence.running}\n"
