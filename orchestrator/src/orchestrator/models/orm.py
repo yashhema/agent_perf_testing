@@ -995,7 +995,8 @@ class TestBatchServerSnapshotStatusORM(Base):
     server_id = Column(Integer, ForeignKey("servers.id"), nullable=False)
     agent_set_id = Column(Integer, ForeignKey("subgroup_definitions.id"), nullable=False)
     # status values enforced by DB CHECK (ck_tbsss_status): pending, reverting,
-    # installing, snapshotting, completed, failed.
+    # installing, verifying, snapshotting, completed, failed.
+    # ('verifying' added by add_verifying_status_to_tbsss*.sql)
     status = Column(String(32), nullable=False, default="pending")
     snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)
     current_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
