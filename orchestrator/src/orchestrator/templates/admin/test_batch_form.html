@@ -33,10 +33,10 @@
         <input type="text" class="form-control" id="inp-desc" placeholder="Optional">
       </div>
       <div class="col-md-6">
-        <label class="form-label">OS Baseline Snapshot Name</label>
-        <input type="text" class="form-control" id="inp-snapshot" maxlength="255"
-               placeholder="Loading from parent test…" readonly>
-        <small class="text-muted">Inherited from parent OS baseline test (read-only).</small>
+        <label class="form-label">OS Baseline Snapshots</label>
+        <div class="form-control bg-light" id="snapshot-summary" style="min-height:38px">
+          <small class="text-muted">Each server uses its own root snapshot from the parent test (resolved per-server below).</small>
+        </div>
       </div>
       <div class="col-md-6">
         <label class="form-label">Lab</label>
@@ -77,11 +77,22 @@
 </div>
 
 <!-- Actions -->
-<div class="d-flex justify-content-end gap-2 mb-5">
-  <a class="btn btn-secondary" href="/os-level-tests">Cancel</a>
-  <button type="button" class="btn btn-primary" id="btn-submit" onclick="submitBatch()">
-    <i class="bi bi-send me-1"></i>Submit Grouped Test
-  </button>
+<div class="d-flex justify-content-between align-items-center gap-3 mb-5 mt-3">
+  <div class="form-check">
+    <input class="form-check-input" type="checkbox" id="inp-cleanup">
+    <label class="form-check-label small" for="inp-cleanup">
+      <strong>Clean up existing non-OS snapshots</strong> before running
+      (deletes any <code>batch{N}-*</code> or other non-root snapshots
+      on the selected servers — required if any were left over from a
+      previous batch).
+    </label>
+  </div>
+  <div class="d-flex gap-2">
+    <a class="btn btn-secondary" href="/os-level-tests">Cancel</a>
+    <button type="button" class="btn btn-primary" id="btn-submit" onclick="submitBatch()">
+      <i class="bi bi-send me-1"></i>Submit Grouped Test
+    </button>
+  </div>
 </div>
 
 <script>
@@ -91,6 +102,7 @@ let _servers = [];
 let _subgroups = [];
 let _agents = [];
 let _installers = [];
+let _serverSnapshotName = {};
 
 document.addEventListener('DOMContentLoaded', async () => {
   try {
@@ -117,19 +129,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     const lab = labs.find(l => l.id === _parent.lab_id);
     document.getElementById('inp-lab').value = lab ? `${lab.name} (ID: ${lab.id})` : ('ID: ' + _parent.lab_id);
 
-    // Resolve OS baseline snapshot NAME from parent target's snapshot id
-    // (BaselineTestRunResponse exposes test_snapshot_id, not the name).
-    const firstTarget = (_parent.targets || [])[0];
-    if (firstTarget && firstTarget.test_snapshot_id) {
+    // Resolve per-server snapshot names from parent test target rows.
+    // Each server's OS baseline snapshot is in
+    // BaselineTestRunResponse.targets[].test_snapshot_id; we fetch the
+    // snapshot list for each server to get the name.
+    _serverSnapshotName = {};  // server_id -> snapshot name
+    await Promise.all((_parent.targets || []).map(async t => {
+      if (!t.test_snapshot_id) return;
       try {
-        const snaps = await API.get('/api/servers/' + firstTarget.target_id + '/snapshots');
-        const match = (snaps || []).find(s => s.id === firstTarget.test_snapshot_id);
-        if (match) document.getElementById('inp-snapshot').value = match.name;
-        else document.getElementById('inp-snapshot').value = '';
-      } catch (e) {
-        showToast('Could not resolve OS baseline snapshot name: ' + e.message, 'warning');
-      }
-    }
+        const snaps = await API.get('/api/servers/' + t.target_id + '/snapshots');
+        const match = (snaps || []).find(s => s.id === t.test_snapshot_id);
+        if (match) _serverSnapshotName[t.target_id] = match.name;
+      } catch (e) { /* best-effort; precheck still works server-side */ }
+    }));
+    renderSnapshotSummary();
 
     renderServers();
     renderAgentSets();
@@ -157,6 +170,7 @@ function renderServers() {
   }
   body.innerHTML = _servers.map(s => {
     const osStr = `${s.os_vendor_family || '?'}/${s.os_major_ver || '?'}`;
+    const snapName = _serverSnapshotName[s.id] || '<i class="text-warning">unresolved</i>';
     return `
     <div class="form-check">
       <input class="form-check-input server-cb" type="checkbox" id="srv-${s.id}" value="${s.id}"
@@ -164,9 +178,21 @@ function renderServers() {
       <label class="form-check-label" for="srv-${s.id}">
         <strong>${escHtml(s.hostname)}</strong>
         <small class="text-muted ms-2"><code>${escHtml(osStr)}</code> · ${escHtml(s.ip_address || '')}</small>
+        <div class="small text-muted ms-4">root snapshot: <code>${snapName.startsWith('<i') ? snapName : escHtml(snapName)}</code></div>
       </label>
     </div>`;
   }).join('');
+}
+
+function renderSnapshotSummary() {
+  const el = document.getElementById('snapshot-summary');
+  const rows = (_parent.targets || []).map(t => {
+    const srv = _servers.find(s => s.id === t.target_id);
+    const host = srv ? srv.hostname : '#' + t.target_id;
+    const name = _serverSnapshotName[t.target_id] || '(unresolved)';
+    return `<div class="small"><code>${escHtml(host)}</code> &rarr; <code>${escHtml(name)}</code></div>`;
+  }).join('');
+  el.innerHTML = rows || '<small class="text-muted">No parent targets.</small>';
 }
 
 function serverOsString(srv) {
@@ -260,11 +286,17 @@ function updateInstallerSummary() {
 async function submitBatch() {
   const name = document.getElementById('inp-name').value.trim() || null;
   const desc = document.getElementById('inp-desc').value.trim() || null;
-  const snap = document.getElementById('inp-snapshot').value.trim();
   const serverIds = getSelectedServerIds();
   const agentSetIds = getSelectedAgentSetIds();
+  // Each server has its own root snapshot — the worker derives them
+  // per-server from the parent test. The ORM column is NOT NULL though
+  // so we send the first selected server's snapshot name as a stand-in
+  // (informational only; precheck and worker no longer use this string).
+  const snap = serverIds.length
+    ? (_serverSnapshotName[serverIds[0]] || ('parent-test-' + PARENT_ID))
+    : ('parent-test-' + PARENT_ID);
+  const cleanup = document.getElementById('inp-cleanup').checked;
 
-  if (!snap) { showToast('OS Baseline Snapshot Name is required', 'warning'); return; }
   if (serverIds.length === 0) { showToast('Pick at least one server', 'warning'); return; }
   if (agentSetIds.length === 0) { showToast('Pick at least one agent set', 'warning'); return; }
 
@@ -275,7 +307,7 @@ async function submitBatch() {
     os_baseline_snapshot_name: snap,
     server_ids: serverIds,
     agent_set_ids: agentSetIds,
-    confirm_cleanup_non_os_snapshots: false,
+    confirm_cleanup_non_os_snapshots: cleanup,
   };
 
   const btn = document.getElementById('btn-submit');

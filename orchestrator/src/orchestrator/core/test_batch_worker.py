@@ -194,12 +194,13 @@ def _process_server(
         session.commit()
 
         os_baseline = _resolve_os_baseline(
-            session, server_id, batch.os_baseline_snapshot_name,
+            session, server_id, batch.os_parent_test_id,
         )
         if os_baseline is None:
             return _row_fail(
                 session, row,
-                "OS baseline snapshot not found (precheck should have caught)",
+                f"OS baseline snapshot not found for server {server_id} "
+                f"in parent test {batch.os_parent_test_id} (precheck should have caught)",
             )
 
         try:
@@ -537,16 +538,25 @@ def _verify_agents_running(
     return (True, None)
 
 
-def _resolve_os_baseline(session, server_id: int, name: str):
-    return (
-        session.query(SnapshotORM)
+def _resolve_os_baseline(session, server_id: int, parent_test_id: int):
+    """Per-server OS baseline = the snapshot the parent OS test used for
+    this server (BaselineTestRunTargetORM.test_snapshot_id). Snapshot
+    names differ per server, so a single shared name does not work."""
+    from orchestrator.models.orm import BaselineTestRunTargetORM
+    pt = (
+        session.query(BaselineTestRunTargetORM)
         .filter(
-            SnapshotORM.server_id == server_id,
-            SnapshotORM.name == name,
-            SnapshotORM.parent_id.is_(None),
+            BaselineTestRunTargetORM.baseline_test_run_id == parent_test_id,
+            BaselineTestRunTargetORM.target_id == server_id,
         )
         .first()
     )
+    if pt is None or not pt.test_snapshot_id:
+        return None
+    snap = session.get(SnapshotORM, pt.test_snapshot_id)
+    if snap is None or snap.server_id != server_id or snap.parent_id is not None:
+        return None
+    return snap
 
 
 def _url_basename(url: str) -> str:

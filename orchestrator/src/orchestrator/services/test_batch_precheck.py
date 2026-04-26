@@ -24,6 +24,8 @@ from sqlalchemy.orm import Session
 from orchestrator.api.schemas import TestBatchPrecheckError, TestBatchSubmitRequest
 from orchestrator.models.orm import (
     AgentInstallerORM,
+    BaselineTestRunORM,
+    BaselineTestRunTargetORM,
     ServerORM,
     SnapshotORM,
     SubgroupDefinitionORM,
@@ -85,29 +87,75 @@ def run_precheck(
         ))
         return errors
 
-    # Rule 1: exactly one OS-baseline snapshot per server.
+    # Rule 1: per-server OS baseline snapshot is derived from the parent
+    # OS test's targets (each server has its OWN root snapshot — names
+    # are not shared across servers). The submitter doesn't pick a name;
+    # we look it up via BaselineTestRunTargetORM.test_snapshot_id.
+    parent = session.get(BaselineTestRunORM, req.os_parent_test_id)
+    if parent is None:
+        errors.append(TestBatchPrecheckError(
+            code="missing_parent_test",
+            message=f"Parent OS baseline test {req.os_parent_test_id} not found",
+            details={"os_parent_test_id": req.os_parent_test_id},
+        ))
+        return errors
+
+    parent_targets = (
+        session.query(BaselineTestRunTargetORM)
+        .filter(BaselineTestRunTargetORM.baseline_test_run_id == parent.id)
+        .all()
+    )
+    parent_target_by_server = {t.target_id: t for t in parent_targets}
+
     for server in servers:
-        candidates = (
-            session.query(SnapshotORM)
-            .filter(
-                SnapshotORM.server_id == server.id,
-                SnapshotORM.name == req.os_baseline_snapshot_name,
-                SnapshotORM.parent_id.is_(None),
-            )
-            .all()
-        )
-        if len(candidates) != 1:
+        pt = parent_target_by_server.get(server.id)
+        if pt is None:
+            errors.append(TestBatchPrecheckError(
+                code="server_not_in_parent_test",
+                message=(
+                    f"Server {server.hostname} (id={server.id}) was not a "
+                    f"target in parent OS test {parent.id}"
+                ),
+                details={"server_id": server.id, "hostname": server.hostname},
+            ))
+            continue
+        snap = session.get(SnapshotORM, pt.test_snapshot_id) if pt.test_snapshot_id else None
+        if snap is None:
             errors.append(TestBatchPrecheckError(
                 code="missing_os_baseline",
                 message=(
-                    f"Server {server.hostname} (id={server.id}) has "
-                    f"{len(candidates)} root snapshots named "
-                    f"'{req.os_baseline_snapshot_name}' (expected 1)"
+                    f"Server {server.hostname} (id={server.id}): parent test "
+                    f"target row has no test_snapshot_id (or snapshot was deleted)"
+                ),
+                details={"server_id": server.id, "hostname": server.hostname},
+            ))
+            continue
+        if snap.server_id != server.id:
+            errors.append(TestBatchPrecheckError(
+                code="os_baseline_wrong_server",
+                message=(
+                    f"Server {server.hostname} (id={server.id}): parent test "
+                    f"snapshot {snap.id} belongs to a different server "
+                    f"(snapshot.server_id={snap.server_id})"
                 ),
                 details={
-                    "server_id": server.id,
-                    "hostname": server.hostname,
-                    "match_count": len(candidates),
+                    "server_id": server.id, "snapshot_id": snap.id,
+                    "snapshot_server_id": snap.server_id,
+                },
+            ))
+            continue
+        if snap.parent_id is not None:
+            errors.append(TestBatchPrecheckError(
+                code="os_baseline_not_root",
+                message=(
+                    f"Server {server.hostname} (id={server.id}): snapshot "
+                    f"'{snap.name}' (id={snap.id}) is not a root snapshot "
+                    f"(parent_id={snap.parent_id}). OS baselines must be roots."
+                ),
+                details={
+                    "server_id": server.id, "snapshot_id": snap.id,
+                    "snapshot_name": snap.name,
+                    "snapshot_parent_id": snap.parent_id,
                 },
             ))
 
