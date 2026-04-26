@@ -18,6 +18,12 @@
   <div class="card-body" id="summary-section">Loading...</div>
 </div>
 
+<!-- System CPU at-a-glance: base vs initial across stats -->
+<div class="card shadow-sm mb-4" id="cpu-glance-card" style="display:none;">
+  <div class="card-header"><h6 class="mb-0">System CPU% — base vs initial</h6></div>
+  <div class="card-body" id="cpu-glance-body"></div>
+</div>
+
 <!-- Comparison Results -->
 <div class="card shadow-sm mb-4">
   <div class="card-header"><h6 class="mb-0" id="comparison-header">Comparison Results</h6></div>
@@ -172,8 +178,68 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Store comparisons for detail view
     window._comparisons = comparisons;
+
+    // Render at-a-glance CPU table from the first comparison that has
+    // system_deltas in its result_data (every metric carries base+initial
+    // statistics — show CPU% across stats so the operator sees raw numbers
+    // without opening the per-comparison detail modal).
+    renderCpuGlance(comparisons);
   } catch (e) { showToast(e.message, 'danger'); }
 });
+
+function renderCpuGlance(comparisons) {
+  // result_data shape (from services/analysis_models.SystemDeltaSummary):
+  //   system_deltas.cpu_percent.{base,initial} = {avg, min, max, p50, p90, p95, p99}
+  //   system_deltas.cpu_percent.{delta_abs,delta_pct} = same fields
+  // Pick the first comparison row that carries it (typically there's one
+  // per LP per cycle — show all of them stacked).
+  const rows = comparisons.filter(c =>
+    c.result_data && c.result_data.system_deltas &&
+    c.result_data.system_deltas.cpu_percent
+  );
+  if (rows.length === 0) return;
+  const card = document.getElementById('cpu-glance-card');
+  const body = document.getElementById('cpu-glance-body');
+  const stats = ['avg', 'p50', 'p90', 'p95', 'p99', 'max'];
+  const fmt = v => (v == null ? '-' : (typeof v === 'number' ? v.toFixed(2) : v));
+  const cell = (b, i) => {
+    const dPct = (b > 0 && i != null) ? ((i - b) / b * 100) : null;
+    const cls = dPct == null ? 'text-muted'
+      : dPct > 20 ? 'text-danger fw-bold'
+      : dPct > 10 ? 'text-warning fw-bold'
+      : dPct > 5  ? 'text-warning'
+      : 'text-success';
+    return `<div><span class="text-muted small">base</span> ${fmt(b)}<br>`
+         + `<span class="text-muted small">init</span> ${fmt(i)}<br>`
+         + `<span class="${cls} small">${dPct == null ? '' : (dPct >= 0 ? '+' : '') + dPct.toFixed(1) + '%'}</span></div>`;
+  };
+  let html = '';
+  for (const c of rows) {
+    const cpu = c.result_data.system_deltas.cpu_percent;
+    html += `<div class="mb-3">
+      <div class="small text-muted mb-1">
+        Comparison #${c.id} · LP <strong>${escHtml(lpName(c.load_profile_id))}</strong>
+        · cycle ${c.cycle ?? 1} · type ${escHtml(c.comparison_type)}
+      </div>
+      <div class="table-responsive">
+      <table class="table table-sm table-bordered mb-0" style="font-size:.85rem">
+        <thead class="table-light"><tr>
+          ${stats.map(s => `<th class="text-center">${s}</th>`).join('')}
+        </tr></thead>
+        <tbody><tr>
+          ${stats.map(s => `<td class="text-center">${cell(cpu.base?.[s], cpu.initial?.[s])}</td>`).join('')}
+        </tr></tbody>
+      </table>
+      </div></div>`;
+  }
+  body.innerHTML = html
+    + '<small class="text-muted">'
+    + 'Each cell shows base value, initial value, and % change. '
+    + 'Color: green &lt;5%, yellow 5–20%, red &gt;20%. '
+    + 'avg = mean across pooled cycle samples; p50 = median.'
+    + '</small>';
+  card.style.display = '';
+}
 
 function showDetail(compId) {
   const c = window._comparisons.find(x => x.id === compId);
