@@ -94,30 +94,39 @@ class ComparisonEngine:
         baseline_test,  # BaselineTestRunORM
         server_id: int,
         load_profile_id: int,
-        test_stats_path: str,
-        test_jtl_path: Optional[str],
+        test_stats_path,                # str OR list[str] for pooled cycles
+        test_jtl_path,                  # str OR list[str] for pooled cycles
         baseline_stats_path: str,
         baseline_jtl_path: Optional[str],
         comparison_mode: str,
         results_dir: str,
-        cycle: int = 1,
+        cycle: int = 0,
         comparison_type: Optional[str] = None,
     ) -> Verdict:
         """Run Cohen's d comparison for baseline_compare mode.
 
         Compares test execution stats against stored baseline stats.
-        Returns verdict based on Cohen's d thresholds.
+        test_stats_path / test_jtl_path may be a single path (legacy) or
+        a list of paths — when a list, samples are pooled across all
+        provided files (one comparison row spans every cycle).
 
-        Args:
-            test_stats_path: Path to stats.csv from the current test execution
-            baseline_stats_path: Path to stats.csv stored in compare_snapshot
-            test_jtl_path: Path to JTL from current test (informational only)
-            baseline_jtl_path: Path to JTL from baseline (informational only)
-            comparison_mode: "option_a" (reuse calibration) or "option_b" (fresh)
-            results_dir: Directory to save comparison result JSON
+        cycle=0 marks a pooled-across-cycles row.
         """
-        # Load and trim raw samples from both stats files
-        test_samples = self._load_and_trim_stats(test_stats_path)
+        # Normalize to lists
+        if isinstance(test_stats_path, str):
+            test_stats_paths = [test_stats_path]
+        else:
+            test_stats_paths = list(test_stats_path or [])
+        if isinstance(test_jtl_path, str):
+            test_jtl_paths = [test_jtl_path] if test_jtl_path else []
+        elif test_jtl_path:
+            test_jtl_paths = list(test_jtl_path)
+        else:
+            test_jtl_paths = []
+
+        test_samples = []
+        for p in test_stats_paths:
+            test_samples.extend(self._load_and_trim_stats(p))
         baseline_samples = self._load_and_trim_stats(baseline_stats_path)
 
         if not test_samples or not baseline_samples:
@@ -194,12 +203,17 @@ class ComparisonEngine:
                     )
                     process_cohens_d.append(cd)
 
-        # JTL informational metrics (not used for verdict)
+        # JTL informational metrics (not used for verdict). When pooled,
+        # use first available JTL (full per-cycle JTL pooling not needed
+        # for this informational display).
         test_jtl_info = None
         baseline_jtl_info = None
-        if test_jtl_path and Path(test_jtl_path).exists():
+        first_test_jtl = next(
+            (p for p in test_jtl_paths if p and Path(p).exists()), None,
+        )
+        if first_test_jtl:
             try:
-                test_jtl_info = self._jtl_parser.parse(test_jtl_path)
+                test_jtl_info = self._jtl_parser.parse(first_test_jtl)
             except Exception as e:
                 logger.warning("Failed to parse test JTL: %s", e)
         if baseline_jtl_path and Path(baseline_jtl_path).exists():
@@ -239,8 +253,34 @@ class ComparisonEngine:
             result_file_path=result_file,
             result_data={
                 "system_cohens_d": [
-                    {"metric": cd.metric, "cohens_d": cd.cohens_d, "effect_size": cd.effect_size}
+                    {
+                        "metric": cd.metric, "cohens_d": cd.cohens_d,
+                        "effect_size": cd.effect_size,
+                        "base_mean": cd.base_mean, "initial_mean": cd.initial_mean,
+                        "base_std": cd.base_std, "initial_std": cd.initial_std,
+                        "base_n": cd.base_n, "initial_n": cd.initial_n,
+                    }
                     for cd in system_cohens_d
+                ],
+                # PercentileDetail rows feed the "System CPU% — base vs
+                # initial" table on the results page. Each entry has
+                # base_/initial_ {avg,p50,p90,p95,p99,std} + delta_*.
+                "percentile_details": [
+                    {
+                        "metric": pd_.metric,
+                        "base_avg": pd_.base_avg, "base_p50": pd_.base_p50,
+                        "base_p90": pd_.base_p90, "base_p95": pd_.base_p95,
+                        "base_p99": pd_.base_p99, "base_std": pd_.base_std,
+                        "base_n": pd_.base_n,
+                        "initial_avg": pd_.initial_avg, "initial_p50": pd_.initial_p50,
+                        "initial_p90": pd_.initial_p90, "initial_p95": pd_.initial_p95,
+                        "initial_p99": pd_.initial_p99, "initial_std": pd_.initial_std,
+                        "initial_n": pd_.initial_n,
+                        "delta_avg": pd_.delta_avg, "delta_p50": pd_.delta_p50,
+                        "delta_p90": pd_.delta_p90, "delta_p95": pd_.delta_p95,
+                        "delta_p99": pd_.delta_p99,
+                    }
+                    for pd_ in percentile_details
                 ],
             },
             summary_text=verdict_summary,

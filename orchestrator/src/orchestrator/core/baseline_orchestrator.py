@@ -2572,6 +2572,13 @@ class BaselineOrchestrator:
                     )
                     continue
 
+                # Pool ALL cycles' execution stats into one comparison
+                # row. Per-cycle comparisons inflate variance noise (one
+                # cycle can pass while the other fails on the same load);
+                # pooling gives a single stable Cohen's d across the full
+                # sample window.
+                cycle_stats: list[str] = []
+                cycle_jtls: list[str] = []
                 for cycle in range(1, test_run.cycle_count + 1):
                     exec_result = self._load_single_execution_result(
                         test_run.id, server.id, lp.id, cycle,
@@ -2582,61 +2589,73 @@ class BaselineOrchestrator:
                             server.hostname, lp.name, cycle,
                         )
                         continue
+                    if exec_result.stats_path:
+                        cycle_stats.append(exec_result.stats_path)
+                    if exec_result.jtl_path:
+                        cycle_jtls.append(exec_result.jtl_path)
 
-                    comparison_mode = "option_b" if is_option_b else "option_a"
-                    results_dir = str(
-                        Path(self._config.results_dir) / str(test_run.id)
-                        / f"server_{server.id}" / "comparison"
+                if not cycle_stats:
+                    logger.warning(
+                        "No stats files for server %s / LP='%s' across "
+                        "%d cycles; skipping comparison",
+                        server.hostname, lp.name, test_run.cycle_count,
                     )
-                    Path(results_dir).mkdir(parents=True, exist_ok=True)
+                    continue
 
-                    verdict = comparison_engine.run_baseline_comparison(
-                        session=session,
-                        baseline_test=test_run,
-                        server_id=server.id,
-                        load_profile_id=lp.id,
-                        test_stats_path=exec_result.stats_path,
-                        test_jtl_path=exec_result.jtl_path,
-                        baseline_stats_path=compare_data.stats_data,
-                        baseline_jtl_path=compare_data.jtl_data,
-                        comparison_mode=comparison_mode,
-                        results_dir=results_dir,
-                        cycle=cycle,
-                        comparison_type="vs_baseline",
-                    )
+                comparison_mode = "option_b" if is_option_b else "option_a"
+                results_dir = str(
+                    Path(self._config.results_dir) / str(test_run.id)
+                    / f"server_{server.id}" / "comparison"
+                )
+                Path(results_dir).mkdir(parents=True, exist_ok=True)
 
-                    if verdict == Verdict.failed:
-                        overall_verdict = Verdict.failed
-                    elif verdict == Verdict.warning and overall_verdict != Verdict.failed:
-                        overall_verdict = Verdict.warning
+                verdict = comparison_engine.run_baseline_comparison(
+                    session=session,
+                    baseline_test=test_run,
+                    server_id=server.id,
+                    load_profile_id=lp.id,
+                    test_stats_path=cycle_stats,    # pooled
+                    test_jtl_path=cycle_jtls,       # pooled
+                    baseline_stats_path=compare_data.stats_data,
+                    baseline_jtl_path=compare_data.jtl_data,
+                    comparison_mode=comparison_mode,
+                    results_dir=results_dir,
+                    cycle=0,                        # 0 = pooled
+                    comparison_type="vs_baseline",
+                )
 
-                    # Dual comparison: vs previous agent run (if configured)
-                    if target_orm.prev_run_snapshot_id:
-                        prev_data = session.query(SnapshotProfileDataORM).filter(
-                            SnapshotProfileDataORM.snapshot_id == target_orm.prev_run_snapshot_id,
-                            SnapshotProfileDataORM.load_profile_id == lp.id,
-                        ).first()
-                        if prev_data:
-                            prev_results_dir = str(
-                                Path(self._config.results_dir) / str(test_run.id)
-                                / f"server_{server.id}" / "comparison_vs_previous"
-                            )
-                            Path(prev_results_dir).mkdir(parents=True, exist_ok=True)
+                if verdict == Verdict.failed:
+                    overall_verdict = Verdict.failed
+                elif verdict == Verdict.warning and overall_verdict != Verdict.failed:
+                    overall_verdict = Verdict.warning
 
-                            comparison_engine.run_baseline_comparison(
-                                session=session,
-                                baseline_test=test_run,
-                                server_id=server.id,
-                                load_profile_id=lp.id,
-                                test_stats_path=exec_result.stats_path,
-                                test_jtl_path=exec_result.jtl_path,
-                                baseline_stats_path=prev_data.stats_data,
-                                baseline_jtl_path=prev_data.jtl_data,
-                                comparison_mode=comparison_mode,
-                                results_dir=prev_results_dir,
-                                cycle=cycle,
-                                comparison_type="vs_previous",
-                            )
+                # Dual comparison: vs previous agent run (if configured) — also pooled
+                if target_orm.prev_run_snapshot_id:
+                    prev_data = session.query(SnapshotProfileDataORM).filter(
+                        SnapshotProfileDataORM.snapshot_id == target_orm.prev_run_snapshot_id,
+                        SnapshotProfileDataORM.load_profile_id == lp.id,
+                    ).first()
+                    if prev_data:
+                        prev_results_dir = str(
+                            Path(self._config.results_dir) / str(test_run.id)
+                            / f"server_{server.id}" / "comparison_vs_previous"
+                        )
+                        Path(prev_results_dir).mkdir(parents=True, exist_ok=True)
+
+                        comparison_engine.run_baseline_comparison(
+                            session=session,
+                            baseline_test=test_run,
+                            server_id=server.id,
+                            load_profile_id=lp.id,
+                            test_stats_path=cycle_stats,
+                            test_jtl_path=cycle_jtls,
+                            baseline_stats_path=prev_data.stats_data,
+                            baseline_jtl_path=prev_data.jtl_data,
+                            comparison_mode=comparison_mode,
+                            results_dir=prev_results_dir,
+                            cycle=0,
+                            comparison_type="vs_previous",
+                        )
 
         test_run.verdict = overall_verdict
         session.commit()

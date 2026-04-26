@@ -188,15 +188,28 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function renderCpuGlance(comparisons) {
-  // result_data shape (from services/analysis_models.SystemDeltaSummary):
-  //   system_deltas.cpu_percent.{base,initial} = {avg, min, max, p50, p90, p95, p99}
-  //   system_deltas.cpu_percent.{delta_abs,delta_pct} = same fields
-  // Pick the first comparison row that carries it (typically there's one
-  // per LP per cycle — show all of them stacked).
-  const rows = comparisons.filter(c =>
-    c.result_data && c.result_data.system_deltas &&
-    c.result_data.system_deltas.cpu_percent
-  );
+  // Two possible shapes in result_data:
+  //   live-compare:     system_deltas.cpu_percent.{base,initial}.{avg,p50,p90,p95,p99,max}
+  //   baseline-compare: percentile_details: [{metric:'cpu_percent', base_avg, base_p50, ...}]
+  // Either works; normalize to {base:{...}, initial:{...}} per row.
+  const rows = comparisons.map(c => {
+    if (!c.result_data) return null;
+    if (c.result_data.system_deltas && c.result_data.system_deltas.cpu_percent) {
+      const cpu = c.result_data.system_deltas.cpu_percent;
+      return {comp: c, base: cpu.base, initial: cpu.initial};
+    }
+    if (Array.isArray(c.result_data.percentile_details)) {
+      const pd = c.result_data.percentile_details.find(p => p.metric === 'cpu_percent');
+      if (pd) {
+        return {
+          comp: c,
+          base:    {avg: pd.base_avg,    p50: pd.base_p50,    p90: pd.base_p90,    p95: pd.base_p95,    p99: pd.base_p99,    max: null},
+          initial: {avg: pd.initial_avg, p50: pd.initial_p50, p90: pd.initial_p90, p95: pd.initial_p95, p99: pd.initial_p99, max: null},
+        };
+      }
+    }
+    return null;
+  }).filter(Boolean);
   if (rows.length === 0) return;
   const card = document.getElementById('cpu-glance-card');
   const body = document.getElementById('cpu-glance-body');
@@ -214,12 +227,14 @@ function renderCpuGlance(comparisons) {
          + `<span class="${cls} small">${dPct == null ? '' : (dPct >= 0 ? '+' : '') + dPct.toFixed(1) + '%'}</span></div>`;
   };
   let html = '';
-  for (const c of rows) {
-    const cpu = c.result_data.system_deltas.cpu_percent;
+  for (const r of rows) {
+    const c = r.comp;
+    const cycleLabel = (c.cycle === 0 || c.cycle == null)
+      ? 'pooled (all cycles)' : ('cycle ' + c.cycle);
     html += `<div class="mb-3">
       <div class="small text-muted mb-1">
         Comparison #${c.id} · LP <strong>${escHtml(lpName(c.load_profile_id))}</strong>
-        · cycle ${c.cycle ?? 1} · type ${escHtml(c.comparison_type)}
+        · ${cycleLabel} · type ${escHtml(c.comparison_type)}
       </div>
       <div class="table-responsive">
       <table class="table table-sm table-bordered mb-0" style="font-size:.85rem">
@@ -227,7 +242,7 @@ function renderCpuGlance(comparisons) {
           ${stats.map(s => `<th class="text-center">${s}</th>`).join('')}
         </tr></thead>
         <tbody><tr>
-          ${stats.map(s => `<td class="text-center">${cell(cpu.base?.[s], cpu.initial?.[s])}</td>`).join('')}
+          ${stats.map(s => `<td class="text-center">${cell(r.base?.[s], r.initial?.[s])}</td>`).join('')}
         </tr></tbody>
       </table>
       </div></div>`;
