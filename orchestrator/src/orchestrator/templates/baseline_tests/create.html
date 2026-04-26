@@ -701,6 +701,36 @@ function renderTargets() {
 function renderSnapSelectors(t, compare, locked) {
   const tt = getTestType();
 
+  // Grouped-test child view: simplified read-only summary. Snapshots
+  // are derived from parent + Phase A; the 4-dropdown (Group, Subgroup,
+  // Test Snap, Compare Snap) UI doesn't make sense — operator just
+  // wants to see what was used.
+  if (_viewMode && _editRun && _editRun.agent_set_id) {
+    const testSnap = (t.snapshots || []).find(s => s.id === t.test_snapshot_id);
+    const compareSnap = (t.snapshots || []).find(s => s.id === t.compare_snapshot_id);
+    // Find the OS Group that owns the compare (=parent OS root) snapshot.
+    const osGroup = (t.groups || []).find(g => g.snapshot_id === t.compare_snapshot_id);
+    const groupLabel = osGroup
+      ? escHtml(osGroup.name)
+      : (compareSnap ? escHtml(compareSnap.name) : '<span class="text-muted">—</span>');
+    return `
+      <div class="col-md-6">
+        <label class="form-label">Parent OS Group</label>
+        <input class="form-control form-control-sm" value="${typeof groupLabel === 'string' && groupLabel.startsWith('<') ? '' : groupLabel}" readonly>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Test Snapshot <small class="text-muted">(after agent install)</small></label>
+        <input class="form-control form-control-sm" value="${testSnap ? escHtml(testSnap.name) : ('Snap #' + (t.test_snapshot_id || '-'))}" readonly>
+      </div>
+      <div class="col-12">
+        <small class="text-muted">
+          <i class="bi bi-info-circle me-1"></i>Compare snapshot is the parent OS baseline
+          (<code>${compareSnap ? escHtml(compareSnap.name) : ('Snap #' + (t.compare_snapshot_id || '-'))}</code>).
+          Group/subgroup pickers are hidden — values are inherited from the parent OS test.
+        </small>
+      </div>`;
+  }
+
   if (tt === 'new_baseline') {
     // Group selector -> auto-fills test_snapshot_id
     return `
