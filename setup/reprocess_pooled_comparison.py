@@ -40,6 +40,35 @@ if ORCH_SRC not in sys.path:
     sys.path.insert(0, ORCH_SRC)
 
 
+def _resolve_stats_path(p):
+    """Stats paths are stored relative to the orchestrator's working
+    directory (typically the deployment root that contains a 'results/'
+    subdir). When this script is run from setup/, those relative paths
+    don't resolve. Try: as-is, then walk up CWD a few levels, then the
+    repo root. Returns an absolute pathlib.Path that exists, or None.
+    """
+    from pathlib import Path
+    if not p:
+        return None
+    pp = Path(p)
+    if pp.is_absolute():
+        return pp if pp.exists() else None
+    if pp.exists():
+        return pp.resolve()
+    cur = Path.cwd().resolve()
+    for _ in range(6):
+        cand = cur / p
+        if cand.exists():
+            return cand
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    cand = Path(REPO_ROOT) / p
+    if cand.exists():
+        return cand
+    return None
+
+
 def main() -> int:
     p = argparse.ArgumentParser(
         description=__doc__,
@@ -126,12 +155,55 @@ def main() -> int:
                         .order_by(BaselineExecutionResultORM.cycle)
                         .all()
                     )
-                    cycle_stats = [r.stats_path for r in rows if r.stats_path]
-                    cycle_jtls  = [r.jtl_path  for r in rows if r.jtl_path]
+                    # Resolve to absolute paths that actually exist on
+                    # this filesystem. Skip the LP entirely (without
+                    # touching existing rows) if any are missing.
+                    raw_stats = [r.stats_path for r in rows if r.stats_path]
+                    raw_jtls  = [r.jtl_path  for r in rows if r.jtl_path]
+                    cycle_stats = []
+                    missing_stats = []
+                    for sp in raw_stats:
+                        rp = _resolve_stats_path(sp)
+                        if rp is None:
+                            missing_stats.append(sp)
+                        else:
+                            cycle_stats.append(str(rp))
+                    cycle_jtls = []
+                    for jp in raw_jtls:
+                        rp = _resolve_stats_path(jp)
+                        if rp is not None:
+                            cycle_jtls.append(str(rp))
                     if not cycle_stats:
                         print(f"      LP {lp_name}: no completed baseline_execution_results — skip")
                         continue
-                    print(f"      LP {lp_name}: pooling {len(cycle_stats)} cycle stats file(s)")
+                    if missing_stats:
+                        print(f"      LP {lp_name}: SKIP — {len(missing_stats)} stats file(s) "
+                              f"could not be resolved on disk:")
+                        for m in missing_stats[:5]:
+                            print(f"         missing: {m}")
+                        print(f"      (refusing to replace existing comparison rows with empty data)")
+                        continue
+                    # Sanity: load and count samples up front. If pooled
+                    # samples = 0, refuse to proceed (prevents the bug
+                    # from before — silent delete + empty pending row).
+                    pre_n = 0
+                    for sp in cycle_stats:
+                        try:
+                            import json as _json
+                            with open(sp, "r", encoding="utf-8") as fh:
+                                d = _json.load(fh)
+                            pre_n += len(d.get("samples", []) or [])
+                        except Exception as e:
+                            print(f"      LP {lp_name}: SKIP — cannot parse {sp}: {e}")
+                            pre_n = -1
+                            break
+                    if pre_n <= 0:
+                        print(f"      LP {lp_name}: SKIP — pooled samples=0 across "
+                              f"{len(cycle_stats)} file(s); refusing to delete existing rows")
+                        continue
+                    # Resolve baseline path next, ALSO via the resolver.
+                    print(f"      LP {lp_name}: pooling {len(cycle_stats)} cycle stats file(s) "
+                          f"({pre_n} test samples total)")
 
                     # Resolve baseline data
                     compare_data = (
@@ -146,6 +218,24 @@ def main() -> int:
                         print(f"        SKIP: no SnapshotProfileData for compare_snapshot_id="
                               f"{tgt.compare_snapshot_id} / lp={lpl.load_profile_id}")
                         continue
+
+                    base_resolved = _resolve_stats_path(compare_data.stats_data)
+                    if base_resolved is None:
+                        print(f"        SKIP — baseline stats file unresolved: "
+                              f"{compare_data.stats_data}")
+                        continue
+                    try:
+                        import json as _json
+                        with open(str(base_resolved), "r", encoding="utf-8") as fh:
+                            base_n = len(_json.load(fh).get("samples", []) or [])
+                    except Exception as e:
+                        print(f"        SKIP — cannot parse baseline {base_resolved}: {e}")
+                        continue
+                    if base_n <= 0:
+                        print(f"        SKIP — baseline file has 0 samples")
+                        continue
+                    print(f"        baseline: {base_n} samples from {base_resolved}")
+                    base_jtl_resolved = _resolve_stats_path(compare_data.jtl_data)
 
                     # Delete existing comparison rows for this (run, target, lp, type)
                     existing = (
@@ -187,8 +277,8 @@ def main() -> int:
                         load_profile_id=lpl.load_profile_id,
                         test_stats_path=cycle_stats,
                         test_jtl_path=cycle_jtls,
-                        baseline_stats_path=compare_data.stats_data,
-                        baseline_jtl_path=compare_data.jtl_data,
+                        baseline_stats_path=str(base_resolved),
+                        baseline_jtl_path=str(base_jtl_resolved) if base_jtl_resolved else None,
                         comparison_mode=comparison_mode,
                         results_dir=results_dir,
                         cycle=0,

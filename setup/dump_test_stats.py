@@ -72,14 +72,39 @@ def _cohens_d(a, b):
     return (statistics.mean(b) - statistics.mean(a)) / pooled
 
 
+def _resolve_stats_path(p):
+    """Mirror of reprocess_pooled_comparison._resolve_stats_path —
+    handle relative paths stored from the orchestrator's CWD."""
+    if not p:
+        return None
+    pp = Path(p)
+    if pp.is_absolute():
+        return pp if pp.exists() else None
+    if pp.exists():
+        return pp.resolve()
+    cur = Path.cwd().resolve()
+    for _ in range(6):
+        cand = cur / p
+        if cand.exists():
+            return cand
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    cand = Path(REPO_ROOT) / p
+    if cand.exists():
+        return cand
+    return None
+
+
 def _load_samples(path):
-    if not path or not Path(path).exists():
+    rp = _resolve_stats_path(path)
+    if rp is None:
         return []
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(rp.read_text(encoding="utf-8"))
         return data.get("samples", []) or []
     except Exception as e:
-        print(f"    [warn] could not parse {path}: {e}")
+        print(f"    [warn] could not parse {rp}: {e}")
         return []
 
 
