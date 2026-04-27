@@ -98,10 +98,12 @@ def _resolve_stats_path(p):
     cur = Path.cwd().resolve()
     for _ in range(6):
         candidates.append(cur / p)
+        candidates.append(cur / "orchestrator" / p)  # orchestrator runs from <repo>/orchestrator
         if cur.parent == cur:
             break
         cur = cur.parent
     candidates.append(Path(REPO_ROOT) / p)
+    candidates.append(Path(REPO_ROOT) / "orchestrator" / p)
     for cand in candidates:
         if cand.exists():
             return cand
