@@ -146,33 +146,59 @@ def capture_agents(c: Capture):
 
 
 def capture_installers(c: Capture):
-    c.goto("/admin/agent-installers", wait_for="table, .table")
+    c.goto("/admin/agent-installers", wait_for="#agents-body")
+    # Wait for the agents table to actually render rows (it loads via fetch)
+    try:
+        c.page.wait_for_function(
+            "document.querySelectorAll('#agents-body tr').length > 0 && "
+            "!document.querySelector('#agents-body tr td.text-muted')",
+            timeout=10_000,
+        )
+    except PlaywrightTimeout:
+        print("  [warn] agents-body did not populate; capturing anyway")
+    time.sleep(0.4)
     c.shot("03_installers_list.png",
            "Agent Installers admin: per-agent rows (Falcon, Tanium, ...). "
            "Click an agent to see its installers.")
-    # Expand Falcon (id=1) to show its per-OS installers (5/4/6) with Edit/Delete + Add
-    if c.click_safe("table tbody tr:first-child a, "
-                    "table tbody tr:first-child button, "
-                    "table tbody tr:first-child td:first-child"):
+    # Page exposes selectAgent(id) — call it directly for the first agent (id=1)
+    try:
+        c.page.evaluate("selectAgent(1)")
+        c.page.wait_for_selector("#installers-panel:not([style*='display:none'])",
+                                 timeout=8_000)
         time.sleep(0.6)
         c.shot("03b_installers_for_agent.png",
                "Installers for a single agent: per-OS regex rows "
                "(Edit / Delete / + Add Installer for this Agent)")
+    except (PlaywrightTimeout, Exception) as e:
+        print(f"  [warn] selectAgent(1) failed: {e}")
 
 
 def capture_agent_sets(c: Capture):
-    c.goto("/admin/subgroup-definitions", wait_for="table, .table")
+    c.goto("/admin/subgroup-definitions", wait_for="#sg-body")
+    try:
+        c.page.wait_for_function(
+            "document.querySelectorAll('#sg-body tr').length > 0 && "
+            "!document.querySelector('#sg-body tr td.text-muted')",
+            timeout=10_000,
+        )
+    except PlaywrightTimeout:
+        print("  [warn] sg-body did not populate; capturing anyway")
+    time.sleep(0.4)
     c.shot("03c_agent_sets_list.png",
            "Agent Sets (subgroup-definitions) list: each row is a named "
            "combination of agents tested together as one child run")
-    # Open edit popup for first row to show member agents
-    if c.click_safe("table tbody tr:first-child button:has-text('Edit'), "
-                    "table tbody tr:first-child a:has-text('Edit'), "
-                    "table tbody tr:first-child [onclick*='edit']"):
+    # Page exposes showEdit(id) — open edit modal for first agent set (id=1)
+    try:
+        c.page.evaluate("showEdit(1)")
+        c.page.wait_for_selector("#sg-modal.show", timeout=8_000)
         time.sleep(0.6)
         c.shot("03d_agent_sets_edit.png",
-               "Edit Agent Set modal: name + member agents picker")
-        c.click_safe("button.btn-close, button[data-bs-dismiss='modal']")
+               "Edit Agent Set modal: name + description + member agents picker")
+        c.page.evaluate(
+            "bootstrap.Modal.getInstance(document.getElementById('sg-modal'))?.hide()"
+        )
+    except (PlaywrightTimeout, Exception) as e:
+        print(f"  [warn] showEdit(1) failed: {e}")
 
 
 def capture_servers(c: Capture):
