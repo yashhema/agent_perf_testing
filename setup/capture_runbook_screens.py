@@ -41,8 +41,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -244,27 +246,28 @@ def main() -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--base-url", required=True,
-                   help="e.g. http://localhost:8000")
-    auth = p.add_mutually_exclusive_group(required=True)
-    auth.add_argument("--username", help="for form login (use with --password)")
-    auth.add_argument("--token", help="pre-existing JWT")
-    p.add_argument("--password")
-    p.add_argument("--os-baseline-id", type=int,
-                   help="completed new_baseline test_run id (for grouped-test form screenshot)")
-    p.add_argument("--grouped-batch-id", type=int,
-                   help="TestBatch id for the grouped-test detail page")
-    p.add_argument("--child-run-id", type=int,
-                   help="grouped-test child BaselineTestRun id (for view + results)")
-    p.add_argument("--server-id", type=int,
-                   help="ServerORM id for the per-row Revert-to-OS demo")
+    p.add_argument("--base-url", default="http://localhost:8000",
+                   help="default http://localhost:8000")
+    p.add_argument("--username", default="admin",
+                   help="for form login (default admin)")
+    p.add_argument("--password", default="admin",
+                   help="default admin")
+    p.add_argument("--token", help="pre-existing JWT (overrides username/password)")
+    p.add_argument("--os-baseline-id", type=int, default=17,
+                   help="completed new_baseline test_run id (default 17)")
+    p.add_argument("--grouped-batch-id", type=int, default=1,
+                   help="TestBatch id for the grouped-test detail page (default 1)")
+    p.add_argument("--child-run-id", type=int, default=20,
+                   help="grouped-test child BaselineTestRun id (default 20)")
+    p.add_argument("--server-id", type=int, default=7,
+                   help="ServerORM id for the per-row Revert-to-OS demo (default 7)")
     p.add_argument("--viewport", default="1600x1000",
                    help="WxH (default 1600x1000)")
+    p.add_argument("--email-to", default="rajesh.bhardwaj@fiserv.com",
+                   help="send zipped output to this address (set empty to disable)")
+    p.add_argument("--no-email", action="store_true",
+                   help="skip emailing the zip")
     args = p.parse_args()
-
-    if args.username and not args.password:
-        print("--password required with --username", file=sys.stderr)
-        return 2
 
     width, height = (int(x) for x in args.viewport.lower().split("x"))
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
@@ -314,6 +317,42 @@ def main() -> int:
                 fh.write(f"{filename}\t{desc}\n")
         print(f"\nDone. {len(c.manifest)} screenshot(s) in {out_dir}")
         print(f"      manifest: {manifest}")
+
+    # Zip the output folder
+    zip_path = out_dir.with_suffix(".zip")
+    print(f"\n# zipping -> {zip_path}")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(out_dir.iterdir()):
+            zf.write(f, arcname=f"runbook_screens_{ts}/{f.name}")
+    print(f"  zip size: {zip_path.stat().st_size // 1024} KB")
+
+    # Email via local mail command
+    if args.no_email or not args.email_to:
+        print("# email skipped")
+        return 0
+
+    subject = f"Runbook screenshots {ts}"
+    body = (
+        f"Runbook screenshot capture complete.\n\n"
+        f"Run id : {ts}\n"
+        f"Folder : {out_dir}\n"
+        f"Screens: {len(c.manifest)}\n"
+    )
+    cmd = ["mail", "-s", subject, "-a", str(zip_path), args.email_to]
+    print(f"# mailing -> {args.email_to}")
+    print(f"  cmd: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(cmd, input=body, text=True,
+                              capture_output=True, timeout=120)
+        if proc.returncode != 0:
+            print(f"  [error] mail rc={proc.returncode}: {proc.stderr.strip()}",
+                  file=sys.stderr)
+            return 1
+        print("  mail sent.")
+    except FileNotFoundError:
+        print("  [error] 'mail' command not found. Install mailx: "
+              "sudo dnf install mailx", file=sys.stderr)
+        return 1
     return 0
 
 
