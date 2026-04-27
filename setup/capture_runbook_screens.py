@@ -165,12 +165,34 @@ def capture_installers(c: Capture):
         c.page.evaluate("selectAgent(1)")
         c.page.wait_for_selector("#installers-panel:not([style*='display:none'])",
                                  timeout=8_000)
+        # Wait for installers list to populate
+        c.page.wait_for_function(
+            "document.querySelectorAll('#installers-body tr').length > 0 && "
+            "!document.querySelector('#installers-body tr td.text-muted')",
+            timeout=8_000,
+        )
         time.sleep(0.6)
         c.shot("03b_installers_for_agent.png",
                "Installers for a single agent: per-OS regex rows "
                "(Edit / Delete / + Add Installer for this Agent)")
     except (PlaywrightTimeout, Exception) as e:
         print(f"  [warn] selectAgent(1) failed: {e}")
+
+    # Edit modal — populated with real values from installer id=4
+    try:
+        c.page.evaluate("showEditInstaller(4)")
+        c.page.wait_for_selector("#installer-modal.show", timeout=8_000)
+        time.sleep(0.8)
+        c.shot("03e_installer_edit_modal.png",
+               "Edit Installer modal: all fields populated — OS regex, "
+               "timeout, Agent Package (URL/download/extract), optional "
+               "Script Package, install/uninstall steps, status command")
+        c.page.evaluate(
+            "bootstrap.Modal.getInstance(document.getElementById('installer-modal'))?.hide()"
+        )
+        time.sleep(0.4)
+    except (PlaywrightTimeout, Exception) as e:
+        print(f"  [warn] showEditInstaller(4) failed: {e}")
 
 
 def capture_agent_sets(c: Capture):

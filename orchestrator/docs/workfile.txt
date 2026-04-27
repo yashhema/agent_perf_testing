@@ -1,0 +1,300 @@
+2026-04-25 — templates/admin/test_batch_form.html
+  Three fixes to Grouped Test "New Test Batch" form:
+  1. OS Baseline Snapshot Name input now `readonly`. Label updated to
+     "Inherited from parent OS baseline test (read-only)."
+  2. Server list now restricted to servers that were ACTUAL targets in the
+     parent OS baseline test (filter by parent.targets[].target_id) instead
+     of "any target server in the same lab".
+  3. Snapshot name resolution: BaselineTestRunResponse exposes
+     test_snapshot_id (int), not test_snapshot_name. Added a fetch to
+     /api/snapshots/{server_id}/snapshots for the first parent target,
+     find the matching id, populate the read-only input with its name.
+  4. Installer Coverage match now mirrors backend
+     (services/test_batch_precheck._server_os_string): regex tests against
+     "{os_vendor_family}/{os_major_ver}" instead of free-text os_vendor.
+     Removed the case-insensitive flag (backend uses re.search without it).
+     Added serverOsString() helper. Server display shows
+     "vendor_family/major_ver" code badge so the user sees what the regex
+     is matched against.
+  Note: minor version (os_minor_ver) is intentionally NOT part of the
+  match — neither precheck nor worker include it.
+
+2026-04-25 — templates/admin/test_batch_form.html (followup)
+  Wrong API prefix in snapshot lookup. snapshot_router is mounted at
+  /api/servers (baseline_test_runs.py:61), not /api/snapshots. Bad URL
+  silently 404'd, leaving the read-only OS Baseline Snapshot Name field
+  empty, so submit-time validation fired "OS Baseline Snapshot Name is
+  required". Fixed to /api/servers/{server_id}/snapshots.
+
+2026-04-25 — static/js/app.js
+  Added formatApiError() and routed API client error path through it.
+  Fixes "[object Object]" toast when backend returns
+  HTTPException(detail={"errors":[...]}) or FastAPI 422 array detail.
+  Hard-refresh required (static asset).
+
+2026-04-25 — base.html + static/js/app.js
+  Cache-bust: <script src="/static/js/app.js?v=20260425b">. Bump on
+  every app.js change. Also added console.error in API.request error
+  path so the raw status + body always lands in DevTools, regardless
+  of toast formatting.
+
+2026-04-25 — agent presence verification before grouped-test snapshot
+  NEW: services/agent_presence.py
+    - detect_agent(session, executor, server, agent) -> AgentPresence
+    - detect_all_agents(session, executor, server) -> list
+    - enumerate_processes(executor, os_family) -> raw ps/Get-Process dump
+    AgentPresence dataclass carries running, rule_id, evidence,
+    raw_probe_output for diagnostics.
+  CHANGED: core/test_batch_worker.py
+    - Imports detect_agent, enumerate_processes
+    - New row.status='verifying' transition between installing and
+      snapshotting (per (server, agent_set))
+    - New _verify_agents_running() helper: dumps full process table
+      to artifacts/batch_logs/<batch>/<srv>/<aset>/verify_running/
+      process_enumeration.txt + per-agent probe transcript +
+      summary.txt; returns (False, reason) if any expected agent
+      isn't detected — row fails before snapshot.
+  CHANGED: api/admin.py _detect_running_agents
+    - Delegates to services.agent_presence.detect_all_agents
+    - Preserves legacy {agent, rule, evidence} return shape so
+      server-prep callers don't need updates
+    - Falls back to a stub server object if no matching ServerORM
+      row exists (preserves old behavior of building os_str from
+      args alone)
+  CHANGED: templates/admin/agents.html
+    - service_regex placeholder + help text updated: alternation
+      requirement, case sensitivity, multi-process under-count
+      warning. Phase A "verifying" step + stats_parser aggregation
+      both depend on the regex matching every child process.
+  Verified Q4 (per-agent CPU sum): stats_parser._summarize_process_stats
+  already sums per sample (cpu_vals.append(total_cpu) at line 235).
+  No change needed.
+
+2026-04-25 — migrations: add_verifying_status_to_tbsss(.sql|_postgres.sql)
+  Drops + re-creates ck_tbsss_status with 'verifying' added to the
+  allowed list. REQUIRED before running another grouped test (or
+  Phase A workers will crash on the verifying state transition).
+  ORM comment in models/orm.py updated to reflect the new value.
+
+2026-04-25 — grouped test: delete-all-snapshots endpoint + UI button
+  NEW: POST /api/admin/test-batches/{batch_id}/delete-snapshots
+    Walks TBSSS rows, calls SnapshotManager.delete_snapshot for each,
+    resets row.status='pending'. Refuses if batch is in an active
+    Phase A/B state OR any TestBatchChildRunORM rows exist (children
+    depend on these snapshots — drop them first). Returns
+    {deleted, skipped_no_snapshot, failed:[{...}]}.
+  UI: btn-delete-snapshots on test_batch_detail.html. Destructive
+    confirm dialog. Failures logged to DevTools console.
+  Snapshot naming unchanged: batch{batch_id}-{hostname}-{agent_set}
+  already carries batch_id (the grouped test's own id). Child
+  test_run_ids don't exist at Phase A snapshot time so cannot be
+  embedded. Per-batch cleanup is now a one-click operation.
+
+2026-04-25 — per-server OS baseline derivation
+  PROBLEM: precheck Rule 1 + worker _resolve_os_baseline matched a
+  single shared snapshot NAME against every selected server, but each
+  server has its own uniquely-named root snapshot in the parent OS
+  test. Submission was impossible for multi-server batches.
+  FIX:
+  - services/test_batch_precheck.py Rule 1 now derives each server's
+    OS baseline from BaselineTestRunTargetORM.test_snapshot_id of the
+    parent test. Validates: target row exists, snapshot exists, snapshot
+    belongs to that server, snapshot is a root (parent_id IS NULL).
+    Five precise error codes for diagnosability.
+  - core/test_batch_worker._resolve_os_baseline(session, server_id,
+    parent_test_id) — same lookup, same root validation.
+  - templates/admin/test_batch_form.html: dropped name input; per-
+    server snapshot summary in card header + small "root snapshot:"
+    line under each server checkbox. Cleanup checkbox now wires
+    confirm_cleanup_non_os_snapshots through to the API (was hardcoded
+    false). Submit still populates os_baseline_snapshot_name from the
+    first selected server's resolved name (NOT NULL ORM column kept
+    for display; nothing reads it for lookup anymore).
+  - base.html cache-bust bumped to ?v=20260425c.
+  No migration required.
+
+2026-04-26 — setup/verify_winrm_soak.py (new diagnostic)
+  Non-interactive WinRM prober for catching intermittent failures.
+  Differs from verify_winrm.py: that one is fully interactive, single
+  end-to-end check. This one accepts CLI target args, supports a soak
+  loop (--loop S --duration M), and rebuilds a fresh WinRMExecutor
+  per probe so session-init failures count as failures. Transcript
+  to ~/.verify_winrm_soak/<ts>/.
+
+2026-04-26 — connectivity recovery in batch worker install + verify
+  PROBLEM: agent installers (Falcon/Tanium/etc.) reboot or bounce
+  WinRM mid-install. Worker died with pywinrm HTTPConnectionPool /
+  /wsman max retries. User soak test confirmed idle WinRM healthy.
+  FIX: in core/test_batch_worker.py:
+  - _CONNECTIVITY_HINTS substring set to recognize transport-class
+    exceptions (HTTPConnectionPool, WinRMTransportError, SSHException,
+    connection reset/refused/timeout, EOFError)
+  - _make_executor() factory; _wait_for_transport_back() reuses
+    post_revert_wait_for_ssh (30s grace + ssh-wait + hard_reset
+    escalation, same as revert paths)
+  - executor held in 1-element list so closures see post-recovery
+    session at call time
+  - _do_step_recoverable: catch connectivity exception, run wait
+    ladder, recreate executor, retry run_fn ONCE on the same status
+    row (no duplicate). Non-connectivity exceptions raise normally.
+  - _install_agent_with_retry/_install_agent_once signatures: take
+    executor_box + provider/server/cred instead of executor.
+  - _verify_agents_running: same _with_recovery helper around
+    enumerate_processes + each detect_agent probe.
+  Cap is 1 recovery per step (transport-loss-class only); the outer
+  full-install retry remains for genuine install failures.
+
+2026-04-26 — api/admin.py _revert_to_os_bg: Step 5 baseline cleanliness check
+  After revert + post_revert_wait_for_ssh, opens a RemoteExecutor and
+  calls services.agent_presence.detect_all_agents. If any agents
+  are running, the OS baseline is dirty — the operation fails with
+  "OS baseline is DIRTY — N agent(s) detected running ..." listing
+  agent names + evidence. Status panel renders red. Step counter 4→5.
+  No DB changes.
+
+2026-04-26 — servers.html prepare-panel renderer fixes
+  pollPrepareStatus now displays backend status.message instead of a
+  hardcoded "Server prepared and root snapshot taken successfully"
+  string. Same on failure path (status.error || status.message).
+  Necessary because the panel is shared by prepare, prepare-only,
+  revert-to-os, and now reflects the new Step 5 dirty-baseline
+  failure case verbatim.
+  showPrepareProgress({preserveTitle:true}) lets revertToOsSnapshot
+  keep its "Revert to OS: <hostname>" title (was being clobbered to
+  "Preparing: ..."). Other callers unchanged.
+  Cache-bust app.js -> v=20260426a.
+
+2026-04-26 — verify_*.py transcript dirs moved to ~/.<name>_runs/
+  Same root-owned-dirs bug snapshot_tester already avoids. Affected:
+  setup/verify_agent_installer.py
+  setup/verify_winrm.py
+  setup/verify_monitor_patterns.py
+  Run dirs now at ~/.verify_*_runs/<ts>/. Cleanup any old root-owned
+  remains under setup/ with sudo rm -rf as needed.
+
+2026-04-26 — agents UI edit + snapshot_tester monitoring preview
+  agents.html: detection-rule rows now have Edit + Delete buttons.
+  Edit reuses the same modal (title/save text swap). PUT endpoint
+  /agent-detection-rules/{id} was already in admin.py:2314 — only UI
+  was missing. _editingRuleId tracks add vs edit.
+  snapshot_tester.py: _print_monitoring_preview() added; called from
+  create-mode summary section before user confirmation. Per
+  (agent_set, agent), prints matched rule's service_regex +
+  monitored_directories. Catches missing rules / wrong regex /
+  empty dirs lists before any install + snapshot.
+
+2026-04-26 — snapshot_tester revert: post-revert monitoring preview
+  After successful revert + post_revert_wait_for_ssh, calls
+  _print_post_revert_monitoring(): enumerates ps -eo / Get-Process,
+  for every agent with a detection rule matching this server's OS,
+  regex-matches service_regex against psutil process names and
+  reports OK (with the matched ps lines) or WARN (regex got zero
+  hits). Also lists monitored_directories per matched rule.
+  Reveals service-vs-process-name mismatches before a real test run.
+  Read-only, never fails the revert.
+
+2026-04-26 — test_batch_detail.html: clarify manual-gate states
+  status='creating_tests' and 'ready' are operator-action gates
+  (Phase B / Phase C triggers). Now: yellow badge, inline alert
+  banner pointing at the exact button to click, and a pulse
+  animation on that button. Active states (generating_snapshots /
+  running) show a spinner alert. setBtn() helper tracks which
+  button is the "primary next action" and toggles .pulse-attention.
+
+2026-04-26 — grouped test child wiring fixes
+  Phase B was creating broken children. Five issues fixed:
+  1. test_type forced to BaselineTestType.compare (was copying
+     parent's new_baseline)
+  2. compare_snapshot_id set to parent_tgt.test_snapshot_id (the OS
+     root) instead of parent_tgt.compare_snapshot_id (None)
+  3. resolve_target_config now receives None instead of parent's []
+     so agent_set-based service_monitor_patterns derivation runs
+  4. BaselineTestRunResponse exposes template_type (from scenario)
+     and agent_set_id/name (from TestBatchChildRunORM)
+  5. create.html view-mode now sets sel-template from run.template_type
+     and shows "Grouped Test child — agent_set: X" banner
+  Plus setup/fix_grouped_test_children.py for the 2 already-created
+  rows. Dry-run by default; --apply commits. Skips state>'created'.
+  No DB schema change.
+
+2026-04-26 — grouped tests: delete-children + hierarchical list
+  NEW POST /api/admin/test-batches/{id}/delete-children: deletes
+  TestBatchChildRunORM links + child BaselineTestRunORM rows where
+  state='created'. Refuses past 'created' or while batch is running.
+  Resets batch.status from 'ready' back to 'creating_tests'.
+  test_batch_detail.html: new "Delete Child Tests" button next to
+  "Delete All Snapshots". Use after Phase B regressions to wipe
+  broken children and re-run Phase B.
+  baseline_tests/list.html: renderHierarchy() builds OS-level →
+  TestBatch → child run tree. Batches matched to children via
+  agent_set_id ∈ batch.agent_set_ids. Direct compare children
+  (parent_run_id set, no batch link) shown under OS-level row at
+  depth 1. Orphans get a top-level row.
+
+2026-04-26 — view-mode simplification for grouped-test children
+  templates/baseline_tests/create.html renderSnapSelectors gains a
+  branch: when _viewMode && _editRun.agent_set_id, return a read-only
+  summary of "Parent OS Group" + "Test Snapshot" instead of the
+  4-dropdown compare layout. Footer line shows compare-snapshot name.
+  Group derived from t.groups by matching t.compare_snapshot_id.
+
+2026-04-26 — diagnostics for "why did this fail / what's the actual CPU"
+  setup/dump_test_stats.py: standalone CLI that takes a baseline
+  test_run id, dumps per-cycle and pooled-cycle CPU stats per target,
+  Cohen's d with interpretation, raw delta pp + relative %, top-15
+  process roll-up, plus stored ComparisonResultORM verdicts. Doesn't
+  re-invoke the comparison engine — pure read.
+  templates/baseline_tests/results.html: new top card "System CPU% —
+  base vs initial" rendering each comparison's system_deltas.cpu_percent
+  across avg/p50/p90/p95/p99/max as a small table. Cells show base,
+  initial, % change with color coding.
+
+2026-04-26 — pool cycles for baseline-compare; CPU table works for it
+  PROBLEM: baseline-compare ran one Cohen's d per cycle, producing
+  noisy "cycle 1 OK / cycle 2 FAILED" rows.
+  FIX:
+  - core/baseline_orchestrator._do_comparison: gather all cycles'
+    stats_path/jtl_path into lists, call run_baseline_comparison
+    ONCE with cycle=0 (sentinel for pooled).
+  - services/comparison.run_baseline_comparison: accepts list-or-str
+    for test_stats_path/test_jtl_path. List → concat samples from
+    every path before Cohen's d. First non-empty JTL used.
+  - ComparisonResultORM.result_data now stores per-metric
+    base_mean/initial_mean/std/n AND full percentile_details
+    (avg/p50/p90/p95/p99/std/n + delta_*) so the at-a-glance CPU
+    table on the results page renders without a second fetch.
+  - templates/baseline_tests/results.html: renderCpuGlance handles
+    both result_data shapes (live-compare system_deltas vs
+    baseline-compare percentile_details). Shows "pooled (all cycles)"
+    when cycle=0.
+
+2026-04-26 — setup/reprocess_pooled_comparison.py
+  Replays ComparisonEngine.run_baseline_comparison on existing phase
+  stats files for one or more BaselineTestRun ids, pooling all cycles
+  into one row. Use after the c89600e/9950b45 changes to clean up
+  runs that finished under per-cycle logic without re-executing them.
+  Deletes existing vs_baseline rows for each (run, target, lp) before
+  inserting the pooled replacement. Re-aggregates run.verdict.
+  --dry-run rolls back so you can preview.
+
+2026-04-26 — fix scripts to use baseline ORM tables, not legacy
+  Both reprocess_pooled_comparison.py and dump_test_stats.py were
+  reading PhaseExecutionResultORM (legacy live-compare). Baseline-
+  compare runs store stats on BaselineExecutionResultORM (initial
+  per cycle) and SnapshotProfileDataORM (base, per lp). Both scripts
+  rewritten to use the right tables.
+
+2026-04-26 — reprocess/dump: path resolution + refuse-on-empty
+  PROBLEM: stats_path stored relative to orchestrator CWD; scripts
+  run from setup/ saw 0 samples. Reprocess deleted real rows before
+  confirming the replacement had data — wiped 24 good per-cycle
+  ComparisonResults to 12 empty 'pending' rows.
+  FIX: _resolve_stats_path() walks up from CWD then falls back to
+  REPO_ROOT. Reprocess pre-flights every cycle stats file + baseline
+  before any DELETE. Refuses entire LP if any file unresolved OR
+  pooled samples == 0 OR baseline samples == 0. Re-running --apply
+  will now produce real pooled comparisons (or refuse cleanly).
+
+2026-04-26 — runbook prep
+  NEW setup/capture_runbook_screens.py
+  NEW orchestrator/docs/RUNBOOK_HANDOFF.md (force-added past gitignore)

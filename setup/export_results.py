@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Export a completed baseline test run as an Excel report and email it.
+
+Reads from the orchestrator DB (configured backend, postgres or mssql)
+and produces a multi-sheet .xlsx covering:
+
+  Sheet 1  Summary           — run metadata, overall verdict, target list
+  Sheet 2  Comparison Rows   — one row per (target, load_profile)
+                                 with verdict, summary, key metrics
+  Sheet 3  Rule Evaluations  — every rule from every comparison flattened
+                                 (template_key, threshold, observed, verdict, p-value, effect size)
+  Sheet 4  Execution Stats   — per-cycle CPU/memory/JTL stats
+  Sheet 5  Run Configuration — load profiles, targets, scenario, lab
+
+Run from the repo root (agent_perf_testing/):
+
+    python setup/export_results.py 20
+    python setup/export_results.py 20 --no-email
+    python setup/export_results.py 20 --output /tmp/run20.xlsx --email-to me@x
+
+Prereq: pip install openpyxl  (mailx for emailing on RHEL).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SRC = REPO / "orchestrator" / "src"
+sys.path.insert(0, str(SRC))
+
+try:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+except ImportError:
+    print("ERROR: openpyxl not installed. Run:\n    pip install openpyxl",
+          file=sys.stderr)
+    sys.exit(2)
+
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+from orchestrator.config.settings import load_config  # noqa: E402
+from orchestrator.models import orm as M  # noqa: E402,F401  -- registers models
+from orchestrator.models.database import Base  # noqa: E402,F401
+
+
+# ---------------------------------------------------------------------------
+# Style helpers
+# ---------------------------------------------------------------------------
+
+HEADER_FILL = PatternFill("solid", fgColor="305496")
+HEADER_FONT = Font(color="FFFFFF", bold=True)
+PASS_FILL = PatternFill("solid", fgColor="C6EFCE")
+WARN_FILL = PatternFill("solid", fgColor="FFEB9C")
+FAIL_FILL = PatternFill("solid", fgColor="FFC7CE")
+
+
+def verdict_fill(verdict):
+    if verdict is None:
+        return None
+    v = verdict.value if hasattr(verdict, "value") else str(verdict)
+    if v == "passed":
+        return PASS_FILL
+    if v == "warning":
+        return WARN_FILL
+    if v == "failed":
+        return FAIL_FILL
+    return None
+
+
+def write_header(ws, headers: list[str], row: int = 1):
+    for c, h in enumerate(headers, start=1):
+        cell = ws.cell(row=row, column=c, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.freeze_panes = ws.cell(row=row + 1, column=1)
+
+
+def autosize(ws, min_w: int = 10, max_w: int = 60):
+    for col in ws.columns:
+        col_letter = get_column_letter(col[0].column)
+        longest = max(
+            (len(str(c.value)) if c.value is not None else 0) for c in col
+        )
+        ws.column_dimensions[col_letter].width = max(min_w, min(longest + 2, max_w))
+
+
+# ---------------------------------------------------------------------------
+# Sheet builders
+# ---------------------------------------------------------------------------
+
+def build_summary(ws, run, targets, verdict_counts):
+    ws.title = "Summary"
+    rows = [
+        ("Run id", run.id),
+        ("Name", run.name),
+        ("Description", run.description),
+        ("Test type", run.test_type.value if run.test_type else None),
+        ("Lab", run.lab.name if run.lab else None),
+        ("Scenario", run.scenario.name if run.scenario else None),
+        ("Parent run id", run.parent_run_id),
+        ("State", run.state.value if run.state else None),
+        ("Verdict", run.verdict.value if run.verdict else None),
+        ("Cycle count", run.cycle_count),
+        ("Created", run.created_at),
+        ("Started", run.started_at),
+        ("Completed", run.completed_at),
+        ("Targets", ", ".join(t.target.hostname for t in targets) if targets else None),
+        ("", ""),
+        ("Comparison verdicts", ""),
+        ("  passed", verdict_counts.get("passed", 0)),
+        ("  warning", verdict_counts.get("warning", 0)),
+        ("  failed", verdict_counts.get("failed", 0)),
+    ]
+    for r, (k, v) in enumerate(rows, start=1):
+        ws.cell(row=r, column=1, value=k).font = Font(bold=True)
+        c = ws.cell(row=r, column=2, value=v)
+        if k == "Verdict":
+            f = verdict_fill(run.verdict)
+            if f:
+                c.fill = f
+                c.font = Font(bold=True)
+    autosize(ws)
+
+
+def build_comparisons(ws, comparisons):
+    ws.title = "Comparison Rows"
+    headers = ["target", "load_profile", "cycle", "comparison_type",
+               "verdict", "violation_count", "summary",
+               "cpu_avg base / initial / Δ%",
+               "cpu_p95 base / initial / Δ%",
+               "cpu_p99 base / initial / Δ%",
+               "cpu_max base / initial / Δ%",
+               "throughput Δ%", "Cohen's d"]
+    write_header(ws, headers)
+    for row_idx, c in enumerate(comparisons, start=2):
+        rd = c.result_data or {}
+        def fmt(metric):
+            m = rd.get(metric) or {}
+            if not m:
+                return ""
+            return f"{m.get('base','-')} / {m.get('initial','-')} / {m.get('delta_pct','-')}"
+        ws.cell(row=row_idx, column=1, value=c.target.hostname if c.target else None)
+        ws.cell(row=row_idx, column=2, value=c.load_profile.name if c.load_profile else None)
+        ws.cell(row=row_idx, column=3, value=c.cycle)
+        ws.cell(row=row_idx, column=4, value=c.comparison_type)
+        v_cell = ws.cell(row=row_idx, column=5, value=c.verdict.value if c.verdict else None)
+        f = verdict_fill(c.verdict)
+        if f:
+            v_cell.fill = f
+        ws.cell(row=row_idx, column=6, value=c.violation_count)
+        ws.cell(row=row_idx, column=7, value=c.summary_text)
+        ws.cell(row=row_idx, column=8, value=fmt("cpu_avg"))
+        ws.cell(row=row_idx, column=9, value=fmt("cpu_p95"))
+        ws.cell(row=row_idx, column=10, value=fmt("cpu_p99"))
+        ws.cell(row=row_idx, column=11, value=fmt("cpu_max"))
+        ws.cell(row=row_idx, column=12, value=rd.get("throughput_delta_pct"))
+        ws.cell(row=row_idx, column=13, value=rd.get("cohens_d"))
+    autosize(ws)
+
+
+def build_rule_evaluations(ws, comparisons):
+    ws.title = "Rule Evaluations"
+    headers = ["target", "load_profile", "cycle", "rule",
+               "severity", "threshold", "observed", "verdict",
+               "p_value", "effect_size"]
+    write_header(ws, headers)
+    row_idx = 2
+    for c in comparisons:
+        rd = c.result_data or {}
+        evals = rd.get("rule_evaluations") or []
+        for e in evals:
+            ws.cell(row=row_idx, column=1, value=c.target.hostname if c.target else None)
+            ws.cell(row=row_idx, column=2, value=c.load_profile.name if c.load_profile else None)
+            ws.cell(row=row_idx, column=3, value=c.cycle)
+            ws.cell(row=row_idx, column=4, value=e.get("rule"))
+            ws.cell(row=row_idx, column=5, value=e.get("severity"))
+            ws.cell(row=row_idx, column=6, value=e.get("threshold"))
+            ws.cell(row=row_idx, column=7, value=e.get("observed"))
+            v_cell = ws.cell(row=row_idx, column=8, value=e.get("verdict"))
+            v = e.get("verdict")
+            if v == "passed":
+                v_cell.fill = PASS_FILL
+            elif v == "warning":
+                v_cell.fill = WARN_FILL
+            elif v == "failed":
+                v_cell.fill = FAIL_FILL
+            ws.cell(row=row_idx, column=9, value=e.get("p_value"))
+            ws.cell(row=row_idx, column=10, value=e.get("effect_size") or e.get("cliff_delta"))
+            row_idx += 1
+    autosize(ws)
+
+
+def build_execution_stats(ws, exec_results):
+    ws.title = "Execution Stats"
+    headers = ["server", "load_profile", "cycle", "status", "thread_count",
+               "cpu_avg", "cpu_p50", "cpu_p95", "cpu_min", "cpu_max",
+               "mem_avg", "jtl_total_requests", "jtl_total_errors",
+               "jtl_success_rate_pct", "started_at", "completed_at"]
+    write_header(ws, headers)
+    for r, e in enumerate(exec_results, start=2):
+        ws.cell(row=r, column=1, value=e.server.hostname if e.server else None)
+        ws.cell(row=r, column=2, value=e.load_profile.name if e.load_profile else None)
+        ws.cell(row=r, column=3, value=e.cycle)
+        ws.cell(row=r, column=4, value=e.status)
+        ws.cell(row=r, column=5, value=e.thread_count)
+        ws.cell(row=r, column=6, value=e.cpu_avg)
+        ws.cell(row=r, column=7, value=e.cpu_p50)
+        ws.cell(row=r, column=8, value=e.cpu_p95)
+        ws.cell(row=r, column=9, value=e.cpu_min)
+        ws.cell(row=r, column=10, value=e.cpu_max)
+        ws.cell(row=r, column=11, value=e.mem_avg)
+        ws.cell(row=r, column=12, value=e.jtl_total_requests)
+        ws.cell(row=r, column=13, value=e.jtl_total_errors)
+        ws.cell(row=r, column=14, value=e.jtl_success_rate_pct)
+        ws.cell(row=r, column=15, value=e.started_at)
+        ws.cell(row=r, column=16, value=e.completed_at)
+    autosize(ws)
+
+
+def build_configuration(ws, run, targets, lps):
+    ws.title = "Run Configuration"
+    write_header(ws, ["Targets — server, snapshot, agent_set"])
+    r = 2
+    for t in targets:
+        ws.cell(row=r, column=1, value=t.target.hostname if t.target else None)
+        ws.cell(row=r, column=2, value=t.test_snapshot.name if t.test_snapshot else None)
+        ws.cell(row=r, column=3, value=t.tested_agent.name if t.tested_agent else None)
+        ws.cell(row=r, column=4, value=t.state.value if t.state else None)
+        r += 1
+    r += 1
+    ws.cell(row=r, column=1, value="Load Profiles").font = Font(bold=True)
+    r += 1
+    for h, c in zip(["name", "cpu_min%", "cpu_max%", "duration_sec", "ramp_up_sec"], range(1, 6)):
+        cell = ws.cell(row=r, column=c, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+    r += 1
+    for lp in lps:
+        ws.cell(row=r, column=1, value=lp.load_profile.name)
+        ws.cell(row=r, column=2, value=lp.load_profile.target_cpu_range_min)
+        ws.cell(row=r, column=3, value=lp.load_profile.target_cpu_range_max)
+        ws.cell(row=r, column=4, value=lp.duration_sec or lp.load_profile.duration_sec)
+        ws.cell(row=r, column=5, value=lp.ramp_up_sec or lp.load_profile.ramp_up_sec)
+        r += 1
+    autosize(ws)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def export(session: Session, run_id: int, out_path: Path) -> dict:
+    run = session.get(M.BaselineTestRunORM, run_id)
+    if run is None:
+        raise SystemExit(f"baseline_test_run id {run_id} not found")
+
+    comparisons = (session.query(M.ComparisonResultORM)
+                   .filter(M.ComparisonResultORM.baseline_test_run_id == run_id)
+                   .order_by(M.ComparisonResultORM.target_id,
+                             M.ComparisonResultORM.load_profile_id,
+                             M.ComparisonResultORM.cycle).all())
+    exec_results = (session.query(M.BaselineExecutionResultORM)
+                    .filter(M.BaselineExecutionResultORM.baseline_test_run_id == run_id)
+                    .order_by(M.BaselineExecutionResultORM.server_id,
+                              M.BaselineExecutionResultORM.load_profile_id,
+                              M.BaselineExecutionResultORM.cycle).all())
+    targets = list(run.targets)
+    lps = list(run.load_profiles)
+
+    verdict_counts: dict[str, int] = {}
+    for c in comparisons:
+        v = c.verdict.value if c.verdict else "none"
+        verdict_counts[v] = verdict_counts.get(v, 0) + 1
+
+    wb = Workbook()
+    build_summary(wb.active, run, targets, verdict_counts)
+    build_comparisons(wb.create_sheet(), comparisons)
+    build_rule_evaluations(wb.create_sheet(), comparisons)
+    build_execution_stats(wb.create_sheet(), exec_results)
+    build_configuration(wb.create_sheet(), run, targets, lps)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_path)
+    return {
+        "run_id": run.id,
+        "name": run.name,
+        "verdict": run.verdict.value if run.verdict else None,
+        "comparisons": len(comparisons),
+        "exec_results": len(exec_results),
+        "verdict_counts": verdict_counts,
+    }
+
+
+def mail_file(path: Path, recipient: str, body: str) -> int:
+    if not shutil.which("mail"):
+        print("  [error] 'mail' not installed. sudo dnf install mailx",
+              file=sys.stderr)
+        return 1
+    cmd = ["mail", "-s", f"Test results — {path.name}",
+           "-a", str(path), recipient]
+    print(f"# mailing -> {recipient}")
+    print(f"  cmd: {' '.join(cmd)}")
+    proc = subprocess.run(cmd, input=body, text=True,
+                          capture_output=True, timeout=300)
+    if proc.returncode != 0:
+        print(f"  [error] mail rc={proc.returncode}: {proc.stderr.strip()}",
+              file=sys.stderr)
+        return 1
+    print("  mail sent.")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("run_id", type=int, help="baseline_test_run id")
+    p.add_argument("--config", default=str(REPO / "orchestrator" / "config" / "orchestrator.yaml"))
+    p.add_argument("--db-url", default=None)
+    p.add_argument("--output", type=Path, default=None,
+                   help="output xlsx path (default: orchestrator/docs/results-<run_id>-<ts>.xlsx)")
+    p.add_argument("--email-to", default="rajesh.bhardwaj@fiserv.com",
+                   help="recipient (default rajesh.bhardwaj@fiserv.com)")
+    p.add_argument("--no-email", action="store_true", help="skip emailing")
+    args = p.parse_args()
+
+    if args.db_url:
+        url = args.db_url
+    else:
+        cfg = load_config(args.config)
+        url = cfg.database.url
+
+    if args.output is None:
+        ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        args.output = REPO / "orchestrator" / "docs" / f"results-{args.run_id}-{ts}.xlsx"
+
+    print(f"# DB     = {url.split('@')[-1] if '@' in url else url}")
+    print(f"# run_id = {args.run_id}")
+    print(f"# output = {args.output}")
+
+    engine = create_engine(url)
+    with Session(engine) as session:
+        info = export(session, args.run_id, args.output)
+
+    size_kb = args.output.stat().st_size // 1024
+    print(f"# wrote {args.output} ({size_kb} KB)")
+    print(f"  verdict     : {info['verdict']}")
+    print(f"  comparisons : {info['comparisons']}")
+    print(f"  exec rows   : {info['exec_results']}")
+    print(f"  counts      : {info['verdict_counts']}")
+
+    if args.no_email or not args.email_to:
+        return 0
+
+    body = (
+        f"Test results for run {info['run_id']} — {info['name']}\n\n"
+        f"Verdict      : {info['verdict']}\n"
+        f"Comparisons  : {info['comparisons']}\n"
+        f"  passed     : {info['verdict_counts'].get('passed', 0)}\n"
+        f"  warning    : {info['verdict_counts'].get('warning', 0)}\n"
+        f"  failed     : {info['verdict_counts'].get('failed', 0)}\n"
+        f"Execution rows: {info['exec_results']}\n\n"
+        f"See attached spreadsheet for full breakdown:\n"
+        f"  Sheet 1  Summary\n"
+        f"  Sheet 2  Comparison Rows (per target × load profile)\n"
+        f"  Sheet 3  Rule Evaluations (every rule per slot)\n"
+        f"  Sheet 4  Execution Stats (per cycle)\n"
+        f"  Sheet 5  Run Configuration\n"
+    )
+    return mail_file(args.output, args.email_to, body)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

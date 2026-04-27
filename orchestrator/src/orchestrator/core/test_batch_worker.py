@@ -455,6 +455,20 @@ def _install_agent_once(
         _record_skipped(session, ctx, "download_script")
         _record_skipped(session, ctx, "extract_script")
 
+    def _reboot_handler(wait_sec: int):
+        """Multi-reboot support: caller-supplied callback for run_command_list.
+        Closes the dead executor, runs the canonical post-revert ladder to
+        wait for the listener back, then recreates the executor and returns
+        it so subsequent commands in the install list use a fresh session.
+        Mutates executor_box so later steps (status_check) also pick it up."""
+        try:
+            executor_box[0].close()
+        except Exception:
+            pass
+        _wait_for_transport_back(provider, server, timeout_sec=wait_sec)
+        executor_box[0] = _make_executor(server, cred)
+        return executor_box[0]
+
     r = _do_step_recoverable(
         session, ctx, "install", rec,
         lambda: run_command_list(
@@ -462,6 +476,7 @@ def _install_agent_once(
             executor=executor_box[0], placeholders=placeholders,
             log_dir=_log_dir(*ctx[:-1], "install", attempt),
             timeout_sec=timeout,
+            reboot_handler=_reboot_handler,
         ),
     )
     if not r.success:

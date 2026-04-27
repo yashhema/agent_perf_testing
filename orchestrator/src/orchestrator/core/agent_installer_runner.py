@@ -11,12 +11,23 @@ managed package flow; not specific to this module.)
 Command object shape (per GROUPED_TEST_DESIGN.md §3.1):
 
     {
-      "cmd":           "bash /opt/agent_scripts/install.sh",
-      "where":         "target",                  # "target" (default) or "orchestrator"
-      "cwd":           "/tmp",                    # honored only for where=orchestrator
-      "log_path":      "/var/log/install.log",    # target-only; downloaded after run
-      "success_regex": "Install OK"               # optional
+      "cmd":                  "bash /opt/agent_scripts/install.sh",
+      "where":                "target",            # "target" (default) or "orchestrator"
+      "cwd":                  "/tmp",              # honored only for where=orchestrator
+      "log_path":             "/var/log/install.log",  # target-only; downloaded after run
+      "success_regex":        "Install OK",        # optional
+      "expected_reboots":     0,                   # optional, default 0; see below
+      "post_reboot_wait_sec": 300                  # optional, default 300
     }
+
+`expected_reboots` (multi-reboot installers): when N > 0, after the
+command finishes the runner loops N times calling the caller-supplied
+`reboot_handler(wait_sec)` — each iteration waits for SSH/WinRM to
+come back via the canonical post-revert ladder, then recreates the
+executor. Subsequent commands in the list use the fresh executor.
+For Windows installers that issue 2–3 reboots, set this to 2 or 3.
+For long Windows boots (kernel updates), bump `post_reboot_wait_sec`
+above the 300s default — 600–900 is typical.
 
 Placeholders in `cmd`:
   {agent_package}, {agent_extract_dir}, {script_package},
@@ -80,7 +91,8 @@ class CommandListResult:
 # Validation + substitution
 # ---------------------------------------------------------------------------
 
-_KNOWN_KEYS = {"cmd", "where", "cwd", "log_path", "success_regex"}
+_KNOWN_KEYS = {"cmd", "where", "cwd", "log_path", "success_regex",
+               "expected_reboots", "post_reboot_wait_sec"}
 
 
 def _validate(obj: Any, index: int) -> dict:
@@ -117,13 +129,29 @@ def _validate(obj: Any, index: int) -> dict:
             raise CommandValidationError(
                 f"command[{index}].success_regex is not a valid regex: {e}"
             )
+    expected_reboots = obj.get("expected_reboots", 0)
+    if not isinstance(expected_reboots, int) or expected_reboots < 0:
+        raise CommandValidationError(
+            f"command[{index}].expected_reboots must be a non-negative integer"
+        )
+    if expected_reboots > 0 and where != "target":
+        raise CommandValidationError(
+            f"command[{index}].expected_reboots is only valid when where='target'"
+        )
+    post_reboot_wait_sec = obj.get("post_reboot_wait_sec", 300)
+    if not isinstance(post_reboot_wait_sec, int) or post_reboot_wait_sec <= 0:
+        raise CommandValidationError(
+            f"command[{index}].post_reboot_wait_sec must be a positive integer"
+        )
     unknown = set(obj.keys()) - _KNOWN_KEYS
     if unknown:
         raise CommandValidationError(
             f"command[{index}] has unknown keys: {sorted(unknown)}"
         )
     return {"cmd": cmd, "where": where, "cwd": cwd, "log_path": log_path,
-            "success_regex": success_regex}
+            "success_regex": success_regex,
+            "expected_reboots": expected_reboots,
+            "post_reboot_wait_sec": post_reboot_wait_sec}
 
 
 def _substitute(
@@ -214,6 +242,7 @@ def run_command_list(
     secrets: Optional[Callable[[str], str]] = None,
     log_dir: Optional[Path] = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    reboot_handler: Optional[Callable[[int], RemoteExecutor]] = None,
 ) -> CommandListResult:
     """Execute a JSON list of command objects. Stops on first failure.
 
@@ -223,6 +252,11 @@ def run_command_list(
       `cwd` honored and `PRIOR_OUTPUTS` env var carrying earlier outputs.
     - `log_path` (target-only) is downloaded after each command.
     - `success_regex` applied to stdout+stderr+log_content; non-match = fail.
+    - `expected_reboots` (when N > 0): after the command finishes,
+      calls `reboot_handler(post_reboot_wait_sec)` N times. Each call
+      should wait for SSH/WinRM to return, recreate the executor, and
+      return the new RemoteExecutor. Subsequent commands in the list
+      use the returned executor. If `reboot_handler` is None, raises.
     """
     result = CommandListResult()
     if not commands:
@@ -252,7 +286,26 @@ def run_command_list(
                     f"command[{index}] has where='target' but no RemoteExecutor provided"
                 )
                 return result
-            cmd_result = executor.execute(substituted, timeout_sec=timeout_sec)
+            try:
+                cmd_result = executor.execute(substituted, timeout_sec=timeout_sec)
+            except Exception as e:
+                # If the command is expected to reboot the box, the connection
+                # may drop mid-call (e.g., Restart-Computer -Force on Windows).
+                # Treat that as a successful reboot trigger — we'll absorb the
+                # disconnect via the reboot_handler loop below.
+                if obj["expected_reboots"] > 0 and reboot_handler is not None:
+                    logger.info(
+                        "command[%d] connection lost mid-call; treating as "
+                        "the first of %d expected reboots",
+                        index, obj["expected_reboots"],
+                    )
+                    cmd_result = CommandResult(
+                        exit_code=0,
+                        stdout="<connection dropped during reboot>",
+                        stderr="",
+                    )
+                else:
+                    raise
         else:
             cmd_result = _run_orchestrator(substituted, obj["cwd"], result.executions, timeout_sec)
 
@@ -296,6 +349,34 @@ def run_command_list(
             result.failed_index = index
             result.failure_reason = failure_reason
             return result
+
+        # Multi-reboot: wait through the expected number of reboots before
+        # running the next command. Each iteration recreates the executor.
+        n = obj["expected_reboots"]
+        if n > 0:
+            if reboot_handler is None:
+                result.success = False
+                result.failed_index = index
+                result.failure_reason = (
+                    f"command[{index}] has expected_reboots={n} but caller "
+                    f"provided no reboot_handler"
+                )
+                return result
+            wait_sec = obj["post_reboot_wait_sec"]
+            for i in range(n):
+                logger.info(
+                    "command[%d] expected reboot %d/%d (wait_sec=%d)",
+                    index, i + 1, n, wait_sec,
+                )
+                try:
+                    executor = reboot_handler(wait_sec)
+                except Exception as e:
+                    result.success = False
+                    result.failed_index = index
+                    result.failure_reason = (
+                        f"reboot {i + 1}/{n} after command[{index}] failed: {e}"
+                    )
+                    return result
 
     return result
 
