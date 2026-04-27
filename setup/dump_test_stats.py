@@ -72,9 +72,14 @@ def _cohens_d(a, b):
     return (statistics.mean(b) - statistics.mean(a)) / pooled
 
 
+_RESULTS_BASE = None  # set from --results-base
+_TRIED = []           # diagnostic accumulator
+
+
 def _resolve_stats_path(p):
     """Mirror of reprocess_pooled_comparison._resolve_stats_path —
     handle relative paths stored from the orchestrator's CWD."""
+    global _TRIED
     if not p:
         return None
     pp = Path(p)
@@ -82,23 +87,36 @@ def _resolve_stats_path(p):
         return pp if pp.exists() else None
     if pp.exists():
         return pp.resolve()
+    candidates = []
+    if _RESULTS_BASE is not None:
+        # If user passed --results-base, the stored stats_path begins
+        # with 'results/<id>/...'; strip the leading 'results/' so we
+        # join cleanly. Also try as-is.
+        candidates.append(Path(_RESULTS_BASE) / p)
+        if p.startswith("results/"):
+            candidates.append(Path(_RESULTS_BASE) / p[len("results/"):])
     cur = Path.cwd().resolve()
     for _ in range(6):
-        cand = cur / p
-        if cand.exists():
-            return cand
+        candidates.append(cur / p)
         if cur.parent == cur:
             break
         cur = cur.parent
-    cand = Path(REPO_ROOT) / p
-    if cand.exists():
-        return cand
+    candidates.append(Path(REPO_ROOT) / p)
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    _TRIED = [str(c) for c in candidates[:8]]
     return None
 
 
 def _load_samples(path):
     rp = _resolve_stats_path(path)
     if rp is None:
+        if _TRIED:
+            print(f"    [warn] could not resolve {path!r}; tried:")
+            for t in _TRIED:
+                print(f"             {t}")
+            print(f"    [hint] pass --results-base /absolute/path/to/dir/containing/results")
         return []
     try:
         data = json.loads(rp.read_text(encoding="utf-8"))
@@ -119,10 +137,20 @@ def _process_summary(samples):
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: python setup/dump_test_stats.py <baseline_test_run_id>", file=sys.stderr)
-        return 2
-    run_id = int(sys.argv[1])
+    global _RESULTS_BASE
+    import argparse
+    p = argparse.ArgumentParser(description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("run_id", type=int)
+    p.add_argument("--results-base", type=str, default=None,
+                   help="Absolute path under which 'results/<run_id>/server_*' lives. "
+                        "Use this when running from setup/ — the orchestrator stores "
+                        "stats paths relative to its own CWD.")
+    args = p.parse_args()
+    run_id = args.run_id
+    _RESULTS_BASE = args.results_base
+    if _RESULTS_BASE:
+        print(f"# results-base = {_RESULTS_BASE}")
 
     from orchestrator.config.settings import load_config
     from orchestrator.models.database import SessionLocal, init_db

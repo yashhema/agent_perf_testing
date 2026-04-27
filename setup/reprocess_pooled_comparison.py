@@ -40,12 +40,16 @@ if ORCH_SRC not in sys.path:
     sys.path.insert(0, ORCH_SRC)
 
 
+_RESULTS_BASE = None
+
+
 def _resolve_stats_path(p):
     """Stats paths are stored relative to the orchestrator's working
     directory (typically the deployment root that contains a 'results/'
     subdir). When this script is run from setup/, those relative paths
-    don't resolve. Try: as-is, then walk up CWD a few levels, then the
-    repo root. Returns an absolute pathlib.Path that exists, or None.
+    don't resolve. Try: as-is, then --results-base, then walk up CWD,
+    then the repo root. Returns an absolute pathlib.Path that exists,
+    or None.
     """
     from pathlib import Path
     if not p:
@@ -55,17 +59,21 @@ def _resolve_stats_path(p):
         return pp if pp.exists() else None
     if pp.exists():
         return pp.resolve()
+    candidates = []
+    if _RESULTS_BASE is not None:
+        candidates.append(Path(_RESULTS_BASE) / p)
+        if p.startswith("results/"):
+            candidates.append(Path(_RESULTS_BASE) / p[len("results/"):])
     cur = Path.cwd().resolve()
     for _ in range(6):
-        cand = cur / p
-        if cand.exists():
-            return cand
+        candidates.append(cur / p)
         if cur.parent == cur:
             break
         cur = cur.parent
-    cand = Path(REPO_ROOT) / p
-    if cand.exists():
-        return cand
+    candidates.append(Path(REPO_ROOT) / p)
+    for cand in candidates:
+        if cand.exists():
+            return cand
     return None
 
 
@@ -78,7 +86,15 @@ def main() -> int:
                    help="BaselineTestRun ids to reprocess")
     p.add_argument("--dry-run", action="store_true",
                    help="Print what would change without committing")
+    p.add_argument("--results-base", type=str, default=None,
+                   help="Absolute path under which 'results/<run_id>/server_*' lives. "
+                        "Use this when running from setup/ — the orchestrator stores "
+                        "stats paths relative to its own CWD.")
     args = p.parse_args()
+    global _RESULTS_BASE
+    _RESULTS_BASE = args.results_base
+    if _RESULTS_BASE:
+        print(f"# results-base = {_RESULTS_BASE}")
 
     from pathlib import Path
 
