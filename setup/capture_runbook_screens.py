@@ -98,23 +98,22 @@ class Capture:
 # Auth helpers
 # ---------------------------------------------------------------------------
 def login_via_form(page: Page, base_url: str, username: str, password: str) -> str:
-    """POST /api/auth/login, store JWT in localStorage so subsequent
-    page navigations carry it (matches the SPA's app.js auth client)."""
-    import json as _json
+    """Drive the on-page login form (same path as the SPA: URLSearchParams
+    body to /api/auth/login). After submit, JWT is in localStorage."""
     page.goto(base_url + "/login", wait_until="domcontentloaded")
-    resp = page.request.post(
-        base_url + "/api/auth/login",
-        data=_json.dumps({"username": username, "password": password}),
-        headers={"Content-Type": "application/json"},
+    page.fill("#username", username)
+    page.fill("#password", password)
+    page.click("#btn-login")
+    # Wait for redirect to /admin/dashboard or for token to land in storage
+    for _ in range(40):  # ~8s
+        token = page.evaluate("localStorage.getItem('auth_token')")
+        if token:
+            return token
+        time.sleep(0.2)
+    err = page.evaluate(
+        "document.getElementById('login-error')?.textContent || ''"
     )
-    if not resp.ok:
-        raise RuntimeError(f"login failed: {resp.status} {resp.text()}")
-    data = resp.json()
-    token = data.get("access_token") or data.get("token")
-    if not token:
-        raise RuntimeError(f"login response missing access_token: {data}")
-    page.evaluate(f"localStorage.setItem('auth_token', '{token}')")
-    return token
+    raise RuntimeError(f"login failed: {err.strip() or 'no token after submit'}")
 
 
 def install_token(page: Page, base_url: str, token: str):
