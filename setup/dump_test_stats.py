@@ -102,11 +102,12 @@ def main() -> int:
     from orchestrator.config.settings import load_config
     from orchestrator.models.database import SessionLocal, init_db
     from orchestrator.models.orm import (
+        BaselineExecutionResultORM,
         BaselineTestRunORM, BaselineTestRunTargetORM,
         ComparisonResultORM, LoadProfileORM, PhaseExecutionResultORM,
-        ServerORM,
+        ServerORM, SnapshotORM, SnapshotProfileDataORM,
     )
-    from orchestrator.models.enums import TestPhaseType
+    from orchestrator.models.enums import TestPhaseType, BaselineTestType
 
     config_path = os.path.join(REPO_ROOT, "orchestrator", "config", "orchestrator.yaml")
     init_db(load_config(config_path).database.url)
@@ -123,56 +124,79 @@ def main() -> int:
             BaselineTestRunTargetORM.baseline_test_run_id == run.id,
         ).all()
 
+        # Baseline-compare runs put per-cycle stats on
+        # BaselineExecutionResultORM (the file path), and the BASELINE
+        # comparison file on SnapshotProfileDataORM (one per snapshot+lp).
+        # Live-compare runs use PhaseExecutionResultORM with snapshot_num.
+        is_baseline_compare = (run.test_type != BaselineTestType.new_baseline) and (
+            run.parent_run_id is not None
+        )
+
         for tgt in targets:
             server = session.get(ServerORM, tgt.target_id)
             print(f"\n--- Target server={server.hostname if server else tgt.target_id} ---")
 
-            # PhaseExecutionResults are keyed by test_run_id which is a
-            # different ORM (TestRunORM, not BaselineTestRunORM). For
-            # baseline-compare runs, look up via the same baseline_test_run_id.
-            phases = session.query(PhaseExecutionResultORM).filter(
-                PhaseExecutionResultORM.target_id == tgt.target_id,
-            ).order_by(PhaseExecutionResultORM.load_profile_id,
-                       PhaseExecutionResultORM.snapshot_num,
-                       PhaseExecutionResultORM.cycle_number).all()
-
-            # Filter to this run's data: not perfect but the join through
-            # baseline_test_run isn't direct. Best-effort: pull all phases
-            # for this target then group by (load_profile, snapshot_num).
-            # User can manually correlate by cycle_number / timestamps.
-            by_lp_snap = {}  # (lp, snap) -> list of (cycle, samples)
-            for p in phases:
-                if not p.stats_file_path:
+            # Initial (test) samples per (lp, cycle) — from
+            # BaselineExecutionResultORM file paths
+            initial_by_lp = {}  # lp_id -> [(cycle, samples, path)]
+            be_rows = session.query(BaselineExecutionResultORM).filter(
+                BaselineExecutionResultORM.baseline_test_run_id == run.id,
+                BaselineExecutionResultORM.server_id == tgt.target_id,
+            ).order_by(
+                BaselineExecutionResultORM.load_profile_id,
+                BaselineExecutionResultORM.cycle,
+            ).all()
+            for r in be_rows:
+                if not r.stats_path:
                     continue
-                samples = _load_samples(p.stats_file_path)
-                by_lp_snap.setdefault((p.load_profile_id, p.snapshot_num), []).append(
-                    (p.cycle_number, samples, p.stats_file_path),
+                samples = _load_samples(r.stats_path)
+                initial_by_lp.setdefault(r.load_profile_id, []).append(
+                    (r.cycle, samples, r.stats_path),
                 )
 
-            for (lp_id, snap_num), entries in sorted(by_lp_snap.items()):
+            # Base (compare) samples per lp — from SnapshotProfileDataORM
+            base_by_lp = {}  # lp_id -> (samples, path)
+            if tgt.compare_snapshot_id and is_baseline_compare:
+                spd_rows = session.query(SnapshotProfileDataORM).filter(
+                    SnapshotProfileDataORM.snapshot_id == tgt.compare_snapshot_id,
+                ).all()
+                for spd in spd_rows:
+                    if not spd.stats_data:
+                        continue
+                    base_by_lp[spd.load_profile_id] = (
+                        _load_samples(spd.stats_data), spd.stats_data,
+                    )
+
+            # Print per-LP, per-cycle for initial; baseline summary
+            for lp_id in sorted(set(initial_by_lp) | set(base_by_lp)):
                 lp = session.get(LoadProfileORM, lp_id)
-                print(f"\n  Load profile #{lp_id} ({lp.name if lp else '?'})  snapshot_num={snap_num}")
-                for cyc, samples, path in entries:
-                    cpu_vals = [s.get("cpu_percent", 0.0) or 0.0 for s in samples]
-                    summ = _summary(cpu_vals)
-                    print(f"    cycle {cyc}: n={summ['n']}  cpu_mean={summ.get('mean')}  "
+                print(f"\n  Load profile #{lp_id} ({lp.name if lp else '?'})")
+                base_samples, base_path = base_by_lp.get(lp_id, ([], None))
+                if base_samples:
+                    bcpu = [s.get("cpu_percent", 0.0) or 0.0 for s in base_samples]
+                    bs = _summary(bcpu)
+                    print(f"    base   : n={bs['n']}  cpu_mean={bs.get('mean')}  "
+                          f"sd={bs.get('stdev')}  p95={bs.get('p95')}  max={bs.get('max')}")
+                    print(f"      base_stats={base_path}")
+                else:
+                    print(f"    base   : (no SnapshotProfileData stats for compare_snapshot)")
+                for cyc, samples, path in initial_by_lp.get(lp_id, []):
+                    cpu = [s.get("cpu_percent", 0.0) or 0.0 for s in samples]
+                    summ = _summary(cpu)
+                    print(f"    cyc {cyc}: n={summ['n']}  cpu_mean={summ.get('mean')}  "
                           f"sd={summ.get('stdev')}  p95={summ.get('p95')}  max={summ.get('max')}")
                     print(f"      stats_file={path}")
 
-            # Now pool snapshot_num=0 (base) vs snapshot_num=1 (initial)
-            # across all cycles and compute Cohen's d (raw — doesn't
-            # exclude anomalous cycles like comparison.py does).
+            # Pool across cycles for the run-level base-vs-initial summary
             base_all, init_all = [], []
             base_proc_samples, init_proc_samples = [], []
-            for (lp_id, snap_num), entries in by_lp_snap.items():
-                merged = []
-                for (_, samples, _) in entries:
-                    merged.extend(samples)
-                cpu = [s.get("cpu_percent", 0.0) or 0.0 for s in merged]
-                if snap_num == 0:
-                    base_all.extend(cpu); base_proc_samples.extend(merged)
-                elif snap_num == 1:
-                    init_all.extend(cpu); init_proc_samples.extend(merged)
+            for lp_id, (samples, _) in base_by_lp.items():
+                base_all.extend([s.get("cpu_percent", 0.0) or 0.0 for s in samples])
+                base_proc_samples.extend(samples)
+            for lp_id, entries in initial_by_lp.items():
+                for (_cyc, samples, _path) in entries:
+                    init_all.extend([s.get("cpu_percent", 0.0) or 0.0 for s in samples])
+                    init_proc_samples.extend(samples)
 
             print(f"\n  *** Pooled across cycles (system cpu_percent) ***")
             print(f"    base    : {_summary(base_all)}")

@@ -56,12 +56,13 @@ def main() -> int:
     from orchestrator.config.settings import load_config
     from orchestrator.models.database import SessionLocal, init_db
     from orchestrator.models.enums import (
-        BaselineTestState, BaselineTestType, ExecutionStatus,
+        BaselineTestState, BaselineTestType,
     )
     from orchestrator.models.orm import (
+        BaselineExecutionResultORM,
         BaselineTestRunORM, BaselineTestRunTargetORM,
         BaselineTestRunLoadProfileORM,
-        ComparisonResultORM, LoadProfileORM, PhaseExecutionResultORM,
+        ComparisonResultORM, LoadProfileORM,
         ServerORM, SnapshotProfileDataORM,
     )
     from orchestrator.services.comparison import ComparisonEngine
@@ -111,21 +112,24 @@ def main() -> int:
                     lp = session.get(LoadProfileORM, lpl.load_profile_id)
                     lp_name = lp.name if lp else f"#{lpl.load_profile_id}"
 
-                    # Pool all completed cycles
-                    phases = (
-                        session.query(PhaseExecutionResultORM)
+                    # Baseline-compare runs store stats paths on
+                    # BaselineExecutionResultORM (NOT PhaseExecutionResultORM
+                    # — that's the legacy live-compare table).
+                    rows = (
+                        session.query(BaselineExecutionResultORM)
                         .filter(
-                            PhaseExecutionResultORM.target_id == tgt.target_id,
-                            PhaseExecutionResultORM.load_profile_id == lpl.load_profile_id,
-                            PhaseExecutionResultORM.status == ExecutionStatus.completed,
+                            BaselineExecutionResultORM.baseline_test_run_id == run.id,
+                            BaselineExecutionResultORM.server_id == tgt.target_id,
+                            BaselineExecutionResultORM.load_profile_id == lpl.load_profile_id,
+                            BaselineExecutionResultORM.status == "completed",
                         )
-                        .order_by(PhaseExecutionResultORM.cycle_number)
+                        .order_by(BaselineExecutionResultORM.cycle)
                         .all()
                     )
-                    cycle_stats = [p.stats_file_path for p in phases if p.stats_file_path]
-                    cycle_jtls  = [p.jmeter_jtl_path for p in phases if p.jmeter_jtl_path]
+                    cycle_stats = [r.stats_path for r in rows if r.stats_path]
+                    cycle_jtls  = [r.jtl_path  for r in rows if r.jtl_path]
                     if not cycle_stats:
-                        print(f"      LP {lp_name}: no completed phase results — skip")
+                        print(f"      LP {lp_name}: no completed baseline_execution_results — skip")
                         continue
                     print(f"      LP {lp_name}: pooling {len(cycle_stats)} cycle stats file(s)")
 
