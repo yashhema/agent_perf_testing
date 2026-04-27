@@ -102,18 +102,31 @@ Field notes:
 
 ### 3.3 Agent installers
 
-Per-OS install/uninstall commands.
+Per-OS install/uninstall commands. The top-level page lists agents:
 
 ![Installers admin](03_installers_list.png)
 
-`os_match_regex` follows the same `{vendor_family}/{major_ver}` shape.
-The orchestrator picks the first matching installer for the server's
-OS at deploy time.
+Click an agent (e.g., Falcon, id=1) to expand its per-OS installer
+rows. Each row carries an `os_match_regex` and Edit / Delete actions,
+plus a **+ Add Installer for this Agent** button.
+
+![Installers for a single agent](03b_installers_for_agent.png)
+
+`os_match_regex` follows the same `{vendor_family}/{major_ver}` shape
+used by detection rules. The orchestrator picks the first matching
+installer for the server's OS at deploy time.
 
 ### 3.4 Agent sets
 
-Define which agents to test together as a unit. Each agent set becomes
-one child run inside a Grouped Test.
+Defined under `/admin/subgroup-definitions`. Each row is a named
+combination of agents tested together as a unit — one child run per
+agent set inside a Grouped Test.
+
+![Agent Sets list](03c_agent_sets_list.png)
+
+Edit opens a modal showing the member agents:
+
+![Edit Agent Set modal](03d_agent_sets_edit.png)
 
 ---
 
@@ -293,7 +306,8 @@ green.
 |---|---|
 | `/login` | `01_login.png` |
 | `/admin/agents` | `02_agents_list.png`, `02_agents_detection_rules.png`, `02_agents_detection_modal.png` |
-| `/admin/agent-installers` | `03_installers_list.png` |
+| `/admin/agent-installers` | `03_installers_list.png`, `03b_installers_for_agent.png` |
+| `/admin/subgroup-definitions` | `03c_agent_sets_list.png`, `03d_agent_sets_edit.png` |
 | `/admin/servers` | `04_servers_list.png`, `11_server_revert_progress.png` |
 | `/baseline-tests` | `05_baseline_tests_list.png` |
 | `/baseline-tests/create` | `05_baseline_create_step1.png` |

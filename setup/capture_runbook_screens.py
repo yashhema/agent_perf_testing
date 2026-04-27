@@ -148,7 +148,31 @@ def capture_agents(c: Capture):
 def capture_installers(c: Capture):
     c.goto("/admin/agent-installers", wait_for="table, .table")
     c.shot("03_installers_list.png",
-           "Agent Installers admin: per-agent installer rows with os_match_regex, install/uninstall commands")
+           "Agent Installers admin: per-agent rows (Falcon, Tanium, ...). "
+           "Click an agent to see its installers.")
+    # Expand Falcon (id=1) to show its per-OS installers (5/4/6) with Edit/Delete + Add
+    if c.click_safe("table tbody tr:first-child a, "
+                    "table tbody tr:first-child button, "
+                    "table tbody tr:first-child td:first-child"):
+        time.sleep(0.6)
+        c.shot("03b_installers_for_agent.png",
+               "Installers for a single agent: per-OS regex rows "
+               "(Edit / Delete / + Add Installer for this Agent)")
+
+
+def capture_agent_sets(c: Capture):
+    c.goto("/admin/subgroup-definitions", wait_for="table, .table")
+    c.shot("03c_agent_sets_list.png",
+           "Agent Sets (subgroup-definitions) list: each row is a named "
+           "combination of agents tested together as one child run")
+    # Open edit popup for first row to show member agents
+    if c.click_safe("table tbody tr:first-child button:has-text('Edit'), "
+                    "table tbody tr:first-child a:has-text('Edit'), "
+                    "table tbody tr:first-child [onclick*='edit']"):
+        time.sleep(0.6)
+        c.shot("03d_agent_sets_edit.png",
+               "Edit Agent Set modal: name + member agents picker")
+        c.click_safe("button.btn-close, button[data-bs-dismiss='modal']")
 
 
 def capture_servers(c: Capture):
@@ -297,6 +321,7 @@ def main() -> int:
             capture_login_screen(c)
             capture_agents(c)
             capture_installers(c)
+            capture_agent_sets(c)
             capture_servers(c)
             capture_baseline_tests_list(c)
             capture_baseline_test_create(c)
