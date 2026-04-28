@@ -1,0 +1,391 @@
+"""Time-series chart + report-export endpoints for baseline test runs.
+
+Reads stats files captured by the emulator (per-second CPU/mem/disk/net
+samples plus per-process stats) and serves them as plottable series for
+the results-page Charts tab. Also exposes the existing Excel exporter as
+an HTTP download.
+
+Stats file shape (see emulator/app/stats/collector.py):
+    {
+      "metadata": {...},
+      "samples": [
+        {
+          "elapsed_sec": 0.0,
+          "cpu_percent": 12.3, "memory_percent": 41.2,
+          "memory_used_mb": ..., "disk_read_rate_mbps": ...,
+          "network_sent_rate_mbps": ...,
+          "process_stats": [{"name": "csagent", "pid": 1234,
+                             "cpu_percent": 0.4, "memory_percent": 0.1,
+                             "memory_rss_mb": 12.3}, ...]
+        }, ...
+      ],
+      "summary": {...}
+    }
+
+Snapshot keys used by the manifest/data endpoints:
+    "base"       — host-clean baseline stats (from compare_snapshot's
+                   profile_data.stats_data)
+    "agent:<id>" — initial stats from BaselineExecutionResult where
+                   target.tested_agent_id == <id> (per server/cycle/LP)
+    "initial"    — fallback when a target has no tested_agent_id
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from orchestrator.models.database import get_session
+from orchestrator.models.orm import (
+    AgentORM,
+    BaselineExecutionResultORM,
+    BaselineTestRunORM,
+    BaselineTestRunTargetORM,
+    LoadProfileORM,
+    ServerORM,
+    SnapshotProfileDataORM,
+)
+from orchestrator.services.auth import get_current_user
+
+router = APIRouter(
+    prefix="/api/baseline-tests",
+    tags=["baseline-charts"],
+    dependencies=[Depends(get_current_user)],
+)
+
+
+SYSTEM_METRICS = [
+    {"key": "cpu_percent",            "label": "CPU %",          "unit": "%",     "kinds": ["system", "agent", "process"]},
+    {"key": "memory_percent",         "label": "Memory %",       "unit": "%",     "kinds": ["system", "agent", "process"]},
+    {"key": "memory_used_mb",         "label": "Memory used",    "unit": "MB",    "kinds": ["system"]},
+    {"key": "disk_read_rate_mbps",    "label": "Disk read",      "unit": "MB/s",  "kinds": ["system"]},
+    {"key": "disk_write_rate_mbps",   "label": "Disk write",     "unit": "MB/s",  "kinds": ["system"]},
+    {"key": "network_sent_rate_mbps", "label": "Network send",   "unit": "MB/s",  "kinds": ["system"]},
+    {"key": "network_recv_rate_mbps", "label": "Network recv",   "unit": "MB/s",  "kinds": ["system"]},
+]
+PROCESS_METRIC_FIELD = {
+    "cpu_percent":    "cpu_percent",
+    "memory_percent": "memory_percent",
+    "memory_rss_mb":  "memory_rss_mb",
+}
+
+
+# ---------------------------------------------------------------------------
+# Stats-file loader (cached per request — files are 100kB–10MB)
+# ---------------------------------------------------------------------------
+def _load_stats_file(path: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        with p.open("r") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _downsample(xs: List[float], ys: List[float], max_points: int) -> tuple:
+    n = len(xs)
+    if n <= max_points or max_points <= 0:
+        return xs, ys
+    step = n / max_points
+    out_x, out_y = [], []
+    i = 0.0
+    while int(i) < n:
+        out_x.append(xs[int(i)])
+        out_y.append(ys[int(i)])
+        i += step
+    return out_x, out_y
+
+
+def _system_series(stats: Dict[str, Any], metric: str) -> tuple:
+    samples = stats.get("samples") or []
+    xs = [s.get("elapsed_sec", 0.0) for s in samples]
+    ys = [s.get(metric) for s in samples]
+    return xs, ys
+
+
+def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tuple:
+    """Sum metric across all processes whose name matches any pattern."""
+    field = PROCESS_METRIC_FIELD.get(metric)
+    if field is None:
+        return [], []
+    compiled = []
+    for pat in patterns or []:
+        try:
+            compiled.append(re.compile(pat))
+        except re.error:
+            continue
+    samples = stats.get("samples") or []
+    xs, ys = [], []
+    for s in samples:
+        xs.append(s.get("elapsed_sec", 0.0))
+        total = 0.0
+        for ps in s.get("process_stats", []) or []:
+            name = ps.get("name") or ""
+            if any(c.search(name) for c in compiled):
+                total += ps.get(field, 0.0) or 0.0
+        ys.append(round(total, 3))
+    return xs, ys
+
+
+def _process_series(stats: Dict[str, Any], metric: str, process_name: str) -> tuple:
+    """Per-PID series; if multiple PIDs share a name, sums them."""
+    field = PROCESS_METRIC_FIELD.get(metric)
+    if field is None:
+        return [], []
+    samples = stats.get("samples") or []
+    xs, ys = [], []
+    for s in samples:
+        xs.append(s.get("elapsed_sec", 0.0))
+        total = 0.0
+        for ps in s.get("process_stats", []) or []:
+            if (ps.get("name") or "") == process_name:
+                total += ps.get(field, 0.0) or 0.0
+        ys.append(round(total, 3))
+    return xs, ys
+
+
+# ---------------------------------------------------------------------------
+# Manifest — what the user can pick from in the chart UI
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/timeseries/manifest")
+def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    targets = list(run.targets)
+    exec_rows = (session.query(BaselineExecutionResultORM)
+                 .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id)
+                 .all())
+
+    server_ids = sorted({t.target_id for t in targets})
+    servers = (session.query(ServerORM)
+               .filter(ServerORM.id.in_(server_ids)).all()) if server_ids else []
+    server_payload = [{"id": s.id, "hostname": s.hostname} for s in servers]
+
+    lp_ids = sorted({e.load_profile_id for e in exec_rows})
+    lps = (session.query(LoadProfileORM)
+           .filter(LoadProfileORM.id.in_(lp_ids)).all()) if lp_ids else []
+    lp_payload = [{"id": lp.id, "name": lp.name} for lp in lps]
+
+    cycles = sorted({e.cycle for e in exec_rows if e.cycle is not None})
+
+    # Snapshot kinds: one "base" entry if any target has a compare snapshot
+    # with stored profile data, plus one per-agent entry per tested_agent_id.
+    snapshots: List[Dict[str, Any]] = []
+    has_base = any(t.compare_snapshot_id for t in targets)
+    if has_base:
+        snapshots.append({"key": "base", "label": "Base (clean snapshot)"})
+
+    agent_ids = sorted({t.tested_agent_id for t in targets if t.tested_agent_id})
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.id.in_(agent_ids)).all()) if agent_ids else []
+    agent_by_id = {a.id: a for a in agents}
+    for aid in agent_ids:
+        a = agent_by_id.get(aid)
+        if not a:
+            continue
+        snapshots.append({
+            "key": f"agent:{aid}",
+            "label": f"With agent · {a.name}",
+            "tested_agent_id": aid,
+            "tested_agent_name": a.name,
+            "process_patterns": a.process_patterns or [],
+        })
+    if not agent_ids and exec_rows:
+        snapshots.append({"key": "initial", "label": "Initial (with agent)"})
+
+    agent_payload = [
+        {"id": a.id, "name": a.name, "process_patterns": a.process_patterns or []}
+        for a in agents
+    ]
+
+    # Discovered process names — peek at the first available stats file to
+    # populate the process drill-down dropdown without forcing the user
+    # to type names. Cheap because we only read one file.
+    discovered_processes: List[str] = []
+    for e in exec_rows:
+        stats = _load_stats_file(e.stats_path)
+        if stats:
+            seen = set()
+            for s in (stats.get("samples") or [])[:5]:
+                for ps in s.get("process_stats", []) or []:
+                    nm = ps.get("name")
+                    if nm and nm not in seen:
+                        seen.add(nm)
+                        discovered_processes.append(nm)
+            break
+
+    return {
+        "run_id": run_id,
+        "test_type": run.test_type.value if run.test_type else None,
+        "servers": server_payload,
+        "load_profiles": lp_payload,
+        "cycles": cycles,
+        "snapshots": snapshots,
+        "agents": agent_payload,
+        "metrics": SYSTEM_METRICS,
+        "discovered_processes": discovered_processes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Data — return one or more series
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/timeseries/data")
+def get_timeseries_data(
+    run_id: int,
+    server_id: int = Query(..., description="Target server id"),
+    load_profile_id: int = Query(..., description="Load profile id"),
+    cycle: int = Query(..., description="Cycle number"),
+    snapshot_key: str = Query(..., description="'base' | 'initial' | 'agent:<id>'"),
+    metric: str = Query(..., description="Metric key (cpu_percent, etc.)"),
+    series_kind: str = Query("system", description="'system' | 'agent' | 'process'"),
+    process_name: Optional[str] = Query(None, description="Required when series_kind='process'"),
+    max_points: int = Query(1500, ge=10, le=10000),
+    session: Session = Depends(get_session),
+):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    target = (session.query(BaselineTestRunTargetORM)
+              .filter(BaselineTestRunTargetORM.baseline_test_run_id == run_id,
+                      BaselineTestRunTargetORM.target_id == server_id)
+              .first())
+    if not target:
+        raise HTTPException(status_code=404, detail="Target not found in this run")
+
+    # Resolve stats file path based on snapshot_key
+    stats_path: Optional[str] = None
+    if snapshot_key == "base":
+        if not target.compare_snapshot_id:
+            raise HTTPException(status_code=404,
+                detail="Run has no base/compare snapshot")
+        pd = (session.query(SnapshotProfileDataORM)
+              .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
+                      SnapshotProfileDataORM.load_profile_id == load_profile_id,
+                      SnapshotProfileDataORM.cycle == cycle)
+              .first())
+        if pd is None:
+            # Fall back to cycle 1 if the requested cycle wasn't stored —
+            # base data is captured once and reused.
+            pd = (session.query(SnapshotProfileDataORM)
+                  .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
+                          SnapshotProfileDataORM.load_profile_id == load_profile_id)
+                  .order_by(SnapshotProfileDataORM.cycle).first())
+        if pd:
+            stats_path = pd.stats_data
+    else:
+        # 'initial' or 'agent:<id>' both point to the BaselineExecutionResult
+        # row for this (run, server, lp, cycle). We don't filter by agent_id
+        # because each (server, cycle) has at most one execution row.
+        er = (session.query(BaselineExecutionResultORM)
+              .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id,
+                      BaselineExecutionResultORM.server_id == server_id,
+                      BaselineExecutionResultORM.load_profile_id == load_profile_id,
+                      BaselineExecutionResultORM.cycle == cycle)
+              .first())
+        if er:
+            stats_path = er.stats_path
+
+    stats = _load_stats_file(stats_path)
+    if stats is None:
+        return {"series": [], "warning": f"No stats file for snapshot={snapshot_key} server={server_id} cycle={cycle} lp={load_profile_id}"}
+
+    if series_kind == "system":
+        xs, ys = _system_series(stats, metric)
+    elif series_kind == "agent":
+        if not snapshot_key.startswith("agent:"):
+            raise HTTPException(status_code=400,
+                detail="series_kind='agent' requires snapshot_key='agent:<id>'")
+        agent_id = int(snapshot_key.split(":", 1)[1])
+        agent = session.get(AgentORM, agent_id)
+        if not agent:
+            raise HTTPException(status_code=404, detail=f"Agent #{agent_id} not found")
+        xs, ys = _agent_series(stats, metric, agent.process_patterns or [])
+    elif series_kind == "process":
+        if not process_name:
+            raise HTTPException(status_code=400,
+                detail="series_kind='process' requires process_name")
+        xs, ys = _process_series(stats, metric, process_name)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown series_kind: {series_kind}")
+
+    xs, ys = _downsample(xs, ys, max_points)
+
+    metric_meta = next((m for m in SYSTEM_METRICS if m["key"] == metric), {})
+    label_bits = [f"srv {server_id}", f"cycle {cycle}", snapshot_key]
+    if series_kind == "process" and process_name:
+        label_bits.append(f"proc:{process_name}")
+    elif series_kind == "agent":
+        label_bits.append("agent-total")
+
+    return {
+        "series": [{
+            "id": "-".join(label_bits + [metric]),
+            "label": " · ".join(label_bits + [metric_meta.get("label", metric)]),
+            "metric": metric,
+            "unit": metric_meta.get("unit", ""),
+            "snapshot_key": snapshot_key,
+            "series_kind": series_kind,
+            "process_name": process_name,
+            "server_id": server_id,
+            "cycle": cycle,
+            "load_profile_id": load_profile_id,
+            "x": xs,
+            "y": ys,
+            "sample_count": len(xs),
+        }],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Excel report download (delegates to setup/export_results.py)
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/export.xlsx")
+def export_results_xlsx(run_id: int, session: Session = Depends(get_session)):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    # Import here so the heavy openpyxl dep isn't loaded for non-export traffic.
+    import importlib.util
+    repo_root = Path(__file__).resolve().parents[4]
+    export_script = repo_root / "setup" / "export_results.py"
+    if not export_script.exists():
+        raise HTTPException(status_code=500,
+            detail=f"Exporter not found at {export_script}")
+    spec = importlib.util.spec_from_file_location("export_results", export_script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        out_path = Path(tmp.name)
+    try:
+        mod.export(session, run_id, out_path)
+        data = out_path.read_bytes()
+    finally:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", (run.name or f"run-{run_id}"))
+    filename = f"results-{run_id}-{safe_name}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

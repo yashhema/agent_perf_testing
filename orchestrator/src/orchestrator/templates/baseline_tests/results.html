@@ -3,14 +3,41 @@
 {% block page_header %}<strong>Baseline Test #{{ run_id }}</strong> — Results{% endblock %}
 
 {% block content %}
-<div class="mb-3">
+<div class="mb-3 d-flex gap-2">
   <a href="/baseline-tests/{{ run_id }}/dashboard" class="btn btn-sm btn-outline-secondary">
     <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+  </a>
+  <a href="/api/baseline-tests/{{ run_id }}/export.xlsx"
+     class="btn btn-sm btn-success ms-auto" download>
+    <i class="bi bi-file-earmark-excel me-1"></i>Download Results (.xlsx)
   </a>
 </div>
 
 <!-- Verdict Banner -->
 <div id="verdict-banner" style="display:none;"></div>
+
+<!-- Tab navigation -->
+<ul class="nav nav-tabs mb-3" id="results-tabs" role="tablist">
+  <li class="nav-item" role="presentation">
+    <button class="nav-link active" id="tab-summary-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-summary" type="button" role="tab">
+      <i class="bi bi-list-check me-1"></i>Summary &amp; Comparisons
+    </button>
+  </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="tab-charts-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-charts" type="button" role="tab">
+      <i class="bi bi-graph-up me-1"></i>Performance Charts
+    </button>
+  </li>
+</ul>
+
+<div class="tab-content">
+
+<!-- ====================================================================== -->
+<!-- TAB 1 — Summary & Comparisons (existing content)                        -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade show active" id="tab-summary" role="tabpanel">
 
 <!-- Summary -->
 <div class="card shadow-sm mb-4">
@@ -20,8 +47,21 @@
 
 <!-- System CPU at-a-glance: base vs initial across stats -->
 <div class="card shadow-sm mb-4" id="cpu-glance-card" style="display:none;">
-  <div class="card-header"><h6 class="mb-0">System CPU% — base vs initial</h6></div>
-  <div class="card-body" id="cpu-glance-body"></div>
+  <div class="card-header">
+    <h6 class="mb-0">System CPU% utilization — Base snapshot vs Initial (with-agent) snapshot</h6>
+  </div>
+  <div class="card-body">
+    <div class="alert alert-info py-2 small mb-3">
+      <strong>What this shows:</strong> One mini-table per <em>comparison record</em>.
+      Each comparison is a unique slice of the run defined by
+      <code>(Server × Load Profile × Cycle × Agent Set × Comparison Type)</code>.
+      Same-LP rows differ when the cycle, agent set, or comparison type
+      differs — they are <strong>not duplicates</strong>. Each cell shows
+      <code>base</code> = clean snapshot value, <code>init</code> = with-agent value, and
+      <code>Δ% = (init − base) / base × 100</code>.
+    </div>
+    <div id="cpu-glance-body"></div>
+  </div>
 </div>
 
 <!-- Comparison Results -->
@@ -59,6 +99,88 @@
   </div>
 </div>
 
+</div><!-- /tab-summary -->
+
+<!-- ====================================================================== -->
+<!-- TAB 2 — Performance Charts                                              -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade" id="tab-charts" role="tabpanel">
+
+<div class="card shadow-sm mb-3">
+  <div class="card-header d-flex align-items-center">
+    <h6 class="mb-0">Chart Selectors</h6>
+    <small class="text-muted ms-3">Pick servers, cycles, snapshots, metrics, and series — then Render.</small>
+  </div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Server</label>
+        <select id="sel-server" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small fw-bold">Cycle</label>
+        <select id="sel-cycle" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small fw-bold">Load Profile</label>
+        <select id="sel-lp" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small fw-bold">Snapshot</label>
+        <select id="sel-snapshot" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Metric</label>
+        <select id="sel-metric" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+    </div>
+
+    <div class="row g-3 mt-1">
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Series Kind</label>
+        <select id="sel-kind" class="form-select form-select-sm">
+          <option value="system" selected>System (host-wide)</option>
+          <option value="agent">Agent total (sum across agent's processes)</option>
+          <option value="process">Per-process drill-down</option>
+        </select>
+      </div>
+      <div class="col-md-3" id="proc-wrap" style="display:none;">
+        <label class="form-label small fw-bold">Process name(s)</label>
+        <select id="sel-process" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small fw-bold">Layout</label>
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="combine-toggle">
+          <label class="form-check-label small" for="combine-toggle">Combine into one chart</label>
+        </div>
+      </div>
+      <div class="col-md-4 d-flex align-items-end">
+        <button id="btn-render" class="btn btn-primary btn-sm me-2">
+          <i class="bi bi-play-fill me-1"></i>Render Charts
+        </button>
+        <button id="btn-clear" class="btn btn-outline-secondary btn-sm">
+          <i class="bi bi-x-circle me-1"></i>Clear
+        </button>
+      </div>
+    </div>
+
+    <div class="small text-muted mt-3" id="charts-help">
+      <strong>Tip:</strong> hold <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> to multi-select.
+      Each chart is interactive — Plotly's mode bar (top-right of each chart)
+      lets you zoom, pan, and download a PNG. <em>Combine</em> stacks all
+      selected series on one plot using a dual y-axis when units differ
+      (% vs MB/s).
+    </div>
+  </div>
+</div>
+
+<div id="charts-container"></div>
+
+</div><!-- /tab-charts -->
+
+</div><!-- /tab-content -->
+
 <!-- Detail modal -->
 <div class="modal fade" id="detail-modal" tabindex="-1">
   <div class="modal-dialog modal-xl">
@@ -74,10 +196,13 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
 <script src="/static/js/comparison-detail.js"></script>
 <script>
 const RUN_ID = {{ run_id }};
 let _loadProfiles = [];
+let _serversById = {};
+let _manifest = null;
 
 function lpName(id) {
   const lp = _loadProfiles.find(l => l.id === id);
@@ -155,7 +280,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       </tr>`).join('');
     }
 
-    // Stored profile data (from first target's test snapshot)
+    // Stored profile data
     try {
       const profileData = (t0.target_id && t0.test_snapshot_id)
         ? await API.get(`/api/servers/${t0.target_id}/snapshots/${t0.test_snapshot_id}/profile-data`)
@@ -176,27 +301,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     } catch {}
 
-    // Store comparisons for detail view
     window._comparisons = comparisons;
-
-    // Render at-a-glance CPU table from the first comparison that has
-    // system_deltas in its result_data (every metric carries base+initial
-    // statistics — show CPU% across stats so the operator sees raw numbers
-    // without opening the per-comparison detail modal).
     renderCpuGlance(comparisons);
+
+    // Lazy-load chart manifest the first time the user opens the Charts tab.
+    document.getElementById('tab-charts-btn').addEventListener('shown.bs.tab', () => {
+      if (!_manifest) loadChartManifest();
+    });
   } catch (e) { showToast(e.message, 'danger'); }
 });
 
+// ===========================================================================
+// CPU at-a-glance (descriptiveness improvements: explicit context strip per
+// row + sample-count tooltip).
+// ===========================================================================
 function renderCpuGlance(comparisons) {
-  // Two possible shapes in result_data:
-  //   live-compare:     system_deltas.cpu_percent.{base,initial}.{avg,p50,p90,p95,p99,max}
-  //   baseline-compare: percentile_details: [{metric:'cpu_percent', base_avg, base_p50, ...}]
-  // Either works; normalize to {base:{...}, initial:{...}} per row.
   const rows = comparisons.map(c => {
     if (!c.result_data) return null;
     if (c.result_data.system_deltas && c.result_data.system_deltas.cpu_percent) {
       const cpu = c.result_data.system_deltas.cpu_percent;
-      return {comp: c, base: cpu.base, initial: cpu.initial};
+      return {comp: c, base: cpu.base, initial: cpu.initial,
+              n_base: cpu.base?.n, n_init: cpu.initial?.n};
     }
     if (Array.isArray(c.result_data.percentile_details)) {
       const pd = c.result_data.percentile_details.find(p => p.metric === 'cpu_percent');
@@ -205,55 +330,69 @@ function renderCpuGlance(comparisons) {
           comp: c,
           base:    {avg: pd.base_avg,    p50: pd.base_p50,    p90: pd.base_p90,    p95: pd.base_p95,    p99: pd.base_p99,    max: null},
           initial: {avg: pd.initial_avg, p50: pd.initial_p50, p90: pd.initial_p90, p95: pd.initial_p95, p99: pd.initial_p99, max: null},
+          n_base: pd.base_n, n_init: pd.initial_n,
         };
       }
     }
     return null;
   }).filter(Boolean);
   if (rows.length === 0) return;
-  const card = document.getElementById('cpu-glance-card');
-  const body = document.getElementById('cpu-glance-body');
+
   const stats = ['avg', 'p50', 'p90', 'p95', 'p99', 'max'];
   const fmt = v => (v == null ? '-' : (typeof v === 'number' ? v.toFixed(2) : v));
-  const cell = (b, i) => {
+  const cell = (b, i, nb, ni) => {
     const dPct = (b > 0 && i != null) ? ((i - b) / b * 100) : null;
     const cls = dPct == null ? 'text-muted'
       : dPct > 20 ? 'text-danger fw-bold'
       : dPct > 10 ? 'text-warning fw-bold'
       : dPct > 5  ? 'text-warning'
       : 'text-success';
-    return `<div><span class="text-muted small">base</span> ${fmt(b)}<br>`
+    const tip = `n_base=${nb ?? '?'} n_init=${ni ?? '?'}`;
+    return `<div title="${tip}"><span class="text-muted small">base</span> ${fmt(b)}<br>`
          + `<span class="text-muted small">init</span> ${fmt(i)}<br>`
          + `<span class="${cls} small">${dPct == null ? '' : (dPct >= 0 ? '+' : '') + dPct.toFixed(1) + '%'}</span></div>`;
   };
+
   let html = '';
   for (const r of rows) {
     const c = r.comp;
     const cycleLabel = (c.cycle === 0 || c.cycle == null)
       ? 'pooled (all cycles)' : ('cycle ' + c.cycle);
+    const ctxRow = `
+      <table class="table table-sm table-bordered mb-1" style="font-size:.78rem; background:#f8f9fa;">
+        <tr>
+          <th class="text-muted">Comparison</th><td>#${c.id}</td>
+          <th class="text-muted">Server</th><td>${c.target_id ? '#' + c.target_id : '-'}</td>
+          <th class="text-muted">Load Profile</th><td><strong>${escHtml(lpName(c.load_profile_id))}</strong></td>
+          <th class="text-muted">Cycle</th><td>${cycleLabel}</td>
+          <th class="text-muted">Agent Set</th><td>${c.agent_set_id ? '#' + c.agent_set_id : (c.tested_agent_id ? 'Agent #' + c.tested_agent_id : '-')}</td>
+          <th class="text-muted">Type</th><td>${escHtml(c.comparison_type)}</td>
+        </tr>
+      </table>`;
     html += `<div class="mb-3">
-      <div class="small text-muted mb-1">
-        Comparison #${c.id} · LP <strong>${escHtml(lpName(c.load_profile_id))}</strong>
-        · ${cycleLabel} · type ${escHtml(c.comparison_type)}
-      </div>
+      ${ctxRow}
       <div class="table-responsive">
       <table class="table table-sm table-bordered mb-0" style="font-size:.85rem">
         <thead class="table-light"><tr>
           ${stats.map(s => `<th class="text-center">${s}</th>`).join('')}
         </tr></thead>
         <tbody><tr>
-          ${stats.map(s => `<td class="text-center">${cell(r.base?.[s], r.initial?.[s])}</td>`).join('')}
+          ${stats.map(s => `<td class="text-center">${cell(r.base?.[s], r.initial?.[s], r.n_base, r.n_init)}</td>`).join('')}
         </tr></tbody>
       </table>
       </div></div>`;
   }
+  const body = document.getElementById('cpu-glance-body');
   body.innerHTML = html
-    + '<small class="text-muted">'
-    + 'Each cell shows base value, initial value, and % change. '
-    + 'Color: green &lt;5%, yellow 5–20%, red &gt;20%. '
-    + 'avg = mean across pooled cycle samples; p50 = median.'
-    + '</small>';
-  card.style.display = '';
+    + '<div class="small text-muted mt-2">'
+    + '<strong>Color scale (Δ%):</strong> '
+    + '<span class="text-success">≤5% green</span> · '
+    + '<span class="text-warning">5–20% yellow</span> · '
+    + '<span class="text-danger fw-bold">&gt;20% red</span>. '
+    + 'Hover any cell to see the underlying sample counts. '
+    + '<code>avg</code> = mean across pooled cycle samples; <code>p50</code> = median.'
+    + '</div>';
+  document.getElementById('cpu-glance-card').style.display = '';
 }
 
 function showDetail(compId) {
@@ -264,6 +403,176 @@ function showDetail(compId) {
   document.getElementById('detail-modal-body').innerHTML =
     renderComparisonDetailHtml(c.result_data, c.summary_text);
   new bootstrap.Modal(document.getElementById('detail-modal')).show();
+}
+
+// ===========================================================================
+// Charts tab
+// ===========================================================================
+async function loadChartManifest() {
+  try {
+    _manifest = await API.get('/api/baseline-tests/' + RUN_ID + '/timeseries/manifest');
+  } catch (e) {
+    showToast('Failed to load chart manifest: ' + e.message, 'danger');
+    return;
+  }
+  const fill = (selId, items, valueKey, labelFn, preselectAll) => {
+    const sel = document.getElementById(selId);
+    sel.innerHTML = items.map(it => {
+      const v = valueKey ? it[valueKey] : it;
+      const lbl = labelFn ? labelFn(it) : v;
+      const pre = preselectAll ? ' selected' : '';
+      return `<option value="${v}"${pre}>${escHtml(String(lbl))}</option>`;
+    }).join('');
+  };
+  fill('sel-server',   _manifest.servers,        'id',   s => `#${s.id} ${s.hostname}`, true);
+  fill('sel-cycle',    _manifest.cycles.map(c => ({c})), 'c', x => 'cycle ' + x.c, true);
+  fill('sel-lp',       _manifest.load_profiles,  'id',   lp => `#${lp.id} ${lp.name}`, true);
+  fill('sel-snapshot', _manifest.snapshots,      'key',  s => s.label, true);
+  fill('sel-metric',   _manifest.metrics,        'key',  m => `${m.label} (${m.unit})`, false);
+  // Default: first metric only.
+  const metricSel = document.getElementById('sel-metric');
+  if (metricSel.options.length) {
+    [...metricSel.options].forEach((o, i) => o.selected = i === 0);
+  }
+  fill('sel-process',  _manifest.discovered_processes.map(p => ({p})), 'p', x => x.p, false);
+
+  document.getElementById('sel-kind').addEventListener('change', e => {
+    document.getElementById('proc-wrap').style.display =
+      e.target.value === 'process' ? '' : 'none';
+  });
+  document.getElementById('btn-render').addEventListener('click', renderCharts);
+  document.getElementById('btn-clear').addEventListener('click', () => {
+    document.getElementById('charts-container').innerHTML = '';
+  });
+  _serversById = Object.fromEntries(_manifest.servers.map(s => [s.id, s]));
+}
+
+function getSelectedValues(id) {
+  return [...document.getElementById(id).selectedOptions].map(o => o.value);
+}
+
+async function renderCharts() {
+  const container = document.getElementById('charts-container');
+  container.innerHTML = '<div class="text-muted small p-3"><div class="spinner-border spinner-border-sm me-2"></div>Fetching series…</div>';
+
+  const servers   = getSelectedValues('sel-server').map(Number);
+  const cycles    = getSelectedValues('sel-cycle').map(Number);
+  const lps       = getSelectedValues('sel-lp').map(Number);
+  const snapshots = getSelectedValues('sel-snapshot');
+  const metrics   = getSelectedValues('sel-metric');
+  const kind      = document.getElementById('sel-kind').value;
+  const procs     = getSelectedValues('sel-process');
+  const combine   = document.getElementById('combine-toggle').checked;
+
+  if (!servers.length || !cycles.length || !lps.length || !snapshots.length || !metrics.length) {
+    container.innerHTML = '<div class="alert alert-warning">Select at least one of each: server, cycle, load profile, snapshot, metric.</div>';
+    return;
+  }
+  if (kind === 'process' && !procs.length) {
+    container.innerHTML = '<div class="alert alert-warning">Process drill-down selected — pick at least one process name.</div>';
+    return;
+  }
+  if (kind === 'agent' && !snapshots.some(s => s.startsWith('agent:'))) {
+    container.innerHTML = '<div class="alert alert-warning">Agent series requires at least one <code>agent:&lt;id&gt;</code> snapshot to be selected.</div>';
+    return;
+  }
+
+  // Cartesian product → one fetch per (server, cycle, lp, snapshot, metric, [proc])
+  const requests = [];
+  for (const s of servers)
+    for (const c of cycles)
+      for (const lp of lps)
+        for (const snap of snapshots)
+          for (const m of metrics) {
+            const procIter = (kind === 'process') ? procs : [null];
+            for (const p of procIter) {
+              const skipAgent = (kind === 'agent' && !snap.startsWith('agent:'));
+              if (skipAgent) continue;
+              const params = new URLSearchParams({
+                server_id: s, load_profile_id: lp, cycle: c,
+                snapshot_key: snap, metric: m, series_kind: kind,
+              });
+              if (p) params.set('process_name', p);
+              requests.push({s, c, lp, snap, m, p,
+                url: `/api/baseline-tests/${RUN_ID}/timeseries/data?${params}`});
+            }
+          }
+
+  const results = await Promise.all(requests.map(r =>
+    API.get(r.url).then(d => ({req: r, data: d})).catch(e => ({req: r, error: e.message}))
+  ));
+
+  // Group series by metric (for one-chart-per-metric), or all into one when
+  // combine is set.
+  const seriesByMetric = {};
+  const warnings = [];
+  for (const {req, data, error} of results) {
+    if (error) { warnings.push(`${req.url}: ${error}`); continue; }
+    if (data.warning) warnings.push(data.warning);
+    for (const s of (data.series || [])) {
+      const key = combine ? '__combined__' : s.metric;
+      (seriesByMetric[key] = seriesByMetric[key] || []).push(s);
+    }
+  }
+
+  container.innerHTML = '';
+
+  if (warnings.length) {
+    const wHtml = warnings.map(w => `<li class="small">${escHtml(w)}</li>`).join('');
+    container.insertAdjacentHTML('beforeend',
+      `<div class="alert alert-warning"><strong>${warnings.length} warning(s):</strong><ul class="mb-0">${wHtml}</ul></div>`);
+  }
+
+  if (!Object.keys(seriesByMetric).length) {
+    container.insertAdjacentHTML('beforeend',
+      '<div class="alert alert-info">No series to plot.</div>');
+    return;
+  }
+
+  for (const [groupKey, seriesList] of Object.entries(seriesByMetric)) {
+    const cardId = 'chart-' + groupKey.replace(/[^A-Za-z0-9]/g, '_');
+    const title = combine
+      ? 'Combined chart — ' + seriesList.length + ' series'
+      : (seriesList[0]?.label.split('·').slice(-1)[0].trim() || groupKey);
+    container.insertAdjacentHTML('beforeend',
+      `<div class="card shadow-sm mb-3">
+         <div class="card-header"><h6 class="mb-0">${escHtml(title)}</h6></div>
+         <div class="card-body"><div id="${cardId}" style="width:100%;height:420px;"></div></div>
+       </div>`);
+
+    // Determine units. If combine + mixed units, use dual y-axis.
+    const units = [...new Set(seriesList.map(s => s.unit))];
+    const useDualAxis = combine && units.length > 1;
+    const primaryUnit = units[0];
+    const secondaryUnit = units[1];
+
+    const traces = seriesList.map(s => ({
+      x: s.x,
+      y: s.y,
+      type: 'scatter',
+      mode: 'lines',
+      name: s.label,
+      yaxis: useDualAxis && s.unit !== primaryUnit ? 'y2' : 'y',
+      hovertemplate: '%{y} ' + (s.unit || '') + ' @ %{x:.1f}s<extra>' + escHtml(s.label) + '</extra>',
+    }));
+
+    const layout = {
+      margin: {t: 20, r: 50, b: 50, l: 60},
+      xaxis: {title: 'Elapsed seconds'},
+      yaxis: {title: primaryUnit || ''},
+      legend: {orientation: 'h', y: -0.2},
+      hovermode: 'x unified',
+    };
+    if (useDualAxis) {
+      layout.yaxis2 = {title: secondaryUnit, overlaying: 'y', side: 'right'};
+    }
+
+    Plotly.newPlot(cardId, traces, layout, {
+      responsive: true,
+      displaylogo: false,
+      toImageButtonOptions: {format: 'png', filename: `chart-run${RUN_ID}-${groupKey}`},
+    });
+  }
 }
 </script>
 {% endblock %}

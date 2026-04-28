@@ -298,3 +298,54 @@
 2026-04-26 — runbook prep
   NEW setup/capture_runbook_screens.py
   NEW orchestrator/docs/RUNBOOK_HANDOFF.md (force-added past gitignore)
+
+2026-04-28 — Performance Charts tab + descriptive results table + Excel download button
+  NEW orchestrator/src/orchestrator/api/timeseries.py
+    - GET /api/baseline-tests/{run_id}/timeseries/manifest
+        Lists selectable dims for the chart UI: servers, cycles, load
+        profiles, snapshot kinds (base / agent:<id> / initial), agents
+        (id+name+process_patterns), metric catalog, and discovered
+        process names (peeked from the first available stats file).
+    - GET /api/baseline-tests/{run_id}/timeseries/data
+        Returns one series at a time. Resolves the underlying stats file:
+          snapshot_key="base"     -> SnapshotProfileData.stats_data on
+                                     target.compare_snapshot_id
+          snapshot_key="agent:N"  -> BaselineExecutionResult.stats_path
+          snapshot_key="initial"  -> same (fallback for runs without a
+                                     tested_agent_id)
+        series_kind:
+          "system"  -> top-level CPU/mem/disk/net per sample
+          "agent"   -> SUM across PIDs whose name matches the agents
+                       process_patterns regex list (per-agent total)
+          "process" -> per-PID drill-down by exact process name
+        Downsamples to max_points (default 1500).
+    - GET /api/baseline-tests/{run_id}/export.xlsx
+        Loads setup/export_results.py via importlib, runs export() into
+        a temp file, streams the bytes back as an attachment. Filename
+        sanitized from the run name. Avoids spawning a subprocess.
+  EDIT orchestrator/src/orchestrator/app.py
+    Register timeseries_router in create_app().
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - Wraps existing content in a Bootstrap nav-tabs structure with two
+      tabs: "Summary & Comparisons" (existing) and "Performance Charts"
+      (new). Charts manifest is fetched lazily on first tab activation.
+    - "Download Results (.xlsx)" button in the page header — hits the
+      new /export.xlsx endpoint.
+    - Charts UI uses Plotly 2.35.2 from cdn.plot.ly. Selectors: Server
+      (multi), Cycle (multi), Load Profile (multi), Snapshot (multi),
+      Metric (multi), Series Kind (system/agent/process), Process Name
+      (multi, shown only for process kind), Combine toggle.
+    - Render fans out a Cartesian product of selections to the data
+      endpoint in parallel, then groups series per-metric (or all into
+      one chart when Combine is on). Combine + mixed units (e.g. % vs
+      MB/s) auto-applies a dual y-axis.
+    - Plotly mode bar enabled (zoom/pan/PNG export); displaylogo off.
+    - CPU at-a-glance card (existing) gains: explicit per-row context
+      strip showing Comparison# | Server | Load Profile | Cycle |
+      Agent Set | Type, an info banner explaining same-LP rows differ
+      by cycle/agent set/comparison type, sample-count tooltip on each
+      cell, and a clearer color-scale legend.
+  No DB migrations. No emulator changes. Capture side already records
+  per-PID process_stats with the agent name regex list (process_patterns
+  on AgentORM); this change only consumes that data.
+
