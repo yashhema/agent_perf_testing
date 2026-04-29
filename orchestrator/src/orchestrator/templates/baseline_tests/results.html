@@ -144,6 +144,10 @@
           <option value="process">Per-process drill-down</option>
         </select>
       </div>
+      <div class="col-md-3" id="agent-wrap" style="display:none;">
+        <label class="form-label small fw-bold">Agent(s)</label>
+        <select id="sel-agent" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
       <div class="col-md-3" id="proc-wrap" style="display:none;">
         <label class="form-label small fw-bold">Process name(s)</label>
         <select id="sel-process" class="form-select form-select-sm" multiple size="4"></select>
@@ -435,10 +439,12 @@ async function loadChartManifest() {
     [...metricSel.options].forEach((o, i) => o.selected = i === 0);
   }
   fill('sel-process',  _manifest.discovered_processes.map(p => ({p})), 'p', x => x.p, false);
+  fill('sel-agent',    _manifest.agents,         'id',   a => `#${a.id} ${a.name}`, false);
 
   document.getElementById('sel-kind').addEventListener('change', e => {
-    document.getElementById('proc-wrap').style.display =
-      e.target.value === 'process' ? '' : 'none';
+    const k = e.target.value;
+    document.getElementById('agent-wrap').style.display = k === 'agent'   ? '' : 'none';
+    document.getElementById('proc-wrap').style.display  = k === 'process' ? '' : 'none';
   });
   document.getElementById('btn-render').addEventListener('click', renderCharts);
   document.getElementById('btn-clear').addEventListener('click', () => {
@@ -462,6 +468,7 @@ async function renderCharts() {
   const metrics   = getSelectedValues('sel-metric');
   const kind      = document.getElementById('sel-kind').value;
   const procs     = getSelectedValues('sel-process');
+  const agentIds  = getSelectedValues('sel-agent').map(Number);
   const combine   = document.getElementById('combine-toggle').checked;
 
   if (!servers.length || !cycles.length || !lps.length || !snapshots.length || !metrics.length) {
@@ -472,28 +479,30 @@ async function renderCharts() {
     container.innerHTML = '<div class="alert alert-warning">Process drill-down selected — pick at least one process name.</div>';
     return;
   }
-  if (kind === 'agent' && !snapshots.some(s => s.startsWith('agent:'))) {
-    container.innerHTML = '<div class="alert alert-warning">Agent series requires at least one <code>agent:&lt;id&gt;</code> snapshot to be selected.</div>';
+  if (kind === 'agent' && !agentIds.length) {
+    container.innerHTML = '<div class="alert alert-warning">Agent total selected — pick at least one agent.</div>';
     return;
   }
 
-  // Cartesian product → one fetch per (server, cycle, lp, snapshot, metric, [proc])
+  // Cartesian product. For 'agent' kind, also iterate selected agents.
   const requests = [];
   for (const s of servers)
     for (const c of cycles)
       for (const lp of lps)
         for (const snap of snapshots)
           for (const m of metrics) {
-            const procIter = (kind === 'process') ? procs : [null];
-            for (const p of procIter) {
-              const skipAgent = (kind === 'agent' && !snap.startsWith('agent:'));
-              if (skipAgent) continue;
+            const innerIter =
+              kind === 'process' ? procs.map(p => ({p}))
+              : kind === 'agent' ? agentIds.map(a => ({a}))
+              :                    [{}];
+            for (const inner of innerIter) {
               const params = new URLSearchParams({
                 server_id: s, load_profile_id: lp, cycle: c,
                 snapshot_key: snap, metric: m, series_kind: kind,
               });
-              if (p) params.set('process_name', p);
-              requests.push({s, c, lp, snap, m, p,
+              if (inner.p) params.set('process_name', inner.p);
+              if (inner.a) params.set('agent_id', inner.a);
+              requests.push({s, c, lp, snap, m, ...inner,
                 url: `/api/baseline-tests/${RUN_ID}/timeseries/data?${params}`});
             }
           }

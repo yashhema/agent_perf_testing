@@ -181,34 +181,26 @@ def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)
 
     cycles = sorted({e.cycle for e in exec_rows if e.cycle is not None})
 
-    # Snapshot kinds: one "base" entry if any target has a compare snapshot
-    # with stored profile data, plus one per-agent entry per tested_agent_id.
+    # Snapshot kinds are now just "base" (clean stats from compare snapshot)
+    # and "initial" (with-agent stats from BaselineExecutionResult). Agent
+    # selection is decoupled — the user picks an agent independently and
+    # the data endpoint sums process_stats matching that agent's patterns
+    # from whichever snapshot was selected.
     snapshots: List[Dict[str, Any]] = []
-    has_base = any(t.compare_snapshot_id for t in targets)
-    if has_base:
+    if any(t.compare_snapshot_id for t in targets):
         snapshots.append({"key": "base", "label": "Base (clean snapshot)"})
-
-    agent_ids = sorted({t.tested_agent_id for t in targets if t.tested_agent_id})
-    agents = (session.query(AgentORM)
-              .filter(AgentORM.id.in_(agent_ids)).all()) if agent_ids else []
-    agent_by_id = {a.id: a for a in agents}
-    for aid in agent_ids:
-        a = agent_by_id.get(aid)
-        if not a:
-            continue
-        snapshots.append({
-            "key": f"agent:{aid}",
-            "label": f"With agent · {a.name}",
-            "tested_agent_id": aid,
-            "tested_agent_name": a.name,
-            "process_patterns": a.process_patterns or [],
-        })
-    if not agent_ids and exec_rows:
+    if exec_rows:
         snapshots.append({"key": "initial", "label": "Initial (with agent)"})
 
+    # Expose ALL agents that have process_patterns defined — not only those
+    # appearing as tested_agent_id on a target. Users may want to chart
+    # any known agent against any snapshot.
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.process_patterns.isnot(None))
+              .order_by(AgentORM.name).all())
     agent_payload = [
         {"id": a.id, "name": a.name, "process_patterns": a.process_patterns or []}
-        for a in agents
+        for a in agents if a.process_patterns
     ]
 
     # Discovered process names — peek at the first available stats file to
@@ -249,9 +241,10 @@ def get_timeseries_data(
     server_id: int = Query(..., description="Target server id"),
     load_profile_id: int = Query(..., description="Load profile id"),
     cycle: int = Query(..., description="Cycle number"),
-    snapshot_key: str = Query(..., description="'base' | 'initial' | 'agent:<id>'"),
+    snapshot_key: str = Query(..., description="'base' | 'initial'"),
     metric: str = Query(..., description="Metric key (cpu_percent, etc.)"),
     series_kind: str = Query("system", description="'system' | 'agent' | 'process'"),
+    agent_id: Optional[int] = Query(None, description="Required when series_kind='agent'"),
     process_name: Optional[str] = Query(None, description="Required when series_kind='process'"),
     max_points: int = Query(1500, ge=10, le=10000),
     session: Session = Depends(get_session),
@@ -307,10 +300,9 @@ def get_timeseries_data(
     if series_kind == "system":
         xs, ys = _system_series(stats, metric)
     elif series_kind == "agent":
-        if not snapshot_key.startswith("agent:"):
+        if agent_id is None:
             raise HTTPException(status_code=400,
-                detail="series_kind='agent' requires snapshot_key='agent:<id>'")
-        agent_id = int(snapshot_key.split(":", 1)[1])
+                detail="series_kind='agent' requires agent_id")
         agent = session.get(AgentORM, agent_id)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent #{agent_id} not found")
@@ -329,8 +321,9 @@ def get_timeseries_data(
     label_bits = [f"srv {server_id}", f"cycle {cycle}", snapshot_key]
     if series_kind == "process" and process_name:
         label_bits.append(f"proc:{process_name}")
-    elif series_kind == "agent":
-        label_bits.append("agent-total")
+    elif series_kind == "agent" and agent_id is not None:
+        a = session.get(AgentORM, agent_id)
+        label_bits.append(f"agent:{a.name if a else agent_id}")
 
     return {
         "series": [{

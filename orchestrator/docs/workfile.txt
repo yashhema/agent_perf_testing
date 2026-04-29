@@ -349,3 +349,25 @@
   per-PID process_stats with the agent name regex list (process_patterns
   on AgentORM); this change only consumes that data.
 
+
+2026-04-29 — Charts UX fix: decouple Agent from Snapshot
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    - Manifest no longer emits "agent:<id>" snapshot keys. Snapshots
+      are now just "base" and "initial".
+    - Manifest now returns ALL AgentORM rows that have process_patterns
+      populated (not just those appearing as tested_agent_id on a
+      target). Field: agents: [{id,name,process_patterns}].
+    - Data endpoint takes a new agent_id query param. series_kind="agent"
+      now requires agent_id (no longer parsed out of snapshot_key).
+    - Label suffix for agent series uses the agent name.
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - New "Agent(s)" multi-select dropdown next to Series Kind. Hidden
+      unless Series Kind = agent.
+    - Render fan-out iterates selected agents when kind=agent. Validation
+      message updated.
+  Reason: original UX required users to pick the agent inside the
+  Snapshot dropdown via "agent:<id>" entries. Those entries only appeared
+  if a target had tested_agent_id set, leaving runs that use
+  service_monitor_patterns (instead) with no way to chart per-agent
+  totals. Snapshot and Agent are orthogonal — separate dropdowns.
+
