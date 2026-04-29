@@ -371,3 +371,22 @@
   service_monitor_patterns (instead) with no way to chart per-agent
   totals. Snapshot and Agent are orthogonal — separate dropdowns.
 
+
+2026-04-29 — Charts: show summed processes + cycle aggregation
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    - _agent_series() now returns matched process names alongside x/y.
+    - Data endpoint includes "matched_processes" on each series.
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - New "Aggregate cycles" selector (None / Mean / Mean ± stddev).
+      None: existing behavior, one line per cycle.
+      Mean: client-side group by everything-except-cycle, replace per-
+            cycle lines with a single mean line (1-second-bucket grid,
+            length = shortest cycle).
+      Mean+band: same plus shaded ±sigma band drawn via two zero-line
+                 traces with fill="tonexty" and a transparent fill.
+    - Each chart card now shows a "Processes summed: <list>" panel above
+      the plot, populated from each series matched_processes (union
+      across all series in the chart). Confirms exactly which OS process
+      names rolled up under the agent total — no agent vs process gate
+      beyond the regex match.
+

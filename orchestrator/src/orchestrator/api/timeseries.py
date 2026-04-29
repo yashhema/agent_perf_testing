@@ -115,10 +115,15 @@ def _system_series(stats: Dict[str, Any], metric: str) -> tuple:
 
 
 def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tuple:
-    """Sum metric across all processes whose name matches any pattern."""
+    """Sum metric across all processes whose name matches any pattern.
+
+    Returns (xs, ys, matched_names) where matched_names is the sorted set
+    of process names that matched at least once across all samples — used
+    by the UI to show which processes were rolled into this agent total.
+    """
     field = PROCESS_METRIC_FIELD.get(metric)
     if field is None:
-        return [], []
+        return [], [], []
     compiled = []
     for pat in patterns or []:
         try:
@@ -127,6 +132,7 @@ def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tu
             continue
     samples = stats.get("samples") or []
     xs, ys = [], []
+    matched: set = set()
     for s in samples:
         xs.append(s.get("elapsed_sec", 0.0))
         total = 0.0
@@ -134,8 +140,9 @@ def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tu
             name = ps.get("name") or ""
             if any(c.search(name) for c in compiled):
                 total += ps.get(field, 0.0) or 0.0
+                matched.add(name)
         ys.append(round(total, 3))
-    return xs, ys
+    return xs, ys, sorted(matched)
 
 
 def _process_series(stats: Dict[str, Any], metric: str, process_name: str) -> tuple:
@@ -297,6 +304,7 @@ def get_timeseries_data(
     if stats is None:
         return {"series": [], "warning": f"No stats file for snapshot={snapshot_key} server={server_id} cycle={cycle} lp={load_profile_id}"}
 
+    matched_processes: List[str] = []
     if series_kind == "system":
         xs, ys = _system_series(stats, metric)
     elif series_kind == "agent":
@@ -306,12 +314,13 @@ def get_timeseries_data(
         agent = session.get(AgentORM, agent_id)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent #{agent_id} not found")
-        xs, ys = _agent_series(stats, metric, agent.process_patterns or [])
+        xs, ys, matched_processes = _agent_series(stats, metric, agent.process_patterns or [])
     elif series_kind == "process":
         if not process_name:
             raise HTTPException(status_code=400,
                 detail="series_kind='process' requires process_name")
         xs, ys = _process_series(stats, metric, process_name)
+        matched_processes = [process_name]
     else:
         raise HTTPException(status_code=400, detail=f"Unknown series_kind: {series_kind}")
 
@@ -340,6 +349,7 @@ def get_timeseries_data(
             "x": xs,
             "y": ys,
             "sample_count": len(xs),
+            "matched_processes": matched_processes,
         }],
     }
 

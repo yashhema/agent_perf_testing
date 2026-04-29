@@ -153,6 +153,14 @@
         <select id="sel-process" class="form-select form-select-sm" multiple size="4"></select>
       </div>
       <div class="col-md-2">
+        <label class="form-label small fw-bold">Aggregate cycles</label>
+        <select id="sel-aggregate" class="form-select form-select-sm">
+          <option value="none" selected>None (one line per cycle)</option>
+          <option value="mean">Mean (single line)</option>
+          <option value="mean_band">Mean ± stddev (band)</option>
+        </select>
+      </div>
+      <div class="col-md-2">
         <label class="form-label small fw-bold">Layout</label>
         <div class="form-check">
           <input class="form-check-input" type="checkbox" id="combine-toggle">
@@ -470,6 +478,7 @@ async function renderCharts() {
   const procs     = getSelectedValues('sel-process');
   const agentIds  = getSelectedValues('sel-agent').map(Number);
   const combine   = document.getElementById('combine-toggle').checked;
+  const aggMode   = document.getElementById('sel-aggregate').value;
 
   if (!servers.length || !cycles.length || !lps.length || !snapshots.length || !metrics.length) {
     container.innerHTML = '<div class="alert alert-warning">Select at least one of each: server, cycle, load profile, snapshot, metric.</div>';
@@ -511,17 +520,26 @@ async function renderCharts() {
     API.get(r.url).then(d => ({req: r, data: d})).catch(e => ({req: r, error: e.message}))
   ));
 
-  // Group series by metric (for one-chart-per-metric), or all into one when
-  // combine is set.
-  const seriesByMetric = {};
+  // Flatten raw series + collect warnings.
+  const rawSeries = [];
   const warnings = [];
   for (const {req, data, error} of results) {
     if (error) { warnings.push(`${req.url}: ${error}`); continue; }
     if (data.warning) warnings.push(data.warning);
-    for (const s of (data.series || [])) {
-      const key = combine ? '__combined__' : s.metric;
-      (seriesByMetric[key] = seriesByMetric[key] || []).push(s);
-    }
+    for (const s of (data.series || [])) rawSeries.push(s);
+  }
+
+  // Cycle aggregation: if mode != 'none', group by everything-except-cycle
+  // and merge cycles into a single mean line (optionally with ±σ band).
+  const seriesList = (aggMode === 'none')
+    ? rawSeries
+    : aggregateCycles(rawSeries, aggMode);
+
+  // Group by metric (one chart per metric), or all together when Combine.
+  const seriesByMetric = {};
+  for (const s of seriesList) {
+    const key = combine ? '__combined__' : s.metric;
+    (seriesByMetric[key] = seriesByMetric[key] || []).push(s);
   }
 
   container.innerHTML = '';
@@ -543,10 +561,25 @@ async function renderCharts() {
     const title = combine
       ? 'Combined chart — ' + seriesList.length + ' series'
       : (seriesList[0]?.label.split('·').slice(-1)[0].trim() || groupKey);
+
+    // Build a per-chart "Processes summed" panel listing every matched
+    // process across all agent/process series in this chart group.
+    const allMatched = new Set();
+    seriesList.forEach(s => (s.matched_processes || []).forEach(p => allMatched.add(p)));
+    const matchedHtml = allMatched.size
+      ? `<div class="alert alert-light border py-2 px-3 mb-2 small">
+           <strong>Processes summed:</strong> ${[...allMatched].map(p =>
+             `<code>${escHtml(p)}</code>`).join(', ')}
+         </div>`
+      : '';
+
     container.insertAdjacentHTML('beforeend',
       `<div class="card shadow-sm mb-3">
          <div class="card-header"><h6 class="mb-0">${escHtml(title)}</h6></div>
-         <div class="card-body"><div id="${cardId}" style="width:100%;height:420px;"></div></div>
+         <div class="card-body">
+           ${matchedHtml}
+           <div id="${cardId}" style="width:100%;height:420px;"></div>
+         </div>
        </div>`);
 
     // Determine units. If combine + mixed units, use dual y-axis.
@@ -555,15 +588,30 @@ async function renderCharts() {
     const primaryUnit = units[0];
     const secondaryUnit = units[1];
 
-    const traces = seriesList.map(s => ({
-      x: s.x,
-      y: s.y,
-      type: 'scatter',
-      mode: 'lines',
-      name: s.label,
-      yaxis: useDualAxis && s.unit !== primaryUnit ? 'y2' : 'y',
-      hovertemplate: '%{y} ' + (s.unit || '') + ' @ %{x:.1f}s<extra>' + escHtml(s.label) + '</extra>',
-    }));
+    const traces = [];
+    seriesList.forEach((s, idx) => {
+      const yaxis = useDualAxis && s.unit !== primaryUnit ? 'y2' : 'y';
+      // Stddev band: render upper+lower as transparent fill before the line.
+      if (s.y_upper && s.y_lower) {
+        traces.push({
+          x: s.x, y: s.y_upper, type: 'scatter', mode: 'lines',
+          line: {width: 0}, showlegend: false, hoverinfo: 'skip', yaxis,
+          name: s.label + ' upper',
+        });
+        traces.push({
+          x: s.x, y: s.y_lower, type: 'scatter', mode: 'lines',
+          line: {width: 0}, fill: 'tonexty',
+          fillcolor: 'rgba(99,110,250,0.18)',
+          showlegend: false, hoverinfo: 'skip', yaxis,
+          name: s.label + ' lower',
+        });
+      }
+      traces.push({
+        x: s.x, y: s.y, type: 'scatter', mode: 'lines',
+        name: s.label, yaxis,
+        hovertemplate: '%{y} ' + (s.unit || '') + ' @ %{x:.1f}s<extra>' + escHtml(s.label) + '</extra>',
+      });
+    });
 
     const layout = {
       margin: {t: 20, r: 50, b: 50, l: 60},
@@ -582,6 +630,63 @@ async function renderCharts() {
       toImageButtonOptions: {format: 'png', filename: `chart-run${RUN_ID}-${groupKey}`},
     });
   }
+}
+
+// Aggregate selected cycles into a single mean line (optionally with a
+// stddev band). Series sharing every dimension EXCEPT cycle are merged.
+// Output series have x=common time grid (1-second buckets, length =
+// shortest cycle), y=mean, and (for mean_band) y_upper/y_lower = mean±σ.
+function aggregateCycles(rawSeries, mode) {
+  if (!rawSeries.length) return [];
+  const groups = new Map();
+  for (const s of rawSeries) {
+    const key = [s.metric, s.snapshot_key, s.series_kind,
+                 s.server_id, s.load_profile_id,
+                 s.process_name || '', s.label.replace(/cycle \d+/, 'cycle *')
+                ].join('|');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  const out = [];
+  for (const [, list] of groups) {
+    if (list.length === 1) { out.push(list[0]); continue; }
+    // Build common time grid = integer seconds 0..min(length).
+    const minLen = Math.min(...list.map(s => s.x.length));
+    if (minLen === 0) continue;
+    const xs = [];
+    const ys = [];
+    const upper = [];
+    const lower = [];
+    for (let i = 0; i < minLen; i++) {
+      const vals = list.map(s => s.y[i]).filter(v => v != null);
+      if (!vals.length) continue;
+      const mean = vals.reduce((a,b) => a+b, 0) / vals.length;
+      xs.push(list[0].x[i]);
+      ys.push(Math.round(mean * 1000) / 1000);
+      if (mode === 'mean_band') {
+        const sd = Math.sqrt(vals.reduce((a,v) => a + (v-mean)**2, 0) / vals.length);
+        upper.push(Math.round((mean + sd) * 1000) / 1000);
+        lower.push(Math.round((mean - sd) * 1000) / 1000);
+      }
+    }
+    const proto = list[0];
+    const cycleCount = list.length;
+    const merged = {
+      ...proto,
+      id: proto.id.replace(/cyc[\d]+/, `cyc-mean-${cycleCount}`),
+      label: proto.label.replace(/cycle \d+/, `mean of ${cycleCount} cycles`),
+      x: xs, y: ys,
+      sample_count: xs.length,
+      cycle: null,
+      matched_processes: [...new Set(list.flatMap(s => s.matched_processes || []))],
+    };
+    if (mode === 'mean_band') {
+      merged.y_upper = upper;
+      merged.y_lower = lower;
+    }
+    out.push(merged);
+  }
+  return out;
 }
 </script>
 {% endblock %}
