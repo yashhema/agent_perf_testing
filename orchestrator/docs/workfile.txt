@@ -453,3 +453,27 @@
   if the profile drifts from reality. Probe gives operators a one-click
   cross-check.
 
+
+2026-04-29 — setup/inspect_baseline_run.py — base-snapshot inspector
+  NEW setup/inspect_baseline_run.py
+    Diagnostic script that, given a baseline_test_run id, reports:
+      - Run metadata (test_type, state, verdict, timestamps)
+      - All AgentORM rows with their compiled process_patterns
+      - Per-target: tested_agent_id, test snapshot id+name+taken-at,
+        compare snapshot id+name+taken-at
+      - For each compare (base) snapshot: walks SnapshotProfileData rows,
+        opens each stats_data file, samples process_stats every 10th
+        sample to build {process_name -> max cpu%}, and flags any name
+        whose regex matches any AgentORM.process_patterns. Prints
+        "BASE STATS CONTAINS AGENT-MATCHING PROCESSES: <agents>" when
+        contamination is detected.
+      - Same peek for the BaselineExecutionResultORM stats_path on the
+        initial side, for comparison.
+    Skip files >50MB to keep the script fast. Optional --output writes
+    a copy to disk; emails via local mail (RHEL mailx) using the
+    pattern from setup/export_results.py. --no-email and --email-to
+    options match the other deliverable scripts.
+    Built to confirm whether base CPU time-series legitimately contains
+    Tanium-matching processes (data: clean snapshot was actually dirty)
+    or whether the orchestrator is reading the wrong stats file (code).
+
