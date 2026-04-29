@@ -145,11 +145,17 @@
         </select>
       </div>
       <div class="col-md-3" id="agent-wrap" style="display:none;">
-        <label class="form-label small fw-bold">Agent(s)</label>
+        <label class="form-label small fw-bold">
+          Agent(s)
+          <span class="text-muted small fw-normal" id="agent-help"></span>
+        </label>
         <select id="sel-agent" class="form-select form-select-sm" multiple size="4"></select>
       </div>
       <div class="col-md-3" id="proc-wrap" style="display:none;">
-        <label class="form-label small fw-bold">Process name(s)</label>
+        <label class="form-label small fw-bold">
+          Process name(s)
+          <span class="text-muted small fw-normal" id="proc-help"></span>
+        </label>
         <select id="sel-process" class="form-select form-select-sm" multiple size="4"></select>
       </div>
       <div class="col-md-2">
@@ -451,9 +457,19 @@ async function loadChartManifest() {
 
   document.getElementById('sel-kind').addEventListener('change', e => {
     const k = e.target.value;
-    document.getElementById('agent-wrap').style.display = k === 'agent'   ? '' : 'none';
-    document.getElementById('proc-wrap').style.display  = k === 'process' ? '' : 'none';
+    // Agent dropdown is shown in BOTH agent and process modes — in process
+    // mode it acts as a filter for the Process(s) list ("show me only
+    // Tanium's processes").
+    document.getElementById('agent-wrap').style.display =
+      (k === 'agent' || k === 'process') ? '' : 'none';
+    document.getElementById('proc-wrap').style.display = k === 'process' ? '' : 'none';
+    document.getElementById('agent-help').textContent =
+      k === 'process' ? '— filters the Process list below' : '';
+    document.getElementById('proc-help').textContent =
+      k === 'process' ? '— pick from agent\'s processes' : '';
+    refreshProcessOptions();
   });
+  document.getElementById('sel-agent').addEventListener('change', refreshProcessOptions);
   document.getElementById('btn-render').addEventListener('click', renderCharts);
   document.getElementById('btn-clear').addEventListener('click', () => {
     document.getElementById('charts-container').innerHTML = '';
@@ -463,6 +479,36 @@ async function loadChartManifest() {
 
 function getSelectedValues(id) {
   return [...document.getElementById(id).selectedOptions].map(o => o.value);
+}
+
+// Filter the Process(s) dropdown to only the processes that match the
+// regex patterns of agents currently selected in the Agent(s) dropdown.
+// In process mode with no agent selected, show all discovered processes.
+function refreshProcessOptions() {
+  if (!_manifest) return;
+  const kind = document.getElementById('sel-kind').value;
+  const sel  = document.getElementById('sel-process');
+  const all  = _manifest.discovered_processes || [];
+  const agents = _manifest.agents || [];
+  const agentIds = getSelectedValues('sel-agent').map(Number);
+  let visible = all;
+  if (kind === 'process' && agentIds.length) {
+    const compiled = [];
+    for (const a of agents) {
+      if (!agentIds.includes(a.id)) continue;
+      for (const p of (a.process_patterns || [])) {
+        try { compiled.push(new RegExp(p)); } catch (_) {}
+      }
+    }
+    if (compiled.length) {
+      visible = all.filter(name => compiled.some(re => re.test(name)));
+    }
+  }
+  // Preserve current selection where possible
+  const prevSelected = new Set(getSelectedValues('sel-process'));
+  sel.innerHTML = visible.map(p =>
+    `<option value="${p}"${prevSelected.has(p) ? ' selected' : ''}>${escHtml(p)}</option>`
+  ).join('');
 }
 
 async function renderCharts() {
@@ -660,9 +706,12 @@ function aggregateCycles(rawSeries, mode) {
   if (!rawSeries.length) return [];
   const groups = new Map();
   for (const s of rawSeries) {
+    // load_profile_id is already in the grouping key, so different LPs
+    // never merge. The label fallback is just for sanity.
     const key = [s.metric, s.snapshot_key, s.series_kind,
                  s.server_id, s.load_profile_id,
-                 s.process_name || '', s.label.replace(/cycle \d+/, 'cycle *')
+                 s.process_name || '',
+                 s.label.replace(/cycle \d+/, 'cycle *')
                 ].join('|');
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(s);

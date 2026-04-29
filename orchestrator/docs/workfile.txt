@@ -477,3 +477,23 @@
     Tanium-matching processes (data: clean snapshot was actually dirty)
     or whether the orchestrator is reading the wrong stats file (code).
 
+
+2026-04-29 — Charts: LP in label, agent-filtered process picker
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    - Look up the LoadProfile by id and append "LP:<name>" to series
+      label_bits between server and cycle. Series response also carries
+      lp_name so the client can reuse it.
+    - Fix for screenshot showing 3 indistinguishable lines when 3 LPs
+      were selected; the legend now reads
+        s4ll2tstapp0019 · LP:low · cycle 1 · initial · agent:Tanium · CPU %
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - In Series Kind = Per-process drill-down, the Agent(s) dropdown
+      is now ALSO shown alongside the Process(s) dropdown. When agents
+      are picked, the Process list filters to only names matching any
+      selected agent process_patterns regex (client-side, against
+      manifest.discovered_processes). Inline help text under each
+      label clarifies the relationship.
+    - New refreshProcessOptions() runs on Series Kind change and on
+      Agent(s) selection change. Preserves user selections that survive
+      the filter.
+

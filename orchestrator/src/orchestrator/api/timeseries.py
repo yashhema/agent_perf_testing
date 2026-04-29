@@ -280,6 +280,8 @@ def get_timeseries_data(
 
     server_obj = session.get(ServerORM, server_id)
     server_name = server_obj.hostname if server_obj else f"#{server_id}"
+    lp_obj = session.get(LoadProfileORM, load_profile_id)
+    lp_name = lp_obj.name if lp_obj else f"LP#{load_profile_id}"
     cpu_count = (server_obj.hardware_profile.cpu_count
                  if server_obj and server_obj.hardware_profile
                  and server_obj.hardware_profile.cpu_count else 1)
@@ -345,7 +347,7 @@ def get_timeseries_data(
     xs, ys = _downsample(xs, ys, max_points)
 
     metric_meta = next((m for m in SYSTEM_METRICS if m["key"] == metric), {})
-    label_bits = [server_name, f"cycle {cycle}", snapshot_key]
+    label_bits = [server_name, f"LP:{lp_name}", f"cycle {cycle}", snapshot_key]
     if series_kind == "process" and process_name:
         label_bits.append(f"proc:{process_name}")
     elif series_kind == "agent" and agent_id is not None:
@@ -369,6 +371,7 @@ def get_timeseries_data(
             "sample_count": len(xs),
             "matched_processes": matched_processes,
             "server_name": server_name,
+            "lp_name": lp_name,
             "cpu_count": cpu_count,
         }],
     }
