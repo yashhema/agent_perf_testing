@@ -47,20 +47,51 @@ from orchestrator.models.database import Base  # noqa: E402,F401
 PEEK_BYTES_LIMIT = 50 * 1024 * 1024   # don't peek files >50MB
 PEEK_SAMPLE_STRIDE = 10                # peek every 10th sample for speed
 
+# Stats paths in the DB are stored as repo-relative strings like
+# "results/24/server_7/stats/lp1_cycle1_stats.json". Resolution order:
+#   1. as-is (absolute path)
+#   2. CWD + path
+#   3. each ancestor of CWD + path (up to filesystem root)
+#   4. REPO/ + path  (script lives in <REPO>/setup/)
+#   5. REPO/orchestrator/ + path
+EXTRA_BASES: list[Path] = [REPO, REPO / "orchestrator"]
+
+
+def _resolve_stats_path(path: str) -> Path | None:
+    if not path:
+        return None
+    p = Path(path)
+    if p.is_absolute() and p.exists():
+        return p
+    cwd = Path.cwd()
+    candidates: list[Path] = [cwd / p]
+    cur = cwd
+    while cur != cur.parent:
+        cur = cur.parent
+        candidates.append(cur / p)
+    for base in EXTRA_BASES:
+        candidates.append(base / p)
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
 
 def _read_stats_file(path: str | None) -> dict | None:
     if not path:
         return None
-    p = Path(path)
-    if not p.exists():
+    resolved = _resolve_stats_path(path)
+    if resolved is None:
         return None
     try:
-        if p.stat().st_size > PEEK_BYTES_LIMIT:
-            return {"_too_big": p.stat().st_size}
-        with p.open("r") as f:
-            return json.load(f)
+        if resolved.stat().st_size > PEEK_BYTES_LIMIT:
+            return {"_too_big": resolved.stat().st_size, "_resolved": str(resolved)}
+        with resolved.open("r") as f:
+            data = json.load(f)
+        data["_resolved"] = str(resolved)
+        return data
     except (OSError, json.JSONDecodeError) as e:
-        return {"_error": str(e)}
+        return {"_error": str(e), "_resolved": str(resolved)}
 
 
 def _collect_process_names(stats: dict | None) -> dict:
@@ -163,14 +194,16 @@ def inspect(session: Session, run_id: int) -> str:
                   f"cycle={pd.cycle} stats_data={pd.stats_data!r}")
                 stats = _read_stats_file(pd.stats_data)
                 if stats is None:
-                    p("        [stats file missing / unreadable]")
+                    p(f"        [stats file NOT FOUND — checked CWD={Path.cwd()}, "
+                      f"REPO={REPO}, REPO/orchestrator]")
                     continue
                 if "_error" in stats:
-                    p(f"        [error reading: {stats['_error']}]")
+                    p(f"        [error reading {stats.get('_resolved','?')}: {stats['_error']}]")
                     continue
                 if "_too_big" in stats:
-                    p(f"        [file too big: {stats['_too_big']} bytes]")
+                    p(f"        [{stats.get('_resolved','?')} too big: {stats['_too_big']} bytes]")
                     continue
+                p(f"        resolved -> {stats.get('_resolved','?')}")
                 names = _collect_process_names(stats)
                 meta = stats.get("metadata") or {}
                 p(f"        samples={meta.get('total_samples', '?')} "
@@ -210,11 +243,13 @@ def inspect(session: Session, run_id: int) -> str:
               f"cycle={e.cycle} status={e.status} stats_path={e.stats_path!r}")
             stats = _read_stats_file(e.stats_path)
             if stats is None:
-                p("        [stats file missing / unreadable]")
+                p(f"        [stats file NOT FOUND — checked CWD={Path.cwd()}, "
+                  f"REPO={REPO}, REPO/orchestrator]")
                 continue
             if "_error" in stats:
-                p(f"        [error reading: {stats['_error']}]")
+                p(f"        [error reading {stats.get('_resolved','?')}: {stats['_error']}]")
                 continue
+            p(f"        resolved -> {stats.get('_resolved','?')}")
             names = _collect_process_names(stats)
             meta = stats.get("metadata") or {}
             p(f"        samples={meta.get('total_samples', '?')} "
