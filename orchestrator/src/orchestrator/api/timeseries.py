@@ -210,15 +210,21 @@ def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)
     if exec_rows:
         snapshots.append({"key": "initial", "label": "Initial (with agent)"})
 
-    # Expose ALL agents that have process_patterns defined — not only those
-    # appearing as tested_agent_id on a target. Users may want to chart
-    # any known agent against any snapshot.
-    agents = (session.query(AgentORM)
-              .filter(AgentORM.process_patterns.isnot(None))
-              .order_by(AgentORM.name).all())
+    # Expose ALL agents in the DB — not only those appearing as
+    # tested_agent_id on a target, and not only those with patterns.
+    # Agents without process_patterns are still listed so operators can
+    # see they exist; the UI flags them as "(no patterns)" because
+    # "Agent total" sum will return zeros until patterns are added on
+    # the Agent admin form.
+    agents = (session.query(AgentORM).order_by(AgentORM.name).all())
     agent_payload = [
-        {"id": a.id, "name": a.name, "process_patterns": a.process_patterns or []}
-        for a in agents if a.process_patterns
+        {
+            "id": a.id,
+            "name": a.name,
+            "process_patterns": a.process_patterns or [],
+            "has_patterns": bool(a.process_patterns),
+        }
+        for a in agents
     ]
 
     # Discovered process names — peek at the first available stats file to

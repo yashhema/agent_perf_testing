@@ -453,7 +453,9 @@ async function loadChartManifest() {
     [...metricSel.options].forEach((o, i) => o.selected = i === 0);
   }
   fill('sel-process',  _manifest.discovered_processes.map(p => ({p})), 'p', x => x.p, false);
-  fill('sel-agent',    _manifest.agents,         'id',   a => `#${a.id} ${a.name}`, false);
+  fill('sel-agent',    _manifest.agents,         'id',
+       a => `#${a.id} ${a.name}` + (a.has_patterns ? '' : '  (no patterns — add on Agent admin)'),
+       false);
 
   document.getElementById('sel-kind').addEventListener('change', e => {
     const k = e.target.value;

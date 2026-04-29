@@ -497,3 +497,18 @@
       Agent(s) selection change. Preserves user selections that survive
       the filter.
 
+
+2026-04-29 — Charts: list all agents (flag missing patterns)
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    Manifest now returns every AgentORM row, not only those with
+    populated process_patterns. Each entry carries has_patterns: bool.
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    Agent(s) dropdown labels agents lacking patterns with
+      "(no patterns - add on Agent admin)"
+    so operators see the agent exists in the run but understand why
+    "Agent total" returns zeros until they fix the regex on the Agent
+    admin page.
+  Reason: run 26 (batch3/CrowdstrikeAndTanium) involves both Tanium
+  and CrowdStrike, but only Tanium had process_patterns set, so the
+  prior manifest filter hid CrowdStrike from the dropdown entirely.
+
