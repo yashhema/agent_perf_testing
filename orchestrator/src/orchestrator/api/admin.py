@@ -636,6 +636,136 @@ def cleanup_only(
     return {"status": "started", "server_id": server_id}
 
 
+@router.post("/servers/{server_id}/probe-hardware")
+def probe_server_hardware(
+    server_id: int,
+    session: Session = Depends(get_session),
+):
+    """Connect to the server and read its actual hardware (CPU cores,
+    memory). Returns the observed values plus the linked Hardware Profile
+    values plus a list of mismatches. Read-only — does not update anything.
+    """
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    os_family = server.os_family.value if server.os_family else "linux"
+
+    from orchestrator.config.credentials import CredentialsStore
+    from orchestrator.infra.remote_executor import create_executor
+    import os, re
+
+    config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))), "config", "orchestrator.yaml")
+    cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+    credentials = CredentialsStore(cred_path)
+    cred = credentials.get_server_credential(server.id, os_family)
+    if not cred:
+        raise HTTPException(status_code=500,
+            detail=f"No credentials for server {server.hostname}")
+
+    executor = create_executor(
+        os_family=os_family,
+        host=server.ip_address,
+        username=cred.username,
+        password=cred.password,
+    )
+
+    observed_logical: int = 0
+    observed_physical: int = 0
+    observed_memory_gb: float = 0.0
+    raw_outputs: dict = {}
+
+    try:
+        if os_family == "linux":
+            # Logical cores
+            r = executor.execute("nproc --all", timeout_sec=15)
+            raw_outputs["nproc"] = (r.stdout or "").strip()
+            try:
+                observed_logical = int(raw_outputs["nproc"])
+            except ValueError:
+                pass
+            # Physical cores (sum of "cpu cores" across sockets)
+            r = executor.execute(
+                "awk -F: '/^cpu cores/ {s+=$2} END {print s}' /proc/cpuinfo",
+                timeout_sec=15,
+            )
+            raw_outputs["cpu_cores"] = (r.stdout or "").strip()
+            try:
+                observed_physical = int(raw_outputs["cpu_cores"])
+            except ValueError:
+                pass
+            # Memory: MemTotal in kB
+            r = executor.execute(
+                "awk '/MemTotal/ {print $2}' /proc/meminfo",
+                timeout_sec=15,
+            )
+            raw_outputs["meminfo"] = (r.stdout or "").strip()
+            try:
+                observed_memory_gb = round(int(raw_outputs["meminfo"]) / 1024 / 1024, 2)
+            except ValueError:
+                pass
+        else:  # windows
+            r = executor.execute(
+                "wmic cpu get NumberOfLogicalProcessors,NumberOfCores /format:csv",
+                timeout_sec=30,
+            )
+            raw_outputs["wmic_cpu"] = (r.stdout or "").strip()
+            # CSV: Node,NumberOfCores,NumberOfLogicalProcessors
+            for line in (r.stdout or "").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                    observed_physical += int(parts[1])
+                    observed_logical += int(parts[2])
+            r = executor.execute(
+                "wmic ComputerSystem get TotalPhysicalMemory /format:csv",
+                timeout_sec=30,
+            )
+            raw_outputs["wmic_mem"] = (r.stdout or "").strip()
+            for line in (r.stdout or "").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    observed_memory_gb = round(int(parts[1]) / (1024 ** 3), 2)
+                    break
+    except Exception as e:
+        raise HTTPException(status_code=502,
+            detail=f"Probe failed for {server.hostname}: {e}")
+
+    profile = server.hardware_profile
+    profile_cpu = profile.cpu_count if profile else None
+    profile_mem = profile.memory_gb if profile else None
+
+    mismatches: List[str] = []
+    if profile and observed_logical and profile_cpu and profile_cpu != observed_logical:
+        mismatches.append(
+            f"cpu_count: profile={profile_cpu} actual={observed_logical}"
+        )
+    if profile and observed_memory_gb and profile_mem \
+            and abs(observed_memory_gb - profile_mem) > 0.5:
+        mismatches.append(
+            f"memory_gb: profile={profile_mem} actual={observed_memory_gb}"
+        )
+
+    return {
+        "server_id": server.id,
+        "hostname": server.hostname,
+        "os_family": os_family,
+        "observed": {
+            "cpu_count_logical": observed_logical or None,
+            "cpu_count_physical": observed_physical or None,
+            "memory_gb": observed_memory_gb or None,
+        },
+        "profile": {
+            "id": profile.id if profile else None,
+            "name": profile.name if profile else None,
+            "cpu_count": profile_cpu,
+            "memory_gb": profile_mem,
+        },
+        "mismatches": mismatches,
+        "raw_outputs": raw_outputs,
+    }
+
+
 @router.get("/servers/{server_id}/verify")
 def verify_server(
     server_id: int,

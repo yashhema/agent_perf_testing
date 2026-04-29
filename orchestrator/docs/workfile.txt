@@ -423,3 +423,33 @@
   values were technically correct but unreadable. Normalizing puts
   every CPU line on a single 0-100% scale.
 
+
+2026-04-29 — Probe Hardware button on Servers admin
+  EDIT orchestrator/src/orchestrator/api/admin.py
+    NEW POST /api/admin/servers/{server_id}/probe-hardware
+      - SSHs (Linux) or WinRMs (Windows) into the server using stored
+        credentials and reads actual hardware:
+          Linux:   nproc --all (logical cores)
+                   awk on /proc/cpuinfo cpu cores (physical)
+                   awk on /proc/meminfo MemTotal (memory)
+          Windows: wmic cpu get NumberOfLogicalProcessors,NumberOfCores
+                   wmic ComputerSystem get TotalPhysicalMemory
+      - Returns observed values, the linked HardwareProfile values,
+        and a list of mismatches (cpu_count, memory_gb >0.5GB delta).
+        Read-only; no DB writes. Raw command output included for
+        diagnostics.
+  EDIT orchestrator/src/orchestrator/templates/admin/servers.html
+    - New "Probe hardware" button (cpu icon) in the action column on
+      both Targets and Load Generators tables.
+    - New modal "Probe Hardware" showing a side-by-side table of
+      observed vs profile values with match/mismatch badges, a warning
+      panel listing mismatches, and a collapsible raw-output section.
+      Profile updates are not done from this modal — operator goes to
+      Admin > Hardware Profiles to edit (warning included that profiles
+      are shared across servers).
+  Reason: HardwareProfile.cpu_count was being entered manually with no
+  validation against the actual host. Charts that normalize per-process
+  CPU% by cpu_count (and any future logic that consumes it) are wrong
+  if the profile drifts from reality. Probe gives operators a one-click
+  cross-check.
+

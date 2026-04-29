@@ -280,6 +280,21 @@
   </div>
 </div>
 
+<!-- Probe Hardware modal -->
+<div class="modal fade" id="probe-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">Probe Hardware</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="probe-modal-body">
+        <div class="text-muted">Connecting…</div>
+      </div>
+    </div>
+  </div>
+</div>
+
 {% endblock %}
 
 {% block scripts %}
@@ -366,6 +381,7 @@ async function renderTargetServers(targets) {
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit server details"><i class="bi bi-pencil"></i></button>
         <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify (read-only): connectivity, firewall, Java, data dirs"><i class="bi bi-check-circle"></i></button>
         <button class="btn btn-sm btn-outline-warning me-1" onclick="verifyServer(${s.id}, true)" title="Verify & auto-fix: opens firewall, creates data subdirs"><i class="bi bi-wrench"></i></button>
+        <button class="btn btn-sm btn-outline-primary me-1" onclick="probeHardware(${s.id})" title="Probe hardware (CPU cores, memory) — compares to linked Hardware Profile"><i class="bi bi-cpu"></i></button>
         ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         ${s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-warning me-1" onclick="revertToOsSnapshot(${s.id})" title="Revert this server to its OS baseline snapshot"><i class="bi bi-arrow-counterclockwise"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete server"><i class="bi bi-trash"></i></button>
@@ -397,6 +413,7 @@ function renderLoadgenServers(loadgens) {
         <button class="btn btn-sm btn-outline-secondary me-1" onclick="showEditServer(${s.id})" title="Edit"><i class="bi bi-pencil"></i></button>
         <button class="btn btn-sm btn-outline-info me-1" onclick="verifyServer(${s.id})" title="Verify (read-only): connectivity, firewall, Java, data dirs"><i class="bi bi-check-circle"></i></button>
         <button class="btn btn-sm btn-outline-warning me-1" onclick="verifyServer(${s.id}, true)" title="Verify & auto-fix: opens firewall, creates data subdirs"><i class="bi bi-wrench"></i></button>
+        <button class="btn btn-sm btn-outline-primary me-1" onclick="probeHardware(${s.id})" title="Probe hardware (CPU cores, memory) — compares to linked Hardware Profile"><i class="bi bi-cpu"></i></button>
         ${!s.root_snapshot_id ? `<button class="btn btn-sm btn-outline-success me-1" onclick="takeRootSnapshot(${s.id})" title="Take root snapshot"><i class="bi bi-camera"></i></button>` : ''}
         <button class="btn btn-sm btn-outline-danger" onclick="deleteServer(${s.id})" title="Delete"><i class="bi bi-trash"></i></button>
       </td>
@@ -685,6 +702,72 @@ async function startPrepareExec() {
     `;
   }
   await loadServers();
+}
+
+// --- Probe Hardware ---
+
+async function probeHardware(serverId) {
+  const s = _servers.find(x => x.id === serverId);
+  const body = document.getElementById('probe-modal-body');
+  body.innerHTML = `<div class="text-center py-3">
+      <div class="spinner-border spinner-border-sm me-2"></div>
+      Connecting to ${escHtml(s ? s.hostname : '#' + serverId)} and probing hardware…
+    </div>`;
+  const modal = new bootstrap.Modal(document.getElementById('probe-modal'));
+  modal.show();
+
+  try {
+    const r = await API.post(`/api/admin/servers/${serverId}/probe-hardware`, {});
+    const obs = r.observed || {};
+    const prof = r.profile || {};
+    const rowsHtml = [
+      ['Logical CPU cores', obs.cpu_count_logical, prof.cpu_count],
+      ['Physical CPU cores', obs.cpu_count_physical, '—'],
+      ['Memory (GB)', obs.memory_gb, prof.memory_gb],
+    ].map(([label, observed, profileVal]) => {
+      const mismatch = (observed != null && profileVal != null
+        && profileVal !== '—'
+        && Math.abs((+observed) - (+profileVal)) > 0.5);
+      const cls = mismatch ? 'table-warning' : '';
+      return `<tr class="${cls}">
+        <td>${escHtml(label)}</td>
+        <td><strong>${observed == null ? '—' : escHtml(String(observed))}</strong></td>
+        <td>${profileVal == null ? '—' : escHtml(String(profileVal))}</td>
+        <td>${mismatch ? '<span class="badge bg-warning text-dark">mismatch</span>' : (observed == null ? '' : '<span class="badge bg-success">match</span>')}</td>
+      </tr>`;
+    }).join('');
+
+    let html = `<div class="mb-3">
+      <strong>${escHtml(r.hostname)}</strong>
+      <span class="badge bg-secondary ms-1">${escHtml(r.os_family)}</span>
+      ${prof.id ? ` · profile: <span class="badge bg-light text-dark border">#${prof.id} ${escHtml(prof.name || '')}</span>` : ' · <em>no profile</em>'}
+    </div>
+    <table class="table table-sm">
+      <thead><tr><th>Field</th><th>Observed (live)</th><th>Profile</th><th></th></tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>`;
+
+    if (r.mismatches && r.mismatches.length) {
+      html += `<div class="alert alert-warning small mb-2">
+        <strong>${r.mismatches.length} mismatch(es):</strong>
+        <ul class="mb-0">${r.mismatches.map(m => '<li>' + escHtml(m) + '</li>').join('')}</ul>
+        Edit the linked Hardware Profile from <a href="/admin/hardware-profiles">Admin → Hardware Profiles</a> if you want to align it. Note: profiles are shared across many servers — updating affects all of them.
+      </div>`;
+    } else if (Object.values(obs).some(v => v != null)) {
+      html += `<div class="alert alert-success small mb-2">All observed values match the linked Hardware Profile.</div>`;
+    }
+
+    if (r.raw_outputs && Object.keys(r.raw_outputs).length) {
+      html += `<details class="small mt-2">
+        <summary class="text-muted">Raw command output</summary>
+        <pre class="bg-light p-2 mb-0" style="font-size:.78rem">${escHtml(JSON.stringify(r.raw_outputs, null, 2))}</pre>
+      </details>`;
+    }
+
+    body.innerHTML = html;
+  } catch (e) {
+    body.innerHTML = `<div class="alert alert-danger mb-0">${escHtml(e.message || String(e))}</div>`;
+  }
 }
 
 // --- Verify Server ---
