@@ -404,3 +404,22 @@
       unit is %. Per-process psutil cpu_percent is per-core, so summing
       across PIDs can legitimately exceed 100% on multi-core hosts.
 
+
+2026-04-29 — Charts: normalize per-process CPU% by host cpu_count
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    - Look up Server.hardware_profile.cpu_count for the requested
+      server. _agent_series and _process_series divide the summed
+      per-process CPU% by cpu_count when metric=cpu_percent. Result is
+      "% of host capacity" (0-100%), matching the system cpu_percent
+      scale. Other metrics (memory_percent, memory_rss_mb) are not
+      affected.
+    - Series response carries cpu_count so the UI can show it in axis
+      labels.
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - Y-axis title now reads "% (% of host capacity, normalized over
+      <N> cores)" for charts with agent/process series. Drops the
+      "sum can exceed 100%" caveat since it no longer applies.
+  Reason: raw psutil per-process cpu_percent is per-core, so 200/400%
+  values were technically correct but unreadable. Normalizing puts
+  every CPU line on a single 0-100% scale.
+

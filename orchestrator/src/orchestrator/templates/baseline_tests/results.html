@@ -591,14 +591,17 @@ async function renderCharts() {
     // Convert elapsed_sec to milliseconds-since-epoch so Plotly's
     // date axis can render ticks as HH:MM:SS instead of "1000, 2000".
     const toTimeAxis = secs => secs.map(s => new Date(s * 1000).toISOString());
-    // Detect if any series in this chart is per-process (cpu_percent
-    // values can exceed 100% on multi-core when summed across PIDs) —
-    // show that explicitly in the y-axis title.
+    // Y-axis title. CPU% for agent/process series is normalized to host
+    // capacity (server-side divides by cpu_count), so all CPU lines —
+    // system, agent, process — share the 0–100% scale.
     const hasProcessKind = seriesList.some(s =>
       s.series_kind === 'agent' || s.series_kind === 'process');
-    const yTitle = primaryUnit
-      + (hasProcessKind && primaryUnit === '%'
-          ? ' (per-process; sum can exceed 100% on multi-core)' : '');
+    const cpuCounts = [...new Set(seriesList
+      .filter(s => s.cpu_count).map(s => s.cpu_count))];
+    const cpuNote = (hasProcessKind && primaryUnit === '%' && cpuCounts.length)
+      ? ` (% of host capacity, normalized over ${cpuCounts.join('/')} cores)`
+      : '';
+    const yTitle = primaryUnit + cpuNote;
 
     const traces = [];
     seriesList.forEach((s, idx) => {

@@ -114,12 +114,17 @@ def _system_series(stats: Dict[str, Any], metric: str) -> tuple:
     return xs, ys
 
 
-def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tuple:
+def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str],
+                  cpu_count: int = 1) -> tuple:
     """Sum metric across all processes whose name matches any pattern.
 
-    Returns (xs, ys, matched_names) where matched_names is the sorted set
-    of process names that matched at least once across all samples — used
-    by the UI to show which processes were rolled into this agent total.
+    For metric='cpu_percent', divides the summed per-process CPU by
+    cpu_count to normalize to "% of host capacity" (0–100%). psutil
+    reports per-process cpu_percent as a fraction of one core, so the
+    raw sum can exceed 100% on multi-core hosts; this division puts it
+    on the same scale as system-wide cpu_percent.
+
+    Returns (xs, ys, matched_names).
     """
     field = PROCESS_METRIC_FIELD.get(metric)
     if field is None:
@@ -131,6 +136,7 @@ def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tu
         except re.error:
             continue
     samples = stats.get("samples") or []
+    divisor = cpu_count if metric == "cpu_percent" and cpu_count > 0 else 1
     xs, ys = [], []
     matched: set = set()
     for s in samples:
@@ -141,15 +147,20 @@ def _agent_series(stats: Dict[str, Any], metric: str, patterns: List[str]) -> tu
             if any(c.search(name) for c in compiled):
                 total += ps.get(field, 0.0) or 0.0
                 matched.add(name)
-        ys.append(round(total, 3))
+        ys.append(round(total / divisor, 3))
     return xs, ys, sorted(matched)
 
 
-def _process_series(stats: Dict[str, Any], metric: str, process_name: str) -> tuple:
-    """Per-PID series; if multiple PIDs share a name, sums them."""
+def _process_series(stats: Dict[str, Any], metric: str, process_name: str,
+                    cpu_count: int = 1) -> tuple:
+    """Per-PID series; if multiple PIDs share a name, sums them.
+
+    Same cpu_percent normalization as _agent_series.
+    """
     field = PROCESS_METRIC_FIELD.get(metric)
     if field is None:
         return [], []
+    divisor = cpu_count if metric == "cpu_percent" and cpu_count > 0 else 1
     samples = stats.get("samples") or []
     xs, ys = [], []
     for s in samples:
@@ -158,7 +169,7 @@ def _process_series(stats: Dict[str, Any], metric: str, process_name: str) -> tu
         for ps in s.get("process_stats", []) or []:
             if (ps.get("name") or "") == process_name:
                 total += ps.get(field, 0.0) or 0.0
-        ys.append(round(total, 3))
+        ys.append(round(total / divisor, 3))
     return xs, ys
 
 
@@ -269,6 +280,9 @@ def get_timeseries_data(
 
     server_obj = session.get(ServerORM, server_id)
     server_name = server_obj.hostname if server_obj else f"#{server_id}"
+    cpu_count = (server_obj.hardware_profile.cpu_count
+                 if server_obj and server_obj.hardware_profile
+                 and server_obj.hardware_profile.cpu_count else 1)
 
     # Resolve stats file path based on snapshot_key
     stats_path: Optional[str] = None
@@ -317,12 +331,13 @@ def get_timeseries_data(
         agent = session.get(AgentORM, agent_id)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent #{agent_id} not found")
-        xs, ys, matched_processes = _agent_series(stats, metric, agent.process_patterns or [])
+        xs, ys, matched_processes = _agent_series(
+            stats, metric, agent.process_patterns or [], cpu_count)
     elif series_kind == "process":
         if not process_name:
             raise HTTPException(status_code=400,
                 detail="series_kind='process' requires process_name")
-        xs, ys = _process_series(stats, metric, process_name)
+        xs, ys = _process_series(stats, metric, process_name, cpu_count)
         matched_processes = [process_name]
     else:
         raise HTTPException(status_code=400, detail=f"Unknown series_kind: {series_kind}")
@@ -354,6 +369,7 @@ def get_timeseries_data(
             "sample_count": len(xs),
             "matched_processes": matched_processes,
             "server_name": server_name,
+            "cpu_count": cpu_count,
         }],
     }
 
