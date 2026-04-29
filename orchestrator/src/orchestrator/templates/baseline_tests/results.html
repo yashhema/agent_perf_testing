@@ -436,7 +436,7 @@ async function loadChartManifest() {
       return `<option value="${v}"${pre}>${escHtml(String(lbl))}</option>`;
     }).join('');
   };
-  fill('sel-server',   _manifest.servers,        'id',   s => `#${s.id} ${s.hostname}`, true);
+  fill('sel-server',   _manifest.servers,        'id',   s => `${s.hostname} (#${s.id})`, true);
   fill('sel-cycle',    _manifest.cycles.map(c => ({c})), 'c', x => 'cycle ' + x.c, true);
   fill('sel-lp',       _manifest.load_profiles,  'id',   lp => `#${lp.id} ${lp.name}`, true);
   fill('sel-snapshot', _manifest.snapshots,      'key',  s => s.label, true);
@@ -588,18 +588,31 @@ async function renderCharts() {
     const primaryUnit = units[0];
     const secondaryUnit = units[1];
 
+    // Convert elapsed_sec to milliseconds-since-epoch so Plotly's
+    // date axis can render ticks as HH:MM:SS instead of "1000, 2000".
+    const toTimeAxis = secs => secs.map(s => new Date(s * 1000).toISOString());
+    // Detect if any series in this chart is per-process (cpu_percent
+    // values can exceed 100% on multi-core when summed across PIDs) —
+    // show that explicitly in the y-axis title.
+    const hasProcessKind = seriesList.some(s =>
+      s.series_kind === 'agent' || s.series_kind === 'process');
+    const yTitle = primaryUnit
+      + (hasProcessKind && primaryUnit === '%'
+          ? ' (per-process; sum can exceed 100% on multi-core)' : '');
+
     const traces = [];
     seriesList.forEach((s, idx) => {
       const yaxis = useDualAxis && s.unit !== primaryUnit ? 'y2' : 'y';
+      const xT = toTimeAxis(s.x);
       // Stddev band: render upper+lower as transparent fill before the line.
       if (s.y_upper && s.y_lower) {
         traces.push({
-          x: s.x, y: s.y_upper, type: 'scatter', mode: 'lines',
+          x: xT, y: s.y_upper, type: 'scatter', mode: 'lines',
           line: {width: 0}, showlegend: false, hoverinfo: 'skip', yaxis,
           name: s.label + ' upper',
         });
         traces.push({
-          x: s.x, y: s.y_lower, type: 'scatter', mode: 'lines',
+          x: xT, y: s.y_lower, type: 'scatter', mode: 'lines',
           line: {width: 0}, fill: 'tonexty',
           fillcolor: 'rgba(99,110,250,0.18)',
           showlegend: false, hoverinfo: 'skip', yaxis,
@@ -607,16 +620,20 @@ async function renderCharts() {
         });
       }
       traces.push({
-        x: s.x, y: s.y, type: 'scatter', mode: 'lines',
+        x: xT, y: s.y, type: 'scatter', mode: 'lines',
         name: s.label, yaxis,
-        hovertemplate: '%{y} ' + (s.unit || '') + ' @ %{x:.1f}s<extra>' + escHtml(s.label) + '</extra>',
+        hovertemplate: '%{y} ' + (s.unit || '') + ' @ %{x|%H:%M:%S}<extra>' + escHtml(s.label) + '</extra>',
       });
     });
 
     const layout = {
       margin: {t: 20, r: 50, b: 50, l: 60},
-      xaxis: {title: 'Elapsed seconds'},
-      yaxis: {title: primaryUnit || ''},
+      xaxis: {
+        title: 'Elapsed time (HH:MM:SS)',
+        type: 'date',
+        tickformat: '%H:%M:%S',
+      },
+      yaxis: {title: yTitle},
       legend: {orientation: 'h', y: -0.2},
       hovermode: 'x unified',
     };

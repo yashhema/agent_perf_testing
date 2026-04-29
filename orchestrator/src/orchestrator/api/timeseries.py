@@ -267,6 +267,9 @@ def get_timeseries_data(
     if not target:
         raise HTTPException(status_code=404, detail="Target not found in this run")
 
+    server_obj = session.get(ServerORM, server_id)
+    server_name = server_obj.hostname if server_obj else f"#{server_id}"
+
     # Resolve stats file path based on snapshot_key
     stats_path: Optional[str] = None
     if snapshot_key == "base":
@@ -327,7 +330,7 @@ def get_timeseries_data(
     xs, ys = _downsample(xs, ys, max_points)
 
     metric_meta = next((m for m in SYSTEM_METRICS if m["key"] == metric), {})
-    label_bits = [f"srv {server_id}", f"cycle {cycle}", snapshot_key]
+    label_bits = [server_name, f"cycle {cycle}", snapshot_key]
     if series_kind == "process" and process_name:
         label_bits.append(f"proc:{process_name}")
     elif series_kind == "agent" and agent_id is not None:
@@ -350,6 +353,7 @@ def get_timeseries_data(
             "y": ys,
             "sample_count": len(xs),
             "matched_processes": matched_processes,
+            "server_name": server_name,
         }],
     }
 

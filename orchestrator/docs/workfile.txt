@@ -390,3 +390,17 @@
       names rolled up under the agent total — no agent vs process gate
       beyond the regex match.
 
+
+2026-04-29 — Charts: hostname labels, time-formatted x-axis, clearer y-axis
+  EDIT orchestrator/src/orchestrator/api/timeseries.py
+    - Series labels now use server hostname (looked up from ServerORM)
+      instead of "srv <id>". Hostname also returned as series.server_name.
+  EDIT orchestrator/src/orchestrator/templates/baseline_tests/results.html
+    - Server dropdown shows "<hostname> (#<id>)" instead of "#<id> <hostname>".
+    - X-axis converted to Plotly date axis (elapsed_sec * 1000 ms since epoch)
+      with tickformat "%H:%M:%S". Hover template uses same format.
+    - Y-axis title appends "(per-process; sum can exceed 100% on multi-core)"
+      when any series in the chart is series_kind=agent or process and the
+      unit is %. Per-process psutil cpu_percent is per-core, so summing
+      across PIDs can legitimately exceed 100% on multi-core hosts.
+
