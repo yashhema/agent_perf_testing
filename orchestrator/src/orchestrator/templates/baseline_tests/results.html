@@ -453,9 +453,16 @@ async function loadChartManifest() {
     [...metricSel.options].forEach((o, i) => o.selected = i === 0);
   }
   fill('sel-process',  _manifest.discovered_processes.map(p => ({p})), 'p', x => x.p, false);
-  fill('sel-agent',    _manifest.agents,         'id',
-       a => `#${a.id} ${a.name}` + (a.has_patterns ? '' : '  (no patterns — add on Agent admin)'),
-       false);
+  // Agent list is scoped to the agents this test actually exercises
+  // (AgentSet membership for grouped tests + tested_agent_id on targets).
+  const agentSel = document.getElementById('sel-agent');
+  if (!_manifest.agents.length) {
+    agentSel.innerHTML = '<option disabled>No agents linked to this test</option>';
+  } else {
+    fill('sel-agent', _manifest.agents, 'id',
+         a => `#${a.id} ${a.name}` + (a.has_patterns ? '' : '  (no patterns — add on Agent admin)'),
+         false);
+  }
 
   document.getElementById('sel-kind').addEventListener('change', e => {
     const k = e.target.value;
@@ -495,12 +502,23 @@ function refreshProcessOptions() {
   const agentIds = getSelectedValues('sel-agent').map(Number);
   let visible = all;
   if (kind === 'process' && agentIds.length) {
+    // Use union of every per-OS pattern bundle for the selected agents,
+    // so processes from any OS the test covers are matchable. Falls back
+    // to the flat process_patterns when os_patterns is empty.
     const compiled = [];
+    const seen = new Set();
+    const tryAdd = (p) => {
+      if (!p || seen.has(p)) return;
+      seen.add(p);
+      try { compiled.push(new RegExp(p)); } catch (_) {}
+    };
     for (const a of agents) {
       if (!agentIds.includes(a.id)) continue;
-      for (const p of (a.process_patterns || [])) {
-        try { compiled.push(new RegExp(p)); } catch (_) {}
+      const bundles = a.os_patterns || {};
+      for (const os of Object.keys(bundles)) {
+        for (const p of (bundles[os] || [])) tryAdd(p);
       }
+      for (const p of (a.process_patterns || [])) tryAdd(p);
     }
     if (compiled.length) {
       visible = all.filter(name => compiled.some(re => re.test(name)));
@@ -614,10 +632,34 @@ async function renderCharts() {
     // process across all agent/process series in this chart group.
     const allMatched = new Set();
     seriesList.forEach(s => (s.matched_processes || []).forEach(p => allMatched.add(p)));
+    // Per-(agent,os,server) breakdown of which regex set was used, so
+    // operators can see why an agent series matched (or didn't) on a
+    // given OS — debugging tool for cross-OS pattern mismatches.
+    const sourceRows = new Map();
+    seriesList.forEach(s => {
+      if (!s.pattern_source) return;
+      const key = `${s.server_name}|${s.server_os_family || '?'}|${s.pattern_source}`;
+      if (!sourceRows.has(key)) {
+        sourceRows.set(key, {
+          server: s.server_name, os: s.server_os_family || '?',
+          source: s.pattern_source, patterns: s.patterns_used || [],
+        });
+      }
+    });
     const matchedHtml = allMatched.size
       ? `<div class="alert alert-light border py-2 px-3 mb-2 small">
            <strong>Processes summed:</strong> ${[...allMatched].map(p =>
              `<code>${escHtml(p)}</code>`).join(', ')}
+         </div>`
+      : '';
+    const sourceHtml = sourceRows.size
+      ? `<div class="alert alert-light border py-2 px-3 mb-2 small">
+           <strong>Patterns used:</strong>
+           <ul class="mb-0 ps-3">${[...sourceRows.values()].map(r =>
+             `<li>${escHtml(r.server)} (${escHtml(r.os)}) — <code>${escHtml(r.source)}</code>: ${
+               r.patterns.length ? r.patterns.map(p => `<code>${escHtml(p)}</code>`).join(', ')
+                                 : '<em class="text-warning">none</em>'
+             }</li>`).join('')}</ul>
          </div>`
       : '';
 
@@ -626,6 +668,7 @@ async function renderCharts() {
          <div class="card-header"><h6 class="mb-0">${escHtml(title)}</h6></div>
          <div class="card-body">
            ${matchedHtml}
+           ${sourceHtml}
            <div id="${cardId}" style="width:100%;height:420px;"></div>
          </div>
        </div>`);

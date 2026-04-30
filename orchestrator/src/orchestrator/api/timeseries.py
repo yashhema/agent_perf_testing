@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 
 from orchestrator.models.database import get_session
 from orchestrator.models.orm import (
+    AgentDetectionRuleORM,
     AgentORM,
     BaselineExecutionResultORM,
     BaselineTestRunORM,
@@ -51,8 +52,52 @@ from orchestrator.models.orm import (
     LoadProfileORM,
     ServerORM,
     SnapshotProfileDataORM,
+    SubgroupAgentORM,
+    TestBatchChildRunORM,
 )
 from orchestrator.services.auth import get_current_user
+
+
+def _server_os_candidates(server: ServerORM) -> List[str]:
+    """Strings against which an AgentDetectionRuleORM.os_regex is matched.
+
+    The os_regex column holds patterns like "rhel|rocky|centos" or "windows",
+    so we feed it a few candidate strings and match any of them.
+    """
+    if server is None:
+        return []
+    fam = server.os_family.value if server.os_family else ""
+    vendor = (server.os_vendor_family or "").lower()
+    return [c for c in (fam, vendor, f"{vendor} {fam}".strip()) if c]
+
+
+def _resolve_agent_patterns(
+    session: Session, agent: AgentORM, server: ServerORM,
+) -> tuple:
+    """Pick the right regex list for (agent, server.os).
+
+    Returns (patterns, source_label):
+      - prefer AgentDetectionRuleORM rows whose os_regex matches the
+        server's OS string(s) — use their service_regex
+      - else fall back to AgentORM.process_patterns
+    """
+    candidates = _server_os_candidates(server)
+    if candidates:
+        rules = (session.query(AgentDetectionRuleORM)
+                 .filter(AgentDetectionRuleORM.agent_id == agent.id).all())
+        matched: List[str] = []
+        for rule in rules:
+            try:
+                rx = re.compile(rule.os_regex, re.IGNORECASE)
+            except re.error:
+                continue
+            if any(rx.search(c) for c in candidates):
+                if rule.service_regex:
+                    matched.append(rule.service_regex)
+        if matched:
+            os_label = server.os_family.value if server and server.os_family else "?"
+            return matched, f"detection_rule:{os_label}"
+    return (agent.process_patterns or []), "agent.process_patterns"
 
 router = APIRouter(
     prefix="/api/baseline-tests",
@@ -190,7 +235,16 @@ def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)
     server_ids = sorted({t.target_id for t in targets})
     servers = (session.query(ServerORM)
                .filter(ServerORM.id.in_(server_ids)).all()) if server_ids else []
-    server_payload = [{"id": s.id, "hostname": s.hostname} for s in servers]
+    server_payload = [
+        {
+            "id": s.id,
+            "hostname": s.hostname,
+            "os_family": s.os_family.value if s.os_family else None,
+            "os_vendor_family": s.os_vendor_family,
+        }
+        for s in servers
+    ]
+    target_os_families = sorted({s.os_family.value for s in servers if s.os_family})
 
     lp_ids = sorted({e.load_profile_id for e in exec_rows})
     lps = (session.query(LoadProfileORM)
@@ -210,22 +264,58 @@ def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)
     if exec_rows:
         snapshots.append({"key": "initial", "label": "Initial (with agent)"})
 
-    # Expose ALL agents in the DB — not only those appearing as
-    # tested_agent_id on a target, and not only those with patterns.
-    # Agents without process_patterns are still listed so operators can
-    # see they exist; the UI flags them as "(no patterns)" because
-    # "Agent total" sum will return zeros until patterns are added on
-    # the Agent admin form.
-    agents = (session.query(AgentORM).order_by(AgentORM.name).all())
-    agent_payload = [
-        {
+    # Scope the agent list strictly to this run:
+    #   (a) agents in any AgentSet linked via TestBatchChildRunORM
+    #   (b) tested_agent_id on any BaselineTestRunTargetORM in this run
+    # Agents only present in the global Agents table but not used by this
+    # test are intentionally omitted — the chart UI must not offer agents
+    # that wouldn't appear in this test's stats.
+    set_agent_ids: set = set()
+    child_runs = (session.query(TestBatchChildRunORM)
+                  .filter(TestBatchChildRunORM.baseline_test_run_id == run_id).all())
+    if child_runs:
+        agent_set_ids = [c.agent_set_id for c in child_runs]
+        set_links = (session.query(SubgroupAgentORM)
+                     .filter(SubgroupAgentORM.subgroup_def_id.in_(agent_set_ids)).all())
+        set_agent_ids.update(link.agent_id for link in set_links)
+    target_agent_ids = {t.tested_agent_id for t in targets if t.tested_agent_id}
+    scoped_agent_ids = sorted(set_agent_ids | target_agent_ids)
+
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.id.in_(scoped_agent_ids))
+              .order_by(AgentORM.name).all()) if scoped_agent_ids else []
+    detection_rules = (session.query(AgentDetectionRuleORM)
+                       .filter(AgentDetectionRuleORM.agent_id.in_(scoped_agent_ids))
+                       .all()) if scoped_agent_ids else []
+    rules_by_agent: Dict[int, List[AgentDetectionRuleORM]] = {}
+    for r in detection_rules:
+        rules_by_agent.setdefault(r.agent_id, []).append(r)
+
+    agent_payload = []
+    for a in agents:
+        # Bundle per-OS patterns from AgentDetectionRuleORM. For each OS
+        # family in the run, find rules whose os_regex matches that OS
+        # and collect their service_regex values. Falls back to the flat
+        # process_patterns list when no detection rule covers that OS.
+        os_patterns: Dict[str, List[str]] = {}
+        for os_fam in target_os_families:
+            matched: List[str] = []
+            for rule in rules_by_agent.get(a.id, []):
+                try:
+                    rx = re.compile(rule.os_regex, re.IGNORECASE)
+                except re.error:
+                    continue
+                if rx.search(os_fam) and rule.service_regex:
+                    matched.append(rule.service_regex)
+            os_patterns[os_fam] = matched or list(a.process_patterns or [])
+        any_patterns = any(os_patterns.values()) or bool(a.process_patterns)
+        agent_payload.append({
             "id": a.id,
             "name": a.name,
             "process_patterns": a.process_patterns or [],
-            "has_patterns": bool(a.process_patterns),
-        }
-        for a in agents
-    ]
+            "os_patterns": os_patterns,
+            "has_patterns": any_patterns,
+        })
 
     # Discovered process names — peek at the first available stats file to
     # populate the process drill-down dropdown without forcing the user
@@ -251,6 +341,7 @@ def get_timeseries_manifest(run_id: int, session: Session = Depends(get_session)
         "cycles": cycles,
         "snapshots": snapshots,
         "agents": agent_payload,
+        "target_os_families": target_os_families,
         "metrics": SYSTEM_METRICS,
         "discovered_processes": discovered_processes,
     }
@@ -330,6 +421,8 @@ def get_timeseries_data(
         return {"series": [], "warning": f"No stats file for snapshot={snapshot_key} server={server_id} cycle={cycle} lp={load_profile_id}"}
 
     matched_processes: List[str] = []
+    pattern_source: Optional[str] = None
+    patterns_used: List[str] = []
     if series_kind == "system":
         xs, ys = _system_series(stats, metric)
     elif series_kind == "agent":
@@ -339,8 +432,9 @@ def get_timeseries_data(
         agent = session.get(AgentORM, agent_id)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent #{agent_id} not found")
+        patterns_used, pattern_source = _resolve_agent_patterns(session, agent, server_obj)
         xs, ys, matched_processes = _agent_series(
-            stats, metric, agent.process_patterns or [], cpu_count)
+            stats, metric, patterns_used, cpu_count)
     elif series_kind == "process":
         if not process_name:
             raise HTTPException(status_code=400,
@@ -379,6 +473,10 @@ def get_timeseries_data(
             "server_name": server_name,
             "lp_name": lp_name,
             "cpu_count": cpu_count,
+            "pattern_source": pattern_source,
+            "patterns_used": patterns_used,
+            "server_os_family": (server_obj.os_family.value
+                                 if server_obj and server_obj.os_family else None),
         }],
     }
 

@@ -512,3 +512,42 @@
   and CrowdStrike, but only Tanium had process_patterns set, so the
   prior manifest filter hid CrowdStrike from the dropdown entirely.
 
+
+2026-04-30 — Charts: scope agents to test, OS-aware regex resolution
+- orchestrator/src/orchestrator/api/timeseries.py
+  - Manifest agent list is now strictly scoped to the run: union of
+    AgentSet members (via TestBatchChildRunORM -> SubgroupAgentORM)
+    and BaselineTestRunTargetORM.tested_agent_id. No longer dumps every
+    agent in the DB.
+  - Manifest agent payload includes per-OS pattern bundles
+    (os_patterns: {linux: [...], windows: [...]}) derived from
+    AgentDetectionRuleORM keyed by Server.os_family/os_vendor_family.
+    Falls back to AgentORM.process_patterns when no detection rule
+    matches that OS.
+  - Manifest now returns target_os_families and per-server
+    {os_family, os_vendor_family} for the UI.
+  - New helper _resolve_agent_patterns(session, agent, server) picks
+    the right regex set for a (agent, server.os) pair.
+  - /timeseries/data?series_kind=agent now uses the OS-aware resolver
+    instead of the flat process_patterns list, and returns
+    pattern_source (e.g. "detection_rule:linux" or
+    "agent.process_patterns") plus patterns_used and server_os_family
+    on each series — needed for the falcon-on-Linux case where
+    process_patterns is empty/wrong but AgentDetectionRuleORM.service_regex
+    is correct.
+  Reason: chart agent dropdown was showing every agent in the DB and
+  using a single OS-agnostic pattern list, so falcon-sensor data
+  visible in raw stats was not matched on Linux targets while
+  irrelevant agents from other tests were offered to the user.
+- orchestrator/src/orchestrator/templates/baseline_tests/results.html
+  - Agent dropdown empty-state ("No agents linked to this test") for
+    runs that have neither tested_agent_id nor an AgentSet link.
+  - Process-filter regex compilation unions per-OS patterns plus the
+    flat process_patterns fallback, deduped, so multi-OS runs can match
+    process names from any covered OS.
+  - New "Patterns used" panel per chart card lists, per
+    (server, os_family), the pattern_source and patterns_used reported
+    by the data endpoint — surfaces which regex actually drove the
+    match so OS-mismatch debugging is one glance.
+  Reason: makes the data endpoint's resolution decision visible and
+  prevents users from selecting agents that aren't part of the test.
