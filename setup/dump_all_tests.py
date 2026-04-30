@@ -48,8 +48,11 @@ COLUMNS = [
 ]
 
 
-def _session() -> Session:
-    cfg = load_config()
+DEFAULT_CONFIG = REPO / "orchestrator" / "config" / "orchestrator.yaml"
+
+
+def _session(config_path: str) -> Session:
+    cfg = load_config(config_path)
     url = cfg.database.url if hasattr(cfg.database, "url") else cfg.database["url"]
     engine = create_engine(url)
     return sessionmaker(bind=engine)()
@@ -193,10 +196,12 @@ def main():
     ap.add_argument("--lab", help="Filter to a single lab name")
     ap.add_argument("--since", help="Only rows created on/after YYYY-MM-DD")
     ap.add_argument("--csv", type=Path, help="Also write rows as CSV")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG),
+                    help="Path to orchestrator.yaml")
     args = ap.parse_args()
 
     since = datetime.strptime(args.since, "%Y-%m-%d") if args.since else None
-    session = _session()
+    session = _session(args.config)
     try:
         dump_runs(session, args.lab, since, args.csv)
     finally:
