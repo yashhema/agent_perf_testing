@@ -474,11 +474,15 @@ class VSphereProvider(HypervisorProvider):
     def create_snapshot(self, server_ref: dict, snapshot_name: str, description: str = "") -> dict:
         vm = self._find_vm(server_ref)
         logger.info("Creating snapshot '%s' on VM '%s'", snapshot_name, vm.name)
+        # quiesce=False: some agents (e.g. CrowdStrike) hook the VSS path and
+        # cause vim.fault.ApplicationQuiesceFault. Crash-consistent is fine
+        # for our perf-test snapshots (no live workload). TODO: make
+        # configurable per-server / per-agent.
         task = vm.CreateSnapshot_Task(
             name=snapshot_name,
             description=description,
             memory=False,
-            quiesce=True,
+            quiesce=False,
         )
         self._wait_for_task(task)
         # Re-read VM to find the newly created snapshot's SnapshotTree.id and _moId

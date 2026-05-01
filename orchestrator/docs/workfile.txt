@@ -551,3 +551,13 @@
     match so OS-mismatch debugging is one glance.
   Reason: makes the data endpoint's resolution decision visible and
   prevents users from selecting agents that aren't part of the test.
+
+2026-05-01 — vSphere snapshot quiesce disabled
+- orchestrator/src/orchestrator/infra/hypervisor.py
+  VsphereProvider.create_snapshot now passes quiesce=False to
+  CreateSnapshot_Task. CrowdStrike (and other agents that hook the
+  Windows VSS path) was causing vim.fault.ApplicationQuiesceFault
+  on grouped-test snapshot creation. Crash-consistent snapshots are
+  acceptable for our use case (idle baseline VMs, no live transactional
+  workload). Per-server / per-agent override deferred — flag column
+  on Server or Agent will follow.
