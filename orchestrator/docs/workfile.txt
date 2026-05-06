@@ -561,3 +561,53 @@
   acceptable for our use case (idle baseline VMs, no live transactional
   workload). Per-server / per-agent override deferred — flag column
   on Server or Agent will follow.
+
+2026-05-06 — Default Charts tab on baseline-test results page
+- orchestrator/src/orchestrator/api/default_charts.py (new)
+  Endpoints under /api/baseline-tests/{run_id}/default-charts:
+    GET  /manifest          — servers, load_profiles, agents, metrics,
+                              mailx_available flag.
+    GET  /data              — one chart per call (server x lp x metric)
+                              with 4+ series: System (base), System (test),
+                              one per agent (summed across PIDs matching
+                              process_patterns, CPU normalized by
+                              hardware_profile.cpu_count). Mean-of-cycles
+                              for the chart line; pooled-sample stats
+                              {avg, p50, p75, p95, max, worst_cycle_max,
+                              cycles, n} computed on raw samples across
+                              all cycles to match services/comparison.py
+                              verdict logic.
+    GET  /export.xlsx       — download the workbook directly.
+    POST /email              — body {email}; runs the exporter to a
+                              temp file and shells out to mailx (503 if
+                              mail binary missing).
+  Reuses helpers from api/timeseries.py (_load_stats_file,
+  _resolve_agent_patterns, PROCESS_METRIC_FIELD, SYSTEM_METRICS).
+
+- setup/export_default_charts.py (new)
+  openpyxl Workbook with one sheet per metric (CPU, Memory, etc.).
+  Each sheet contains, for every (server x load_profile) combo:
+    - data block (Time(s) + one column per series, mean-of-cycles)
+    - native openpyxl LineChart over the data block
+    - pooled-sample stats table (Avg/P50/P75/P95/Max/WorstCycMax/
+      Cycles/Samples) per series, to the right of the data block.
+  CLI: python setup/export_default_charts.py <run_id> [--output ...]
+       [--email-to ...] [--metrics cpu_percent,memory_percent].
+
+- orchestrator/src/orchestrator/app.py
+  Registered default_charts_router.
+
+- orchestrator/src/orchestrator/templates/baseline_tests/results.html
+  New "Default Charts" nav-tab (third tab, after Performance Charts).
+  Controls: Server multi-select, Metric single-select, Render button,
+  Email Excel button (disabled with tooltip when mailx missing),
+  Download Excel link.
+  Renders a per-server card containing a 2-column grid of Plotly
+  charts (one per LP) plus a pooled-stats table beneath. Excel always
+  exports all servers x all LPs regardless of UI server filter.
+  Email modal posts {email} to /default-charts/email.
+  Manifest is lazy-loaded on first activation of the tab.
+
+  Reason: operators wanted a fixed "show me everything that matters"
+  view without picking series by hand, plus a one-click emailable
+  Excel for sharing with stakeholders.

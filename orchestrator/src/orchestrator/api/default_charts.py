@@ -1,0 +1,460 @@
+"""Default Charts tab for baseline test runs.
+
+Per-(server x load-profile) chart with a fixed set of series:
+    1. System stats — base snapshot          (mean across cycles)
+    2. System stats — initial (with-agent)   (mean across cycles)
+    3. One series per agent on the run       (mean across cycles, summed
+                                              across PIDs that match the
+                                              agent's process_patterns)
+
+Two outputs per chart:
+    - chart series   : mean-of-cycles, 1-second buckets — clean visual.
+    - stats table    : Avg / P50 / P75 / P95 / Max / Cycles / Worst cycle max
+                       computed on POOLED RAW SAMPLES across all cycles
+                       (matches the verdict logic in services/comparison.py
+                       which pools cycles before computing Cohen's d).
+
+Endpoints (all under /api/baseline-tests/{run_id}/default-charts):
+    GET  /manifest                  — pickers
+    GET  /data                      — one chart (4+ series + stats)
+    POST /email                     — build xlsx + mailx
+    GET  /export.xlsx               — download xlsx without emailing
+"""
+from __future__ import annotations
+
+import importlib.util
+import io
+import re
+import shutil
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from orchestrator.api.timeseries import (
+    PROCESS_METRIC_FIELD,
+    SYSTEM_METRICS,
+    _load_stats_file,
+    _resolve_agent_patterns,
+)
+from orchestrator.models.database import get_session
+from orchestrator.models.orm import (
+    AgentORM,
+    BaselineExecutionResultORM,
+    BaselineTestRunORM,
+    BaselineTestRunTargetORM,
+    LoadProfileORM,
+    ServerORM,
+    SnapshotProfileDataORM,
+    SubgroupAgentORM,
+    TestBatchChildRunORM,
+)
+from orchestrator.services.auth import get_current_user
+
+router = APIRouter(
+    prefix="/api/baseline-tests",
+    tags=["default-charts"],
+    dependencies=[Depends(get_current_user)],
+)
+
+
+# ---------------------------------------------------------------------------
+# Sample extraction helpers
+# ---------------------------------------------------------------------------
+def _system_samples(stats: Dict[str, Any], metric: str) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for s in stats.get("samples") or []:
+        v = s.get(metric)
+        if v is None:
+            continue
+        out.append((float(s.get("elapsed_sec", 0.0)), float(v)))
+    return out
+
+
+def _agent_samples(stats: Dict[str, Any], metric: str, patterns: List[str],
+                   cpu_count: int) -> List[Tuple[float, float]]:
+    """Per-second points: sum of metric across PIDs matching any pattern.
+
+    For cpu_percent, divides the per-process sum by cpu_count to put it on
+    the same 0-100% host-capacity scale as system cpu_percent.
+    """
+    field = PROCESS_METRIC_FIELD.get(metric)
+    if field is None or not patterns:
+        return []
+    compiled = []
+    for pat in patterns:
+        try:
+            compiled.append(re.compile(pat))
+        except re.error:
+            continue
+    if not compiled:
+        return []
+    divisor = cpu_count if metric == "cpu_percent" and cpu_count > 0 else 1
+    out: List[Tuple[float, float]] = []
+    for s in stats.get("samples") or []:
+        total = 0.0
+        for ps in s.get("process_stats", []) or []:
+            name = ps.get("name") or ""
+            if any(c.search(name) for c in compiled):
+                total += ps.get(field, 0.0) or 0.0
+        out.append((float(s.get("elapsed_sec", 0.0)), total / divisor))
+    return out
+
+
+def _bucket_mean(per_cycle: List[List[Tuple[float, float]]]) -> Tuple[List[float], List[float]]:
+    """Mean across cycles, 1-second buckets, returns (xs, ys).
+
+    Each input cycle is a list of (elapsed_sec, value). Buckets are aligned
+    to integer seconds; missing seconds in a cycle are simply not counted.
+    """
+    sums: Dict[int, float] = defaultdict(float)
+    counts: Dict[int, int] = defaultdict(int)
+    for cycle in per_cycle:
+        seen: set = set()
+        for x, y in cycle:
+            b = int(x)
+            if b in seen:
+                continue  # one sample per bucket per cycle
+            seen.add(b)
+            sums[b] += y
+            counts[b] += 1
+    if not sums:
+        return [], []
+    xs = sorted(sums.keys())
+    ys = [round(sums[b] / counts[b], 3) for b in xs]
+    return [float(x) for x in xs], ys
+
+
+def _percentile(sorted_vals: List[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * (p / 100.0)
+    f = int(k)
+    c = min(f + 1, len(sorted_vals) - 1)
+    if f == c:
+        return sorted_vals[f]
+    return sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f)
+
+
+def _pooled_stats(per_cycle: List[List[Tuple[float, float]]]) -> Dict[str, Any]:
+    """Stats on raw samples pooled across cycles, plus worst-cycle-max."""
+    pooled: List[float] = []
+    per_cycle_max: List[float] = []
+    cycles_with_data = 0
+    for cyc in per_cycle:
+        ys = [y for _, y in cyc]
+        if not ys:
+            continue
+        cycles_with_data += 1
+        pooled.extend(ys)
+        per_cycle_max.append(max(ys))
+    if not pooled:
+        return {"n": 0, "cycles": 0, "avg": None, "p50": None, "p75": None,
+                "p95": None, "max": None, "worst_cycle_max": None}
+    pooled.sort()
+    return {
+        "n": len(pooled),
+        "cycles": cycles_with_data,
+        "avg": round(sum(pooled) / len(pooled), 3),
+        "p50": round(_percentile(pooled, 50), 3),
+        "p75": round(_percentile(pooled, 75), 3),
+        "p95": round(_percentile(pooled, 95), 3),
+        "max": round(pooled[-1], 3),
+        "worst_cycle_max": round(max(per_cycle_max), 3) if per_cycle_max else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Data assembly — used by both the API and the Excel exporter
+# ---------------------------------------------------------------------------
+def _scoped_agent_ids(session: Session, run_id: int,
+                      targets: List[BaselineTestRunTargetORM]) -> List[int]:
+    set_agent_ids: set = set()
+    child_runs = (session.query(TestBatchChildRunORM)
+                  .filter(TestBatchChildRunORM.baseline_test_run_id == run_id).all())
+    if child_runs:
+        agent_set_ids = [c.agent_set_id for c in child_runs]
+        set_links = (session.query(SubgroupAgentORM)
+                     .filter(SubgroupAgentORM.subgroup_def_id.in_(agent_set_ids)).all())
+        set_agent_ids.update(link.agent_id for link in set_links)
+    target_agent_ids = {t.tested_agent_id for t in targets if t.tested_agent_id}
+    return sorted(set_agent_ids | target_agent_ids)
+
+
+def _resolve_base_stats_paths(session: Session, target: BaselineTestRunTargetORM,
+                              load_profile_id: int) -> Dict[int, str]:
+    """Cycle -> base stats_data path for one target's compare snapshot.
+
+    If the compare snapshot only stored cycle 1 (typical for a baseline that
+    captured base data once), every requested cycle resolves to that file.
+    """
+    if not target.compare_snapshot_id:
+        return {}
+    rows = (session.query(SnapshotProfileDataORM)
+            .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
+                    SnapshotProfileDataORM.load_profile_id == load_profile_id)
+            .all())
+    by_cycle: Dict[int, str] = {r.cycle: r.stats_data for r in rows if r.stats_data}
+    return by_cycle
+
+
+def _resolve_initial_stats_paths(session: Session, run_id: int, server_id: int,
+                                 load_profile_id: int) -> Dict[int, str]:
+    rows = (session.query(BaselineExecutionResultORM)
+            .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id,
+                    BaselineExecutionResultORM.server_id == server_id,
+                    BaselineExecutionResultORM.load_profile_id == load_profile_id)
+            .all())
+    return {r.cycle: r.stats_path for r in rows if r.stats_path}
+
+
+def _build_chart(session: Session, run_id: int, server: ServerORM,
+                 lp: LoadProfileORM, metric: str,
+                 agents: List[AgentORM]) -> Dict[str, Any]:
+    """Assemble one chart's series + stats for (server, load_profile, metric)."""
+    target = (session.query(BaselineTestRunTargetORM)
+              .filter(BaselineTestRunTargetORM.baseline_test_run_id == run_id,
+                      BaselineTestRunTargetORM.target_id == server.id)
+              .first())
+    cpu_count = (server.hardware_profile.cpu_count
+                 if server.hardware_profile and server.hardware_profile.cpu_count
+                 else 1)
+
+    base_paths = _resolve_base_stats_paths(session, target, lp.id) if target else {}
+    initial_paths = _resolve_initial_stats_paths(session, run_id, server.id, lp.id)
+
+    # Cycle list = union of cycles seen on the initial side. For the base
+    # side, fall back to whatever cycle was stored (often just cycle 1).
+    cycles = sorted(initial_paths.keys()) or sorted(base_paths.keys())
+
+    base_per_cycle: List[List[Tuple[float, float]]] = []
+    init_per_cycle: List[List[Tuple[float, float]]] = []
+    agent_per_cycle: Dict[int, List[List[Tuple[float, float]]]] = {a.id: [] for a in agents}
+
+    for cyc in cycles:
+        # Base
+        path = base_paths.get(cyc) or (next(iter(base_paths.values()), None))
+        stats = _load_stats_file(path) if path else None
+        if stats:
+            base_per_cycle.append(_system_samples(stats, metric))
+
+        # Initial (system + agents pull from same file)
+        path = initial_paths.get(cyc)
+        stats = _load_stats_file(path) if path else None
+        if stats:
+            init_per_cycle.append(_system_samples(stats, metric))
+            for a in agents:
+                patterns, _ = _resolve_agent_patterns(session, a, server)
+                agent_per_cycle[a.id].append(
+                    _agent_samples(stats, metric, patterns, cpu_count))
+
+    metric_meta = next((m for m in SYSTEM_METRICS if m["key"] == metric), {})
+    series: List[Dict[str, Any]] = []
+
+    bx, by = _bucket_mean(base_per_cycle)
+    series.append({
+        "key": "system_base",
+        "label": "System (base)",
+        "x": bx, "y": by,
+        "stats": _pooled_stats(base_per_cycle),
+    })
+    ix, iy = _bucket_mean(init_per_cycle)
+    series.append({
+        "key": "system_test",
+        "label": "System (test)",
+        "x": ix, "y": iy,
+        "stats": _pooled_stats(init_per_cycle),
+    })
+    for a in agents:
+        ax, ay = _bucket_mean(agent_per_cycle[a.id])
+        series.append({
+            "key": f"agent_{a.id}",
+            "label": f"Agent: {a.name}",
+            "agent_id": a.id,
+            "agent_name": a.name,
+            "x": ax, "y": ay,
+            "stats": _pooled_stats(agent_per_cycle[a.id]),
+        })
+
+    return {
+        "server_id": server.id,
+        "server_name": server.hostname,
+        "load_profile_id": lp.id,
+        "load_profile_name": lp.name,
+        "metric": metric,
+        "metric_label": metric_meta.get("label", metric),
+        "metric_unit": metric_meta.get("unit", ""),
+        "cpu_count": cpu_count,
+        "cycles": cycles,
+        "series": series,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Manifest
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/default-charts/manifest")
+def get_default_charts_manifest(run_id: int,
+                                session: Session = Depends(get_session)):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    targets = list(run.targets)
+    server_ids = sorted({t.target_id for t in targets})
+    servers = (session.query(ServerORM)
+               .filter(ServerORM.id.in_(server_ids))
+               .order_by(ServerORM.hostname).all()) if server_ids else []
+    server_payload = [{"id": s.id, "hostname": s.hostname} for s in servers]
+
+    exec_rows = (session.query(BaselineExecutionResultORM)
+                 .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id)
+                 .all())
+    lp_ids = sorted({e.load_profile_id for e in exec_rows})
+    lps = (session.query(LoadProfileORM)
+           .filter(LoadProfileORM.id.in_(lp_ids))
+           .order_by(LoadProfileORM.name).all()) if lp_ids else []
+    lp_payload = [{"id": lp.id, "name": lp.name} for lp in lps]
+
+    agent_ids = _scoped_agent_ids(session, run_id, targets)
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.id.in_(agent_ids))
+              .order_by(AgentORM.name).all()) if agent_ids else []
+    agent_payload = [
+        {"id": a.id, "name": a.name,
+         "has_patterns": bool(a.process_patterns)}
+        for a in agents
+    ]
+
+    mailx_available = shutil.which("mail") is not None
+
+    return {
+        "run_id": run_id,
+        "run_name": run.name,
+        "servers": server_payload,
+        "load_profiles": lp_payload,
+        "agents": agent_payload,
+        "metrics": SYSTEM_METRICS,
+        "mailx_available": mailx_available,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Data — one chart at a time
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/default-charts/data")
+def get_default_chart_data(
+    run_id: int,
+    server_id: int = Query(...),
+    load_profile_id: int = Query(...),
+    metric: str = Query(...),
+    session: Session = Depends(get_session),
+):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+    server = session.get(ServerORM, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+    lp = session.get(LoadProfileORM, load_profile_id)
+    if not lp:
+        raise HTTPException(status_code=404, detail="Load profile not found")
+    if metric not in PROCESS_METRIC_FIELD and \
+       not any(m["key"] == metric for m in SYSTEM_METRICS):
+        raise HTTPException(status_code=400, detail=f"Unknown metric: {metric}")
+
+    agent_ids = _scoped_agent_ids(session, run_id, list(run.targets))
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.id.in_(agent_ids))
+              .order_by(AgentORM.name).all()) if agent_ids else []
+    return _build_chart(session, run_id, server, lp, metric, agents)
+
+
+# ---------------------------------------------------------------------------
+# Excel build (delegates to setup/export_default_charts.py)
+# ---------------------------------------------------------------------------
+def _load_exporter():
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / "setup" / "export_default_charts.py"
+    if not script.exists():
+        raise HTTPException(status_code=500,
+            detail=f"Exporter not found at {script}")
+    spec = importlib.util.spec_from_file_location("export_default_charts", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+@router.get("/{run_id}/default-charts/export.xlsx")
+def export_default_charts(run_id: int, session: Session = Depends(get_session)):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+    mod = _load_exporter()
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        out_path = Path(tmp.name)
+    try:
+        mod.export_default_charts(session, run_id, out_path)
+        data = out_path.read_bytes()
+    finally:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (run.name or f"run-{run_id}"))
+    fname = f"default-charts-{run_id}-{safe}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.post("/{run_id}/default-charts/email")
+def email_default_charts(run_id: int,
+                         payload: Dict[str, Any] = Body(...),
+                         session: Session = Depends(get_session)):
+    email = (payload or {}).get("email", "").strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="A valid email address is required")
+    if not shutil.which("mail"):
+        raise HTTPException(status_code=503,
+            detail="'mail' (mailx) is not installed on the orchestrator host")
+
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    mod = _load_exporter()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (run.name or f"run-{run_id}"))
+    with tempfile.NamedTemporaryFile(
+        suffix=f"_default-charts-{run_id}-{safe}.xlsx", delete=False
+    ) as tmp:
+        out_path = Path(tmp.name)
+    try:
+        mod.export_default_charts(session, run_id, out_path)
+        body = (
+            f"Default Charts report for baseline test run #{run_id}"
+            f" ({run.name}).\n\nAttached: {out_path.name}\n"
+        )
+        cmd = ["mail", "-s", f"Default Charts — run #{run_id} {run.name}",
+               "-a", str(out_path), email]
+        proc = subprocess.run(cmd, input=body, text=True,
+                              capture_output=True, timeout=300)
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500,
+                detail=f"mail rc={proc.returncode}: {proc.stderr.strip()}")
+    finally:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+
+    return {"sent": True, "email": email, "run_id": run_id}

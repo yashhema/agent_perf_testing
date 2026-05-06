@@ -30,6 +30,12 @@
       <i class="bi bi-graph-up me-1"></i>Performance Charts
     </button>
   </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="tab-defaults-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-defaults" type="button" role="tab">
+      <i class="bi bi-bar-chart-line me-1"></i>Default Charts
+    </button>
+  </li>
 </ul>
 
 <div class="tab-content">
@@ -196,6 +202,83 @@
 <div id="charts-container"></div>
 
 </div><!-- /tab-charts -->
+
+<!-- ====================================================================== -->
+<!-- TAB 3 — Default Charts                                                  -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade" id="tab-defaults" role="tabpanel">
+
+<div class="card shadow-sm mb-3">
+  <div class="card-header d-flex align-items-center">
+    <h6 class="mb-0">Default Charts</h6>
+    <small class="text-muted ms-3">
+      One chart per (server × load profile). Each chart shows: System base, System test,
+      and one series per agent. Mean across cycles in chart; pooled-sample stats in table.
+    </small>
+    <div class="ms-auto d-flex gap-2">
+      <button id="dc-email-btn" class="btn btn-sm btn-outline-primary" disabled>
+        <i class="bi bi-envelope me-1"></i>Email Excel
+      </button>
+      <a id="dc-download-btn" class="btn btn-sm btn-outline-success"
+         href="/api/baseline-tests/{{ run_id }}/default-charts/export.xlsx" download>
+        <i class="bi bi-file-earmark-excel me-1"></i>Download Excel
+      </a>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-4">
+        <label class="form-label small fw-bold">Server (multi-select for UI; Excel always includes all)</label>
+        <select id="dc-server" class="form-select form-select-sm" multiple size="4"></select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Metric</label>
+        <select id="dc-metric" class="form-select form-select-sm"></select>
+      </div>
+      <div class="col-md-3 d-flex align-items-end">
+        <button id="dc-render" class="btn btn-primary btn-sm">
+          <i class="bi bi-play-fill me-1"></i>Render
+        </button>
+      </div>
+    </div>
+    <div class="small text-muted mt-2" id="dc-help">
+      <strong>Tip:</strong> hold <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> to multi-select servers.
+      Charts show mean-of-cycles. Stats below each server use raw samples pooled
+      across all cycles — same as the verdict logic.
+    </div>
+  </div>
+</div>
+
+<div id="dc-container"></div>
+
+<!-- Email modal -->
+<div class="modal fade" id="dc-email-modal" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">Email Default Charts (.xlsx)</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <label class="form-label small fw-bold">Recipient email</label>
+        <input type="email" id="dc-email-input" class="form-control"
+               placeholder="name@example.com">
+        <div class="small text-muted mt-2">
+          The Excel will contain one sheet per metric. Each sheet has one chart
+          per (server × load profile), with the system_base / system_test /
+          per-agent series, plus a pooled-sample stats table.
+        </div>
+        <div id="dc-email-status" class="mt-2 small"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" id="dc-email-send" class="btn btn-primary">Send</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /tab-defaults -->
 
 </div><!-- /tab-content -->
 
@@ -801,6 +884,189 @@ function aggregateCycles(rawSeries, mode) {
     out.push(merged);
   }
   return out;
+}
+
+// ===========================================================================
+// Default Charts tab
+// ===========================================================================
+let _dcManifest = null;
+
+document.addEventListener('DOMContentLoaded', () => {
+  const tabBtn = document.getElementById('tab-defaults-btn');
+  if (!tabBtn) return;
+  tabBtn.addEventListener('shown.bs.tab', () => {
+    if (!_dcManifest) loadDefaultChartsManifest();
+  });
+  document.getElementById('dc-render').addEventListener('click', renderDefaultCharts);
+  document.getElementById('dc-email-btn').addEventListener('click', () => {
+    document.getElementById('dc-email-status').textContent = '';
+    new bootstrap.Modal(document.getElementById('dc-email-modal')).show();
+  });
+  document.getElementById('dc-email-send').addEventListener('click', sendDefaultChartsEmail);
+});
+
+async function loadDefaultChartsManifest() {
+  try {
+    const m = await API.get('/api/baseline-tests/' + RUN_ID + '/default-charts/manifest');
+    _dcManifest = m;
+    const srv = document.getElementById('dc-server');
+    srv.innerHTML = m.servers.map(s =>
+      `<option value="${s.id}" selected>${escHtml(s.hostname)}</option>`).join('');
+    const met = document.getElementById('dc-metric');
+    met.innerHTML = m.metrics.map(x =>
+      `<option value="${x.key}">${escHtml(x.label)}</option>`).join('');
+    if (m.metrics.length) met.value = m.metrics[0].key;
+    const emailBtn = document.getElementById('dc-email-btn');
+    emailBtn.disabled = !m.mailx_available;
+    emailBtn.title = m.mailx_available
+      ? 'Email the .xlsx via local mailx'
+      : "'mail' (mailx) not installed on this orchestrator host — use Download instead";
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function renderDefaultCharts() {
+  if (!_dcManifest) return;
+  const container = document.getElementById('dc-container');
+  container.innerHTML = '<div class="text-muted small p-3">Loading...</div>';
+  const srvSel = document.getElementById('dc-server');
+  const serverIds = Array.from(srvSel.selectedOptions).map(o => parseInt(o.value, 10));
+  const metric = document.getElementById('dc-metric').value;
+  if (serverIds.length === 0) {
+    container.innerHTML = '<div class="alert alert-warning">Select at least one server.</div>';
+    return;
+  }
+  if (!metric) {
+    container.innerHTML = '<div class="alert alert-warning">Select a metric.</div>';
+    return;
+  }
+
+  const lps = _dcManifest.load_profiles;
+  const servers = _dcManifest.servers.filter(s => serverIds.includes(s.id));
+
+  // Fetch every (server x lp) chart in parallel, then render per-server blocks.
+  const fetches = [];
+  for (const s of servers) {
+    for (const lp of lps) {
+      fetches.push(API.get(
+        `/api/baseline-tests/${RUN_ID}/default-charts/data` +
+        `?server_id=${s.id}&load_profile_id=${lp.id}&metric=${encodeURIComponent(metric)}`
+      ).then(d => ({server: s, lp, data: d}))
+       .catch(e => ({server: s, lp, error: e.message})));
+    }
+  }
+  const results = await Promise.all(fetches);
+
+  container.innerHTML = '';
+  for (const s of servers) {
+    const block = document.createElement('div');
+    block.className = 'card shadow-sm mb-4';
+    block.innerHTML = `
+      <div class="card-header">
+        <h6 class="mb-0">${escHtml(s.hostname)}</h6>
+      </div>
+      <div class="card-body">
+        <div class="row g-3" id="dc-charts-${s.id}"></div>
+        <div class="mt-3" id="dc-table-${s.id}"></div>
+      </div>`;
+    container.appendChild(block);
+
+    const chartsRow = block.querySelector(`#dc-charts-${s.id}`);
+    const serverResults = results.filter(r => r.server.id === s.id);
+    const statsRows = [];
+
+    for (const r of serverResults) {
+      const col = document.createElement('div');
+      col.className = 'col-12 col-xl-6';
+      const plotId = `dc-plot-${s.id}-${r.lp.id}`;
+      col.innerHTML = `<div id="${plotId}" style="width:100%;height:340px;"></div>`;
+      chartsRow.appendChild(col);
+
+      if (r.error) {
+        col.innerHTML = `<div class="alert alert-danger small">${escHtml(r.error)}</div>`;
+        continue;
+      }
+      const traces = r.data.series.map(ser => ({
+        type: 'scatter', mode: 'lines',
+        name: ser.label, x: ser.x, y: ser.y,
+      }));
+      const allEmpty = traces.every(t => !t.y || t.y.length === 0);
+      if (allEmpty) {
+        col.innerHTML = `<div class="alert alert-secondary small">
+          No data for ${escHtml(r.server.hostname)} · ${escHtml(r.lp.name)}
+        </div>`;
+      } else {
+        Plotly.newPlot(plotId, traces, {
+          title: {text: `${r.server.hostname} · LP: ${r.lp.name}`, font: {size: 13}},
+          margin: {l: 50, r: 20, t: 40, b: 40},
+          xaxis: {title: 'Elapsed (s)'},
+          yaxis: {title: `${r.data.metric_label} (${r.data.metric_unit})`},
+          legend: {orientation: 'h', y: -0.2},
+        }, {displayModeBar: true, responsive: true});
+      }
+      // Collect stats rows for this server (one block per LP)
+      for (const ser of r.data.series) {
+        statsRows.push({
+          lp: r.lp.name,
+          series: ser.label,
+          ...(ser.stats || {}),
+        });
+      }
+    }
+
+    // Stats table
+    const t = block.querySelector(`#dc-table-${s.id}`);
+    if (statsRows.length === 0) {
+      t.innerHTML = '<div class="text-muted small">No stats.</div>';
+    } else {
+      const fmt = v => (v == null ? '-' : (typeof v === 'number' ? v.toFixed(2) : v));
+      t.innerHTML = `
+        <h6 class="mb-2">Pooled-sample stats (raw samples across all cycles)</h6>
+        <div class="table-responsive">
+        <table class="table table-sm table-bordered" style="font-size:.82rem">
+          <thead class="table-light"><tr>
+            <th>Load Profile</th><th>Series</th>
+            <th>Avg</th><th>P50</th><th>P75</th><th>P95</th>
+            <th>Max</th><th>Worst Cycle Max</th><th>Cycles</th><th>Samples</th>
+          </tr></thead>
+          <tbody>
+            ${statsRows.map(r => `<tr>
+              <td>${escHtml(r.lp)}</td>
+              <td>${escHtml(r.series)}</td>
+              <td>${fmt(r.avg)}</td>
+              <td>${fmt(r.p50)}</td>
+              <td>${fmt(r.p75)}</td>
+              <td>${fmt(r.p95)}</td>
+              <td>${fmt(r.max)}</td>
+              <td>${fmt(r.worst_cycle_max)}</td>
+              <td>${fmt(r.cycles)}</td>
+              <td>${fmt(r.n)}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table></div>`;
+    }
+  }
+}
+
+async function sendDefaultChartsEmail() {
+  const email = document.getElementById('dc-email-input').value.trim();
+  const status = document.getElementById('dc-email-status');
+  const btn = document.getElementById('dc-email-send');
+  if (!email || !email.includes('@')) {
+    status.innerHTML = '<span class="text-danger">Enter a valid email address.</span>';
+    return;
+  }
+  btn.disabled = true;
+  status.innerHTML = '<span class="text-muted">Building Excel and sending...</span>';
+  try {
+    const res = await API.post(
+      '/api/baseline-tests/' + RUN_ID + '/default-charts/email',
+      {email});
+    status.innerHTML = `<span class="text-success">Sent to ${escHtml(res.email)}.</span>`;
+  } catch (e) {
+    status.innerHTML = `<span class="text-danger">${escHtml(e.message)}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 </script>
 {% endblock %}
