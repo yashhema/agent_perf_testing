@@ -695,3 +695,27 @@
   errors; this is a diagnostic, not a gate. Confirms both that the
   installer actually deposited a working binary and that the
   version_cmd configured on the detection rule is valid.
+
+2026-05-07 — Default Charts Excel: split raw data + coverage diagnostic
+- setup/export_default_charts.py
+  Per metric, the workbook now produces TWO sheets:
+    "<MetricLabel>"      — chart + stats table per (server x LP).
+                           Charts reference the raw sheet via
+                           cross-sheet openpyxl Reference, so the chart
+                           sheet stays clean.
+    "raw_<metric_key>"   — raw mean-of-cycles per-second values, one
+                           data block per (server x LP). Time column +
+                           one column per series.
+  This addresses operator feedback that raw numeric data on the chart
+  sheet was visually noisy.
+
+  Cover sheet now includes a per-metric coverage matrix — one row per
+  server, one column per LP, value = pooled sample_count. Cells are
+  colored red (no data), amber (<30 samples), green (ok). Surfaces
+  immediately when 3 of 4 servers have empty stats (e.g. ROOT CAUSE for
+  the recent run where only one server appeared in the email).
+
+  Empty (server,LP) chart blocks now print an explicit "(no stats data
+  captured for this server x LP — check BaselineExecutionResult.stats_path
+  and SnapshotProfileData.stats_data on the compare snapshot)" instead
+  of silently rendering a blank space.

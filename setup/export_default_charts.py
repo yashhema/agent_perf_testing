@@ -79,23 +79,17 @@ def _safe_sheet_name(name: str) -> str:
     return out[:31] or "Sheet"
 
 
-def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any]) -> int:
-    """Lay out one (server x lp) chart block on `ws`.
+def _write_raw_block(ws, start_row: int, chart_data: Dict[str, Any]) -> Dict[str, int]:
+    """Write the raw data block for one (server x lp) onto a 'raw_<metric>' sheet.
 
-    Returns the next free row after the block (incl. spacing).
-
-    Block layout:
-        Row N      : title row
-        Row N+1    : series header (Time(s), then one column per series)
-        Row N+2..  : data rows
-        Stats table directly to the right of the chart, then chart embedded
-        below the data block.
+    Returns row coordinates the chart sheet needs to build a Reference back
+    to this block: {header_row, data_first, data_last, n_series, next_row}.
     """
     series = chart_data["series"]
-    metric_label = chart_data["metric_label"]
-    metric_unit = chart_data["metric_unit"]
     server_name = chart_data["server_name"]
     lp_name = chart_data["load_profile_name"]
+    metric_label = chart_data["metric_label"]
+    metric_unit = chart_data["metric_unit"]
 
     title = f"{server_name}  ·  LP: {lp_name}  ·  {metric_label}"
     ws.cell(row=start_row, column=1, value=title).font = BOLD
@@ -104,7 +98,6 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any]) -> int:
             value=f"Cycles: {len(cycles)}  CPU cores: {chart_data.get('cpu_count')}"
                   f"  Unit: {metric_unit or '-'}").font = Font(italic=True, color="555555")
 
-    # Build a unified time index — union of all xs across series, sorted.
     all_x: set = set()
     for s in series:
         all_x.update(int(x) for x in s.get("x") or [])
@@ -118,7 +111,6 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any]) -> int:
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
 
-    # Series x->y maps for fast lookup
     maps: List[Dict[int, float]] = []
     for s in series:
         m: Dict[int, float] = {}
@@ -136,36 +128,48 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any]) -> int:
                 ws.cell(row=row, column=i, value=v)
     data_last = data_first + max(len(times), 1) - 1
     if not times:
-        # Avoid an empty chart referencing data_first..data_first-1
         data_last = data_first
 
-    # Native Excel line chart
-    if times:
-        chart = LineChart()
-        chart.title = title
-        chart.y_axis.title = f"{metric_label} ({metric_unit})" if metric_unit else metric_label
-        chart.x_axis.title = "Elapsed (seconds)"
-        chart.height = 9
-        chart.width = 22
-        n_series = len(series)
-        data_ref = Reference(ws, min_col=2, max_col=1 + n_series,
-                             min_row=header_row, max_row=data_last)
-        cats_ref = Reference(ws, min_col=1, max_col=1,
-                             min_row=data_first, max_row=data_last)
-        chart.add_data(data_ref, titles_from_data=True)
-        chart.set_categories(cats_ref)
-        # Anchor chart to the right of the stats table
-        chart_anchor_col = get_column_letter(2 + n_series + 9)
-        ws.add_chart(chart, f"{chart_anchor_col}{start_row}")
+    return {
+        "header_row": header_row,
+        "data_first": data_first,
+        "data_last": data_last,
+        "n_series": len(series),
+        "has_data": bool(times),
+        "next_row": start_row + max(len(times) + 4, 6) + 2,
+    }
 
-    # Stats table — placed to the right of the data columns (col offset = n_series + 3)
-    n_series = len(series)
-    stats_col = n_series + 3
+
+def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
+                       raw_ws, raw_coords: Dict[str, int]) -> int:
+    """Place one chart + stats table on the metric sheet.
+
+    The chart references cells on `raw_ws` (separate sheet), so the chart
+    sheet stays clean — no inline raw data. Returns next free row.
+    """
+    series = chart_data["series"]
+    metric_label = chart_data["metric_label"]
+    metric_unit = chart_data["metric_unit"]
+    server_name = chart_data["server_name"]
+    lp_name = chart_data["load_profile_name"]
+    n_series = raw_coords["n_series"]
+
+    title = f"{server_name}  ·  LP: {lp_name}  ·  {metric_label}"
+    ws.cell(row=start_row, column=1, value=title).font = BOLD
+    cycles = chart_data.get("cycles") or []
+    raw_link = f"{raw_ws.title}!A{raw_coords['header_row']}"
+    ws.cell(row=start_row, column=6,
+            value=f"Cycles: {len(cycles)}  CPU cores: {chart_data.get('cpu_count')}"
+                  f"  Unit: {metric_unit or '-'}  Raw: {raw_link}"
+            ).font = Font(italic=True, color="555555")
+
+    # Stats table — left side
+    stats_col = 1
     stat_keys = ["avg", "p50", "p75", "p95", "max", "worst_cycle_max", "cycles", "n"]
-    stat_labels = ["Avg", "P50", "P75", "P95", "Max", "WorstCycMax", "Cycles", "Samples"]
-    ws.cell(row=header_row, column=stats_col, value="Series").font = HEADER_FONT
-    ws.cell(row=header_row, column=stats_col).fill = HEADER_FILL
-    for j, lbl in enumerate(stat_labels, start=1):
+    stat_labels = ["Series", "Avg", "P50", "P75", "P95", "Max",
+                   "WorstCycMax", "Cycles", "Samples"]
+    header_row = start_row + 2
+    for j, lbl in enumerate(stat_labels):
         c = ws.cell(row=header_row, column=stats_col + j, value=lbl)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
@@ -176,30 +180,91 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any]) -> int:
         for j, k in enumerate(stat_keys, start=1):
             ws.cell(row=r, column=stats_col + j, value=st.get(k))
 
-    # Compute next start row — leave room for the embedded chart (~18 rows)
-    block_height = max(len(times) + 4, 22)
-    return start_row + block_height + 2
+    # Embed chart referencing the raw sheet
+    if raw_coords["has_data"]:
+        chart = LineChart()
+        chart.title = title
+        chart.y_axis.title = f"{metric_label} ({metric_unit})" if metric_unit else metric_label
+        chart.x_axis.title = "Elapsed (seconds)"
+        chart.height = 9
+        chart.width = 22
+        data_ref = Reference(raw_ws, min_col=2, max_col=1 + n_series,
+                             min_row=raw_coords["header_row"],
+                             max_row=raw_coords["data_last"])
+        cats_ref = Reference(raw_ws, min_col=1, max_col=1,
+                             min_row=raw_coords["data_first"],
+                             max_row=raw_coords["data_last"])
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        anchor_col = get_column_letter(stats_col + len(stat_labels) + 2)
+        ws.add_chart(chart, f"{anchor_col}{start_row}")
+    else:
+        ws.cell(row=header_row + len(series) + 1, column=stats_col,
+                value="(no stats data captured for this server × LP — check "
+                      "BaselineExecutionResult.stats_path and "
+                      "SnapshotProfileData.stats_data on the compare snapshot)"
+                ).font = Font(italic=True, color="C00000")
+
+    return start_row + max(len(series) + 4, 22) + 2
 
 
-def _build_metric_sheet(wb: Workbook, metric: Dict[str, Any],
-                        charts: List[Dict[str, Any]]):
-    sheet_name = _safe_sheet_name(metric["label"])
-    ws = wb.create_sheet(sheet_name)
-    ws.column_dimensions["A"].width = 11
-    for col in range(2, 30):
-        ws.column_dimensions[get_column_letter(col)].width = 16
+def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
+                         charts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Create one '<MetricLabel>' chart sheet and one 'raw_<key>' raw-data sheet.
 
-    ws.cell(row=1, column=1, value=f"Default Charts — {metric['label']}").font = Font(bold=True, size=14)
-    ws.cell(row=2, column=1,
-            value="One chart per (server × load profile). Series = system base, "
-                  "system test, and one per agent. Chart shows mean-of-cycles "
-                  "(1s buckets); stats table is computed on raw samples pooled "
-                  "across cycles.").alignment = Alignment(wrap_text=True, vertical="top")
-    ws.row_dimensions[2].height = 36
+    Returns a coverage summary {server_name, lp_name, sample_count} per chart.
+    """
+    chart_sheet_name = _safe_sheet_name(metric["label"])
+    raw_sheet_name = _safe_sheet_name(f"raw_{metric['key']}")
 
-    row = 4
+    ws_chart = wb.create_sheet(chart_sheet_name)
+    ws_raw = wb.create_sheet(raw_sheet_name)
+
+    for ws in (ws_chart, ws_raw):
+        ws.column_dimensions["A"].width = 14
+        for col in range(2, 14):
+            ws.column_dimensions[get_column_letter(col)].width = 16
+
+    ws_chart.cell(row=1, column=1,
+                  value=f"Default Charts — {metric['label']}").font = Font(bold=True, size=14)
+    ws_chart.cell(row=2, column=1,
+                  value=f"One chart + stats table per (server × load profile). "
+                        f"Raw per-second values live on the '{raw_sheet_name}' "
+                        f"sheet."
+                  ).alignment = Alignment(wrap_text=True, vertical="top")
+    ws_chart.row_dimensions[2].height = 30
+
+    ws_raw.cell(row=1, column=1,
+                value=f"Raw mean-of-cycles per-second values — {metric['label']}"
+                ).font = Font(bold=True, size=14)
+    ws_raw.cell(row=2, column=1,
+                value="One block per (server × load profile). Time column "
+                      "is elapsed seconds since test start; series columns "
+                      "are mean-across-cycles values for that second."
+                ).alignment = Alignment(wrap_text=True, vertical="top")
+    ws_raw.row_dimensions[2].height = 30
+
+    coverage: List[Dict[str, Any]] = []
+    raw_row = 4
+    chart_row = 4
     for ch in charts:
-        row = _write_chart_block(ws, row, ch)
+        coords = _write_raw_block(ws_raw, raw_row, ch)
+        chart_row = _write_chart_block(ws_chart, chart_row, ch, ws_raw, coords)
+        raw_row = coords["next_row"]
+        # Sample-count coverage entry — sum across all series
+        total_samples = 0
+        for s in ch["series"]:
+            st = s.get("stats") or {}
+            total_samples += int(st.get("n") or 0)
+        coverage.append({
+            "server_name": ch["server_name"],
+            "lp_name": ch["load_profile_name"],
+            "sample_count": total_samples,
+            "has_data": coords["has_data"],
+        })
+    return {"coverage": coverage,
+            "chart_sheet": chart_sheet_name,
+            "raw_sheet": raw_sheet_name}
 
 
 def export_default_charts(session: Session, run_id: int, out_path: Path,
@@ -239,11 +304,11 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
     cover.column_dimensions["A"].width = 60
 
     sheets_written = 0
+    all_coverage: Dict[str, List[Dict[str, Any]]] = {}
     for metric_key in metrics_to_emit:
         metric = next((m for m in SYSTEM_METRICS if m["key"] == metric_key), None)
         if metric is None:
             continue
-        # Build all charts for this metric
         charts: List[Dict[str, Any]] = []
         non_empty = False
         for server in servers:
@@ -253,9 +318,58 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
                 if any((s.get("y") or []) for s in ch["series"]):
                     non_empty = True
         if not non_empty:
+            # Still record coverage so the Cover sheet shows the full grid
+            # was attempted — empty cells make the missing-data problem
+            # visible to the operator.
+            all_coverage[metric_key] = [
+                {"server_name": ch["server_name"],
+                 "lp_name": ch["load_profile_name"],
+                 "sample_count": 0, "has_data": False}
+                for ch in charts]
             continue
-        _build_metric_sheet(wb, metric, charts)
+        result = _build_metric_sheets(wb, metric, charts)
+        all_coverage[metric_key] = result["coverage"]
         sheets_written += 1
+
+    # Coverage diagnostic on the Cover sheet — one matrix per metric
+    # showing sample_count per (server × LP). Empty cells are obvious.
+    cover_row = 7
+    for metric_key, coverage in all_coverage.items():
+        metric = next((m for m in SYSTEM_METRICS if m["key"] == metric_key), {})
+        cover.cell(row=cover_row, column=1,
+                   value=f"Coverage — {metric.get('label', metric_key)}"
+                   ).font = Font(bold=True, size=12)
+        cover_row += 1
+        # Headers: server name in col A, one LP per column
+        cover.cell(row=cover_row, column=1, value="Server / LP").font = HEADER_FONT
+        cover.cell(row=cover_row, column=1).fill = HEADER_FILL
+        lp_cols: Dict[str, int] = {}
+        for i, lp in enumerate(lps, start=2):
+            lp_cols[lp.name] = i
+            c = cover.cell(row=cover_row, column=i, value=lp.name)
+            c.font = HEADER_FONT
+            c.fill = HEADER_FILL
+        cover_row += 1
+        # One row per server
+        server_rows: Dict[str, int] = {}
+        for srv in servers:
+            cover.cell(row=cover_row, column=1, value=srv.hostname).font = BOLD
+            server_rows[srv.hostname] = cover_row
+            cover_row += 1
+        # Fill in sample counts; mark empty cells red
+        for entry in coverage:
+            r = server_rows.get(entry["server_name"])
+            c = lp_cols.get(entry["lp_name"])
+            if not r or not c:
+                continue
+            cell = cover.cell(row=r, column=c, value=entry["sample_count"])
+            if not entry["has_data"]:
+                cell.fill = PatternFill("solid", fgColor="FFC7CE")  # red — no data
+            elif entry["sample_count"] < 30:
+                cell.fill = PatternFill("solid", fgColor="FFEB9C")  # amber — sparse
+            else:
+                cell.fill = PatternFill("solid", fgColor="C6EFCE")  # green — ok
+        cover_row += 2
 
     if sheets_written == 0:
         ws = wb.create_sheet("(no data)")
