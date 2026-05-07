@@ -685,3 +685,13 @@
   testing without immediately tearing it back down.
   Module docstring updated to "Three modes". Existing uninstall-only
   (was Mode 2) renumbered to Mode 3.
+
+2026-05-07 — verify_agent_installer.py: post-install version check
+- setup/verify_agent_installer.py
+  After post-install detection (modes 1 and 2), run every
+  AgentDetectionRule.version_cmd whose os_regex matches the server OS
+  and that has a non-empty version_cmd. Read-only — prints exit code,
+  stdout, stderr. Does not fail the run if version_cmd is missing or
+  errors; this is a diagnostic, not a gate. Confirms both that the
+  installer actually deposited a working binary and that the
+  version_cmd configured on the detection rule is valid.

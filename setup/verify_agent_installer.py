@@ -472,6 +472,59 @@ def _run_detection_rules(session, executor, server, agent):
     return (present, "; ".join(evidence_parts))
 
 
+def _run_version_check(session, executor, server, agent):
+    """Run AgentDetectionRuleORM.version_cmd for every rule whose os_regex
+    matches the server OS and that has a non-empty version_cmd.
+
+    Prints each command's exit, stdout, stderr. Read-only: no failure
+    raised — operators just want to see the version string the installer
+    actually produced. Returns the number of commands run.
+    """
+    from orchestrator.models.orm import AgentDetectionRuleORM
+
+    os_str = detection_os_str(server)
+    rules = (
+        session.query(AgentDetectionRuleORM)
+        .filter(AgentDetectionRuleORM.agent_id == agent.id)
+        .all()
+    )
+    runnable = []
+    for r in rules:
+        try:
+            if re.search(r.os_regex, os_str, re.IGNORECASE) and r.version_cmd:
+                runnable.append(r)
+        except re.error:
+            continue
+
+    if not runnable:
+        _info(
+            "No detection rule with a version_cmd matched this server's OS "
+            f"({os_str!r}) for agent '{agent.name}'. Skipping version check. "
+            "Set version_cmd on the matching AgentDetectionRule to enable."
+        )
+        return 0
+
+    for r in runnable:
+        _emit(f"  rule #{r.id}  version_cmd: {r.version_cmd}")
+        try:
+            res = executor.execute(r.version_cmd, timeout_sec=30)
+            _emit(f"    exit={res.exit_code}")
+            for line in (res.stdout or "").splitlines():
+                _emit(f"    [stdout] {line}")
+            for line in (res.stderr or "").splitlines():
+                _emit(f"    [stderr] {line}")
+            if res.exit_code == 0 and (res.stdout or "").strip():
+                _ok("Version captured.")
+            elif res.exit_code != 0:
+                _warn(f"version_cmd exited non-zero ({res.exit_code}).")
+            else:
+                _warn("version_cmd produced no stdout.")
+        except Exception as e:
+            _warn(f"version_cmd raised: {e}")
+
+    return len(runnable)
+
+
 def _run_status_command(executor, installer):
     """Run installer.status_command. Return (success_bool, stdout+stderr)."""
     try:
@@ -810,6 +863,10 @@ def main():
             session, executor, server, agent, installer,
             expect_clean=False, label="post-install",
         )
+
+        # -------- (g.5) version check (read-only) --------
+        _section("Version check - post-install")
+        _run_version_check(session, executor, server, agent)
 
         # -------- (h,i) uninstall and re-detect --------
         if install_only:
