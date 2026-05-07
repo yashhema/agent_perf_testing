@@ -223,7 +223,23 @@ def main() -> int:
     cfg = load_config(args.config)
     db_url = args.db_url or cfg.database.url
     cred_path = args.credentials or cfg.credentials_path
+    cred_path_obj = Path(cred_path).resolve()
+    print(f"# config:       {Path(args.config).resolve()}")
+    print(f"# db url:       {db_url}")
+    print(f"# credentials:  {cred_path_obj} (exists={cred_path_obj.exists()})")
     creds_store = CredentialsStore(cred_path)
+    raw = creds_store.raw_data
+    servers_section = raw.get("servers", {})
+    by_id = sorted(servers_section.get("by_server_id", {}).keys())
+    by_os = sorted(servers_section.get("by_os_type", {}).keys())
+    print(f"# creds loaded: top-level keys={sorted(raw.keys())}; "
+          f"servers.by_server_id keys={by_id}; "
+          f"servers.by_os_type keys={by_os}")
+    if not by_id and not by_os:
+        print("# [warn] credentials.json has no servers.by_server_id or "
+              "servers.by_os_type entries — every probe will fail with "
+              "no_credentials. Use --credentials /path/to/credentials.json "
+              "to point at a populated file.")
 
     engine = create_engine(db_url)
     with Session(engine) as session:

@@ -654,3 +654,14 @@
   available keys in credentials.json so the user can fix the file.
   Added --debug flag to print the resolution trace for every failed
   probe.
+
+2026-05-07 — fetch_agent_versions.py: surface the credentials file path
+- setup/fetch_agent_versions.py
+  CredentialsStore silently treats a missing file as empty data, so a
+  wrong --config path or a credentials.json with no servers section
+  used to look like every host had no credentials. Script now prints
+  the resolved config path, db url, credentials path (and whether the
+  file exists), and the top-level keys + servers.by_server_id /
+  servers.by_os_type keys actually present. Warns when the servers
+  section is empty so the user knows immediately to point at the
+  right file via --credentials.
