@@ -635,3 +635,9 @@
   and as a precursor to the per-cycle agent_versions feature still to be
   designed (JSON map column on BaselineExecutionResultORM, captured at
   end of cycle before revert).
+
+2026-05-07 — fetch_agent_versions.py: target-only filter
+- setup/fetch_agent_versions.py
+  Server picker now filters ServerORM.role == ServerRole.target so
+  load generators do not appear in the prompt. Agents are never
+  installed on loadgens, so listing them was just noise.

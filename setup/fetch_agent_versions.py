@@ -39,6 +39,7 @@ from orchestrator.config.settings import load_config                 # noqa: E40
 from orchestrator.infra.remote_executor import create_executor       # noqa: E402
 from orchestrator.models import orm as M                             # noqa: E402,F401
 from orchestrator.models.database import Base                        # noqa: E402,F401
+from orchestrator.models.enums import ServerRole                     # noqa: E402
 from orchestrator.models.orm import (                                # noqa: E402
     AgentDetectionRuleORM,
     AgentORM,
@@ -173,7 +174,9 @@ def main() -> int:
 
     engine = create_engine(db_url)
     with Session(engine) as session:
+        # Only target servers — agents aren't installed on load generators.
         all_servers = (session.query(ServerORM)
+                       .filter(ServerORM.role == ServerRole.target)
                        .order_by(ServerORM.hostname).all())
         all_agents = (session.query(AgentORM)
                       .order_by(AgentORM.name).all())
