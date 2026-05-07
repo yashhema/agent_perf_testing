@@ -5,7 +5,7 @@ Sibling of verify_package_group.py. Lets an admin dry-run the exact
 sequence the Phase A worker would run, against a real target, so broken
 command lists are caught BEFORE a Grouped Test is submitted.
 
-Two modes:
+Three modes:
 
   MODE 1 -- full round-trip:
     1. Pick server     -- only servers with role=target are shown
@@ -27,7 +27,13 @@ Two modes:
          h) uninstall_command       -- if installer defines one
          i) post-uninstall detection -- expect CLEAN
 
-  MODE 2 -- uninstall only (target must already have the agent installed):
+  MODE 2 -- install only (no uninstall at the end):
+    Same as MODE 1 stages a-g, then stops. The agent is left installed
+    on the target. Useful when you want a target prepared with a known
+    agent build for downstream manual testing without immediately tearing
+    it back down.
+
+  MODE 3 -- uninstall only (target must already have the agent installed):
     1. Pick server
     2. Pick agent
     3. Auto-resolve installer (must define uninstall_command)
@@ -624,9 +630,11 @@ def main():
         # -------- Mode --------
         _section("Step 0 - Mode")
         _emit("  1. Full round-trip  (install -> verify -> uninstall -> verify clean)")
-        _emit("  2. Uninstall only   (assumes agent is already installed on target)")
-        mode = _ask_int("  Select (1-2): ", 1, 2)
-        uninstall_only = (mode == 2)
+        _emit("  2. Install only     (install -> verify; agent left installed)")
+        _emit("  3. Uninstall only   (assumes agent is already installed on target)")
+        mode = _ask_int("  Select (1-3): ", 1, 3)
+        install_only = (mode == 2)
+        uninstall_only = (mode == 3)
 
         server = choose_server(session)
         agent = choose_agent(session)
@@ -804,6 +812,16 @@ def main():
         )
 
         # -------- (h,i) uninstall and re-detect --------
+        if install_only:
+            _info(
+                "Install-only mode: skipping uninstall stage. Agent remains "
+                "installed on this target."
+            )
+            _section("RESULT")
+            _ok("Install verified. Agent detected on target (left installed).")
+            _info(f"Transcript: {run_root / 'transcript.log'}")
+            return 0
+
         if installer.uninstall_command:
             run_step(
                 "uninstall_command", run_root / "07_uninstall",

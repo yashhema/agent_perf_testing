@@ -674,3 +674,14 @@
   file as empty data. Match the convention used by cleanup_targets.py
   and retake_snapshots.py: anchor to REPO/orchestrator/config/credentials.json
   via SCRIPT_DIR. --credentials still overrides.
+
+2026-05-07 — verify_agent_installer.py: install-only mode
+- setup/verify_agent_installer.py
+  Added Mode 2 "Install only" between the existing full round-trip
+  (now Mode 1) and uninstall-only (now Mode 3). Mode 2 runs every
+  stage from pre-check detection through post-install detection, then
+  stops; the agent is left installed on the target. Useful when you
+  want a target prepared with a known agent build for downstream manual
+  testing without immediately tearing it back down.
+  Module docstring updated to "Three modes". Existing uninstall-only
+  (was Mode 2) renumbered to Mode 3.
