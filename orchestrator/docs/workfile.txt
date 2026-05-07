@@ -641,3 +641,16 @@
   Server picker now filters ServerORM.role == ServerRole.target so
   load generators do not appear in the prompt. Agents are never
   installed on loadgens, so listing them was just noise.
+
+2026-05-07 — fetch_agent_versions.py: better failure diagnostics
+- setup/fetch_agent_versions.py
+  Old code lumped three different failures into status
+  "no_detection_rule": (1) no rule for the agent, (2) rule exists but
+  os_regex did not match the server, (3) rule matched but version_cmd
+  is null. Split into no_rule_for_agent / no_rule_for_os / no_version_cmd.
+  Result rows now also include os_vendor_family, os_candidates,
+  rules_considered (rule_id, os_regex, matched, has_version_cmd).
+  no_credentials now reports the keys the lookup tried plus the
+  available keys in credentials.json so the user can fix the file.
+  Added --debug flag to print the resolution trace for every failed
+  probe.

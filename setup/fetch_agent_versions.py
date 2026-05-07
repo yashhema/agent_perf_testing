@@ -93,23 +93,62 @@ def _prompt_pick(items: List[Any], label_fn, prompt: str) -> List[int]:
 # Version probing
 # ---------------------------------------------------------------------------
 def _resolve_version_cmd(server: ServerORM, agent: AgentORM,
-                         rules: List[AgentDetectionRuleORM]) -> Optional[str]:
-    """Pick the AgentDetectionRule.version_cmd that fits this server's OS."""
-    if not rules:
-        return None
+                         rules: List[AgentDetectionRuleORM]) -> Dict[str, Any]:
+    """Pick the AgentDetectionRule.version_cmd that fits this server's OS.
+
+    Returns a diagnostic dict:
+      {version_cmd, status, os_candidates, rules_considered, matched_rule_id}
+    where status is one of:
+      ok                 — matched a rule with a non-empty version_cmd
+      no_version_cmd     — rule matched but version_cmd is null/empty
+      no_rule_for_os     — agent has rule(s), none match this server's OS
+      no_rule_for_agent  — no AgentDetectionRule for this agent_id at all
+    """
     fam = server.os_family.value if server.os_family else ""
     vendor = (server.os_vendor_family or "").lower()
     candidates = [c for c in (fam, vendor, f"{vendor} {fam}".strip()) if c]
-    for rule in rules:
-        if rule.agent_id != agent.id:
-            continue
+
+    agent_rules = [r for r in rules if r.agent_id == agent.id]
+    if not agent_rules:
+        return {"version_cmd": None, "status": "no_rule_for_agent",
+                "os_candidates": candidates, "rules_considered": [],
+                "matched_rule_id": None}
+
+    rules_considered = []
+    matched_rule = None
+    for rule in agent_rules:
         try:
             rx = re.compile(rule.os_regex, re.IGNORECASE)
-        except re.error:
-            continue
-        if any(rx.search(c) for c in candidates):
-            return rule.version_cmd
-    return None
+            ok = any(rx.search(c) for c in candidates)
+            err = None
+        except re.error as e:
+            ok, err = False, str(e)
+        rules_considered.append({
+            "rule_id": rule.id,
+            "os_regex": rule.os_regex,
+            "matched": ok,
+            "regex_error": err,
+            "has_version_cmd": bool(rule.version_cmd),
+        })
+        if ok and matched_rule is None:
+            matched_rule = rule
+
+    if matched_rule is None:
+        return {"version_cmd": None, "status": "no_rule_for_os",
+                "os_candidates": candidates,
+                "rules_considered": rules_considered,
+                "matched_rule_id": None}
+
+    if not matched_rule.version_cmd:
+        return {"version_cmd": None, "status": "no_version_cmd",
+                "os_candidates": candidates,
+                "rules_considered": rules_considered,
+                "matched_rule_id": matched_rule.id}
+
+    return {"version_cmd": matched_rule.version_cmd, "status": "ok",
+            "os_candidates": candidates,
+            "rules_considered": rules_considered,
+            "matched_rule_id": matched_rule.id}
 
 
 def _probe_one(server: ServerORM, agent: AgentORM, version_cmd: str,
@@ -117,8 +156,20 @@ def _probe_one(server: ServerORM, agent: AgentORM, version_cmd: str,
     os_family = server.os_family.value if server.os_family else "linux"
     cred = creds_store.get_server_credential(server.id, os_family)
     if not cred:
-        return {"status": "no_credentials", "stdout": "", "stderr": "",
-                "exit_code": None}
+        # Surface the lookup keys that were tried so the user can fix
+        # credentials.json without guessing.
+        servers_section = creds_store.raw_data.get("servers", {})
+        by_id_keys = sorted(servers_section.get("by_server_id", {}).keys())
+        by_os_keys = sorted(servers_section.get("by_os_type", {}).keys())
+        return {
+            "status": "no_credentials",
+            "stdout": "",
+            "stderr": (f"tried by_server_id[{server.id}] and "
+                       f"by_os_type[{os_family}]; "
+                       f"available by_server_id={by_id_keys}, "
+                       f"by_os_type={by_os_keys}"),
+            "exit_code": None,
+        }
     try:
         executor = create_executor(
             os_family=os_family,
@@ -165,6 +216,8 @@ def main() -> int:
                    help="write results JSON to this path")
     p.add_argument("--csv", dest="csv_out", default=None,
                    help="write results CSV to this path")
+    p.add_argument("--debug", action="store_true",
+                   help="print os candidates / rules considered for each probe")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -226,18 +279,24 @@ def main() -> int:
         print(f"\nProbing {len(servers)} server(s) x {len(agents)} agent(s)...\n")
         for srv in servers:
             for ag in agents:
-                vcmd = _resolve_version_cmd(srv, ag, all_rules)
+                resolved = _resolve_version_cmd(srv, ag, all_rules)
+                vcmd = resolved["version_cmd"]
                 row: Dict[str, Any] = {
                     "server_id": srv.id,
                     "hostname": srv.hostname,
                     "ip": srv.ip_address,
                     "os_family": srv.os_family.value if srv.os_family else None,
+                    "os_vendor_family": srv.os_vendor_family,
                     "agent_id": ag.id,
                     "agent_name": ag.name,
                     "version_cmd": vcmd,
+                    "matched_rule_id": resolved.get("matched_rule_id"),
+                    "os_candidates": resolved.get("os_candidates"),
+                    "rules_considered": resolved.get("rules_considered"),
                 }
                 if not vcmd:
-                    row.update({"status": "no_detection_rule",
+                    # resolver already classified the failure
+                    row.update({"status": resolved["status"],
                                 "stdout": "", "stderr": "",
                                 "exit_code": None})
                 else:
@@ -246,6 +305,16 @@ def main() -> int:
                 print(f"  {srv.hostname:<25} {ag.name:<20} "
                       f"-> {row['status']:<18} "
                       f"{(row.get('stdout') or row.get('stderr') or '').splitlines()[0:1]}")
+                if args.debug and row["status"] in {
+                        "no_rule_for_agent", "no_rule_for_os",
+                        "no_version_cmd", "no_credentials"}:
+                    print(f"      os_candidates={resolved.get('os_candidates')}")
+                    for rc in resolved.get("rules_considered", []):
+                        print(f"      rule#{rc['rule_id']} os_regex={rc['os_regex']!r} "
+                              f"matched={rc['matched']} has_version_cmd={rc['has_version_cmd']}"
+                              + (f" regex_error={rc['regex_error']}" if rc.get('regex_error') else ""))
+                    if row["status"] == "no_credentials":
+                        print(f"      stderr: {row['stderr']}")
 
     # Print summary table
     print("\n" + "=" * 100)
