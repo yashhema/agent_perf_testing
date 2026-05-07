@@ -611,3 +611,27 @@
   Reason: operators wanted a fixed "show me everything that matters"
   view without picking series by hand, plus a one-click emailable
   Excel for sharing with stakeholders.
+
+2026-05-07 — Default Charts: HH:MM:SS x-axis + interactive version probe
+- orchestrator/src/orchestrator/templates/baseline_tests/results.html
+  Default Charts tab Plotly call now multiplies elapsed_sec by 1000 and
+  uses xaxis {type: date, tickformat: %H:%M:%S} so a 50-minute test
+  renders as 00:50:00 instead of "3000". Matches the existing
+  Performance Charts tab convention. Stats table and Excel data block
+  unchanged (raw seconds, fine for tabular display).
+
+- setup/fetch_agent_versions.py (new)
+  Standalone interactive script. Lists all servers + agents from the DB,
+  user picks subsets (e.g. "1,3" or "all"); for each (server x agent)
+  resolves the matching AgentDetectionRuleORM by os_regex, reads
+  version_cmd, looks up credentials via CredentialsStore (by_server_id
+  -> by_os_type cascade), and runs the command via
+  infra.remote_executor.create_executor (SSHExecutor for Linux,
+  WinRMExecutor for Windows — same factory the live runner uses).
+  Status: ok | empty | command_failed | no_detection_rule |
+  no_credentials | connect_error | exec_error. Non-interactive mode:
+  --servers 7,8 --agents 3,5. Optional --json / --csv output.
+  No DB writes. Useful for ad-hoc audits ("what is actually installed?")
+  and as a precursor to the per-cycle agent_versions feature still to be
+  designed (JSON map column on BaselineExecutionResultORM, captured at
+  end of cycle before revert).

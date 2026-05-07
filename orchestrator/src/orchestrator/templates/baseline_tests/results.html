@@ -985,9 +985,15 @@ async function renderDefaultCharts() {
         col.innerHTML = `<div class="alert alert-danger small">${escHtml(r.error)}</div>`;
         continue;
       }
+      // X axis renders as HH:MM:SS time-from-start. Plotly date-axis needs
+      // values in milliseconds, so multiply elapsed_sec by 1000 and let
+      // tickformat '%H:%M:%S' format them. Epoch base (1970-01-01) is
+      // hidden by the format string.
       const traces = r.data.series.map(ser => ({
         type: 'scatter', mode: 'lines',
-        name: ser.label, x: ser.x, y: ser.y,
+        name: ser.label,
+        x: (ser.x || []).map(v => v * 1000),
+        y: ser.y,
       }));
       const allEmpty = traces.every(t => !t.y || t.y.length === 0);
       if (allEmpty) {
@@ -998,7 +1004,12 @@ async function renderDefaultCharts() {
         Plotly.newPlot(plotId, traces, {
           title: {text: `${r.server.hostname} · LP: ${r.lp.name}`, font: {size: 13}},
           margin: {l: 50, r: 20, t: 40, b: 40},
-          xaxis: {title: 'Elapsed (s)'},
+          xaxis: {
+            title: 'Elapsed (HH:MM:SS from start)',
+            type: 'date',
+            tickformat: '%H:%M:%S',
+            hoverformat: '%H:%M:%S',
+          },
           yaxis: {title: `${r.data.metric_label} (${r.data.metric_unit})`},
           legend: {orientation: 'h', y: -0.2},
         }, {displayModeBar: true, responsive: true});
