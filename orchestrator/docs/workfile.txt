@@ -665,3 +665,12 @@
   servers.by_os_type keys actually present. Warns when the servers
   section is empty so the user knows immediately to point at the
   right file via --credentials.
+
+2026-05-07 — fetch_agent_versions.py: hardcode credentials.json path
+- setup/fetch_agent_versions.py
+  cfg.credentials_path from orchestrator.yaml is often a relative path
+  and resolves against CWD. Running the script from setup/ made it
+  point at the wrong dir; CredentialsStore silently treated the missing
+  file as empty data. Match the convention used by cleanup_targets.py
+  and retake_snapshots.py: anchor to REPO/orchestrator/config/credentials.json
+  via SCRIPT_DIR. --credentials still overrides.

@@ -222,7 +222,12 @@ def main() -> int:
 
     cfg = load_config(args.config)
     db_url = args.db_url or cfg.database.url
-    cred_path = args.credentials or cfg.credentials_path
+    # Match cleanup_targets.py / retake_snapshots.py: anchor credentials.json
+    # to REPO/orchestrator/config so the script works regardless of CWD.
+    # cfg.credentials_path from the YAML is often relative and resolves
+    # against the wrong directory when run from setup/.
+    default_cred = REPO / "orchestrator" / "config" / "credentials.json"
+    cred_path = args.credentials or str(default_cred)
     cred_path_obj = Path(cred_path).resolve()
     print(f"# config:       {Path(args.config).resolve()}")
     print(f"# db url:       {db_url}")
