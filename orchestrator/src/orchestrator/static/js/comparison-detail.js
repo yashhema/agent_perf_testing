@@ -148,23 +148,47 @@ function renderComparisonDetailHtml(data, summaryText) {
 
   // Rule Evaluations
   if (data.rule_evaluations && data.rule_evaluations.length > 0) {
-    html += '<h6 class="mt-3 mb-2"><i class="bi bi-list-check me-1"></i>Rule Evaluations</h6>';
-    html += '<table class="table table-sm"><thead><tr><th></th><th>Rule</th><th>Category</th><th>Actual</th><th>Threshold</th><th>Severity</th></tr></thead><tbody>';
+    const passed = data.rule_evaluations.filter(e => e.passed).length;
+    const failed = data.rule_evaluations.length - passed;
+    html += `<h6 class="mt-3 mb-2 d-flex align-items-center">
+      <i class="bi bi-list-check me-1"></i>Rule Evaluations
+      <span class="badge bg-success ms-2">${passed} passed</span>
+      ${failed > 0 ? `<span class="badge bg-danger ms-1">${failed} failed</span>` : ''}
+      <a href="/admin/rules-reference" target="_blank"
+         class="ms-auto small text-decoration-none"
+         title="View the catalog of every rule and its default thresholds">
+        <i class="bi bi-info-circle me-1"></i>Rules Reference
+      </a>
+    </h6>`;
+    html += `<div class="table-responsive">
+      <table class="table table-sm">
+        <thead><tr>
+          <th></th><th>Rule</th><th>Template</th><th>Category</th>
+          <th>Actual</th><th>Threshold</th><th>Severity</th>
+        </tr></thead><tbody>`;
     data.rule_evaluations.forEach(e => {
       const icon = e.passed
         ? '<i class="bi bi-check-circle-fill text-success"></i>'
         : '<i class="bi bi-x-circle-fill text-danger"></i>';
       const sevClass = e.severity === 'critical' ? 'danger' : e.severity === 'warning' ? 'warning' : 'info';
+      const tk = e.template_key || '';
+      const refLink = tk
+        ? `<a href="/admin/rules-reference#${escHtml(tk)}" target="_blank"
+              class="ms-1 small text-decoration-none"
+              title="Open ${escHtml(tk)} in Rules Reference">
+              <i class="bi bi-info-circle"></i></a>`
+        : '';
       html += `<tr class="${!e.passed ? 'table-' + (e.severity === 'critical' ? 'danger' : 'warning') : ''}">
         <td>${icon}</td>
-        <td>${escHtml(e.rule_name)}</td>
+        <td>${escHtml(e.rule_name)}${refLink}</td>
+        <td><code class="small">${escHtml(tk)}</code></td>
         <td class="small">${escHtml(e.category)}</td>
         <td>${e.actual_value}${escHtml(e.unit)}</td>
         <td>${e.threshold}${escHtml(e.unit)}</td>
         <td><span class="badge bg-${sevClass}">${e.severity}</span></td>
       </tr>`;
     });
-    html += '</tbody></table>';
+    html += '</tbody></table></div>';
   }
 
   // Fallback: raw JSON for anything else

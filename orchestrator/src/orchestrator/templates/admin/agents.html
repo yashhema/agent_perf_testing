@@ -50,6 +50,87 @@
   </div>
 </div>
 
+<!-- Analysis Rules panel -->
+<div class="card shadow-sm mb-4" id="analysis-panel" style="display:none;">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <h6 class="mb-0" id="analysis-panel-title">Analysis Rules</h6>
+    <div class="d-flex gap-2">
+      <select id="preset-select" class="form-select form-select-sm" style="width:auto">
+        <option value="">Apply preset…</option>
+        <option value="standard">Standard</option>
+        <option value="strict">Strict</option>
+        <option value="lenient">Lenient</option>
+      </select>
+      <button class="btn btn-sm btn-outline-primary" onclick="applyPreset()">Apply</button>
+      <button class="btn btn-sm btn-primary" onclick="showAddAnalysisRule()"><i class="bi bi-plus me-1"></i>Add Rule</button>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="alert alert-light py-2 mb-3" style="font-size:.8rem">
+      <i class="bi bi-info-circle me-1"></i>
+      Analysis rules define the pass/warn/fail thresholds the verdict engine
+      applies when this agent is part of a comparison test. Editing here
+      changes thresholds for <strong>this agent only</strong>; tests using
+      other agents are unaffected. See the
+      <a href="/admin/rules-reference">Rules Reference</a> for the full
+      catalog of templates and what each one measures.
+      <span class="text-muted">Applying a preset replaces all rules for this agent.</span>
+    </div>
+    <div id="analysis-rules-list"></div>
+  </div>
+</div>
+
+<!-- Analysis Rule add/edit modal -->
+<div class="modal fade" id="analysis-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="analysis-modal-title">Add Analysis Rule</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="analysis-rule-id">
+        <div class="mb-3">
+          <label class="form-label small fw-bold">Template</label>
+          <select id="ar-template" class="form-select"></select>
+          <div class="form-text small" id="ar-template-help">
+            Pick the rule template. The default threshold from the
+            <em>standard</em> preset prefills automatically.
+          </div>
+          <div class="small text-muted mt-1" id="ar-template-meta"></div>
+        </div>
+        <div class="row g-3">
+          <div class="col-md-4">
+            <label class="form-label small fw-bold">Threshold</label>
+            <input type="number" step="any" id="ar-threshold" class="form-control">
+            <div class="form-text small">Operator: <code id="ar-operator-label">-</code> · Unit: <code id="ar-unit-label">-</code></div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold">Threshold (upper)</label>
+            <input type="number" step="any" id="ar-threshold-upper" class="form-control" placeholder="optional">
+            <div class="form-text small">Used by range checks; leave blank for single-bound rules.</div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold">Severity</label>
+            <select id="ar-severity" class="form-select">
+              <option value="critical">Critical (failing trips FAILED)</option>
+              <option value="warning" selected>Warning (failing trips WARNING)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-check mt-3">
+          <input class="form-check-input" type="checkbox" id="ar-active" checked>
+          <label class="form-check-label" for="ar-active">Active (rule is evaluated)</label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" id="analysis-modal-save" onclick="saveAnalysisRule()">Add Rule</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 
 <!-- Create/Edit Agent Modal -->
 <div class="modal fade" id="agent-modal" tabindex="-1">
@@ -294,6 +375,7 @@ async function deleteAgent(id) {
     if (selectedAgentId === id) {
       selectedAgentId = null;
       document.getElementById('detection-panel').style.display = 'none';
+      document.getElementById('analysis-panel').style.display = 'none';
     }
     await loadAgents();
   } catch (e) { showToast(e.message, 'danger'); }
@@ -302,8 +384,10 @@ async function deleteAgent(id) {
 async function selectAgent(id) {
   selectedAgentId = id;
   document.getElementById('detection-panel').style.display = '';
+  document.getElementById('analysis-panel').style.display = '';
   await loadAgents();
   await loadDetectionRules();
+  await loadAnalysisRules();
 }
 
 // --- Detection Rules ---
@@ -413,6 +497,235 @@ async function deleteDetectionRule(ruleId) {
     showToast('Detection rule deleted');
     await loadDetectionRules();
     await loadAgents();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+// ===========================================================================
+// Analysis Rules (per-agent thresholds for the verdict engine)
+// ===========================================================================
+let _analysisTemplates = [];
+let _analysisPresets = [];
+let _editingAnalysisRuleId = null;
+
+async function ensureRuleCatalog() {
+  if (_analysisTemplates.length && _analysisPresets.length) return;
+  const [t, p] = await Promise.all([
+    API.get('/api/admin/rule-templates'),
+    API.get('/api/admin/rule-presets'),
+  ]);
+  _analysisTemplates = t || [];
+  _analysisPresets = p || [];
+}
+
+function _templateByKey(key) {
+  return _analysisTemplates.find(t => t.key === key);
+}
+
+async function loadAnalysisRules() {
+  if (!selectedAgentId) return;
+  try {
+    await ensureRuleCatalog();
+    const agent = await API.get('/api/admin/agents/' + selectedAgentId);
+    document.getElementById('analysis-panel-title').textContent =
+      'Analysis Rules for ' + agent.name;
+    const rules = await API.get('/api/admin/agents/' + selectedAgentId + '/rules');
+    const c = document.getElementById('analysis-rules-list');
+    if (!rules.length) {
+      c.innerHTML = `<div class="text-muted py-2">
+        No analysis rules. Click <em>Apply preset</em> to seed standard
+        thresholds, or <em>Add Rule</em> to create one from a template.
+        Without rules this agent will not contribute pass/fail signals
+        to the verdict engine.</div>`;
+      return;
+    }
+    c.innerHTML = `
+      <div class="table-responsive">
+      <table class="table table-sm table-hover mb-0" style="font-size:.88rem">
+        <thead class="table-light"><tr>
+          <th>Template</th><th>Metric · stat</th><th>Threshold</th>
+          <th>Severity</th><th>Active</th><th>Created</th><th>Actions</th>
+        </tr></thead>
+        <tbody>
+          ${rules.map(r => {
+            const t = _templateByKey(r.rule_template_key) || {};
+            const opSym = t.operator === 'lt' ? '&lt;' :
+                          t.operator === 'gt' ? '&gt;' :
+                          t.operator === 'lte' ? '&le;' :
+                          t.operator === 'gte' ? '&ge;' : (t.operator || '');
+            const sevBadge = r.severity === 'critical'
+              ? '<span class="badge bg-danger">critical</span>'
+              : '<span class="badge bg-warning text-dark">warning</span>';
+            return `<tr>
+              <td>
+                <div class="fw-bold">${escHtml(t.name || r.rule_template_key)}</div>
+                <code class="text-muted small">${escHtml(r.rule_template_key)}</code>
+                <a href="/admin/rules-reference#${escHtml(r.rule_template_key)}"
+                   target="_blank" class="ms-1 small" title="Open in Rules Reference">
+                   <i class="bi bi-info-circle"></i></a>
+              </td>
+              <td class="small">
+                <code>${escHtml(t.metric || '-')}</code> · ${escHtml(t.statistic || '-')}
+              </td>
+              <td>${opSym} <strong>${escHtml(String(r.threshold_value))}</strong>
+                  <span class="text-muted small">${escHtml(t.unit || '')}</span>
+                  ${r.threshold_upper != null
+                    ? `<br><small class="text-muted">upper: ${escHtml(String(r.threshold_upper))}</small>`
+                    : ''}</td>
+              <td>${sevBadge}</td>
+              <td>${r.is_active
+                  ? '<span class="badge bg-success">active</span>'
+                  : '<span class="badge bg-secondary">disabled</span>'}</td>
+              <td class="small text-muted">${fmtDate(r.created_at)}</td>
+              <td>
+                <div class="btn-group btn-group-sm">
+                  <button class="btn btn-outline-secondary"
+                          onclick='editAnalysisRule(${JSON.stringify(r)})'
+                          title="Edit"><i class="bi bi-pencil"></i></button>
+                  <button class="btn btn-outline-${r.is_active ? 'warning' : 'success'}"
+                          onclick="toggleAnalysisRuleActive(${r.id}, ${!r.is_active})"
+                          title="${r.is_active ? 'Disable' : 'Enable'}">
+                    <i class="bi bi-${r.is_active ? 'pause' : 'play'}"></i></button>
+                  <button class="btn btn-outline-danger"
+                          onclick="deleteAnalysisRule(${r.id})"
+                          title="Delete"><i class="bi bi-trash"></i></button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table></div>`;
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+function _populateTemplateSelect() {
+  const sel = document.getElementById('ar-template');
+  sel.innerHTML = _analysisTemplates
+    .slice()
+    .sort((a, b) => (a.category + a.name).localeCompare(b.category + b.name))
+    .map(t => `<option value="${escHtml(t.key)}">[${escHtml(t.category)}] ${escHtml(t.name)} (${escHtml(t.key)})</option>`)
+    .join('');
+}
+
+function _onTemplateChange() {
+  const key = document.getElementById('ar-template').value;
+  const t = _templateByKey(key);
+  if (!t) return;
+  document.getElementById('ar-operator-label').textContent = t.operator || '-';
+  document.getElementById('ar-unit-label').textContent = t.unit || '-';
+  document.getElementById('ar-template-meta').innerHTML =
+    `<strong>What it measures:</strong> ${escHtml(t.description || '')}<br>` +
+    `<strong>Metric:</strong> <code>${escHtml(t.metric)}</code> · ` +
+    `<strong>Statistic:</strong> ${escHtml(t.statistic)} · ` +
+    `<strong>Mode:</strong> ${escHtml(t.comparison_mode)} · ` +
+    `<strong>Default:</strong> ${escHtml(String(t.default_threshold))} ${escHtml(t.unit || '')}`;
+  // Prefill threshold from standard preset, fall back to default_threshold
+  if (!_editingAnalysisRuleId) {
+    const std = (_analysisPresets.find(p => p.key === 'standard') || {}).rules || [];
+    const r = std.find(x => x.template_key === key);
+    document.getElementById('ar-threshold').value =
+      r ? r.threshold : (t.default_threshold ?? '');
+    document.getElementById('ar-severity').value =
+      r && r.severity ? r.severity : 'warning';
+  }
+}
+
+async function showAddAnalysisRule() {
+  if (!selectedAgentId) return;
+  await ensureRuleCatalog();
+  _editingAnalysisRuleId = null;
+  document.getElementById('analysis-modal-title').textContent = 'Add Analysis Rule';
+  document.getElementById('analysis-modal-save').textContent = 'Add Rule';
+  document.getElementById('analysis-rule-id').value = '';
+  _populateTemplateSelect();
+  document.getElementById('ar-template').disabled = false;
+  document.getElementById('ar-template').onchange = _onTemplateChange;
+  document.getElementById('ar-threshold-upper').value = '';
+  document.getElementById('ar-active').checked = true;
+  _onTemplateChange();
+  new bootstrap.Modal(document.getElementById('analysis-modal')).show();
+}
+
+async function editAnalysisRule(rule) {
+  if (!selectedAgentId) return;
+  await ensureRuleCatalog();
+  _editingAnalysisRuleId = rule.id;
+  document.getElementById('analysis-modal-title').textContent =
+    `Edit Analysis Rule #${rule.id}`;
+  document.getElementById('analysis-modal-save').textContent = 'Save Changes';
+  document.getElementById('analysis-rule-id').value = rule.id;
+  _populateTemplateSelect();
+  document.getElementById('ar-template').value = rule.rule_template_key;
+  document.getElementById('ar-template').disabled = true;  // template_key is immutable
+  document.getElementById('ar-template').onchange = _onTemplateChange;
+  _onTemplateChange();
+  document.getElementById('ar-threshold').value = rule.threshold_value;
+  document.getElementById('ar-threshold-upper').value =
+    rule.threshold_upper != null ? rule.threshold_upper : '';
+  document.getElementById('ar-severity').value = rule.severity;
+  document.getElementById('ar-active').checked = !!rule.is_active;
+  new bootstrap.Modal(document.getElementById('analysis-modal')).show();
+}
+
+async function saveAnalysisRule() {
+  if (!selectedAgentId) return;
+  const id = document.getElementById('analysis-rule-id').value;
+  const tValRaw = document.getElementById('ar-threshold').value;
+  const tUpRaw = document.getElementById('ar-threshold-upper').value;
+  if (tValRaw === '' || isNaN(Number(tValRaw))) {
+    showToast('Threshold must be a number.', 'danger'); return;
+  }
+  const body = {
+    threshold_value: Number(tValRaw),
+    threshold_upper: tUpRaw === '' ? null : Number(tUpRaw),
+    severity: document.getElementById('ar-severity').value,
+    is_active: document.getElementById('ar-active').checked,
+  };
+  try {
+    if (id) {
+      await API.put('/api/admin/agent-rules/' + id, body);
+      showToast('Rule updated');
+    } else {
+      body.rule_template_key = document.getElementById('ar-template').value;
+      await API.post('/api/admin/agents/' + selectedAgentId + '/rules', body);
+      showToast('Rule added');
+    }
+    bootstrap.Modal.getInstance(document.getElementById('analysis-modal')).hide();
+    await loadAnalysisRules();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function toggleAnalysisRuleActive(ruleId, makeActive) {
+  try {
+    await API.put('/api/admin/agent-rules/' + ruleId, {is_active: makeActive});
+    showToast(makeActive ? 'Rule enabled' : 'Rule disabled');
+    await loadAnalysisRules();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function deleteAnalysisRule(ruleId) {
+  if (!confirm('Delete this analysis rule? The agent will no longer evaluate this metric.')) return;
+  try {
+    await API.delete('/api/admin/agent-rules/' + ruleId);
+    showToast('Rule deleted');
+    await loadAnalysisRules();
+  } catch (e) { showToast(e.message, 'danger'); }
+}
+
+async function applyPreset() {
+  if (!selectedAgentId) return;
+  const presetKey = document.getElementById('preset-select').value;
+  if (!presetKey) {
+    showToast('Pick a preset first.', 'warning'); return;
+  }
+  if (!confirm(`Apply "${presetKey}" preset? This replaces all current `
+             + `analysis rules for this agent with the preset's defaults.`)) return;
+  try {
+    const res = await API.post(
+      '/api/admin/agents/' + selectedAgentId + '/apply-preset',
+      {preset_key: presetKey});
+    showToast(res.message || 'Preset applied');
+    document.getElementById('preset-select').value = '';
+    await loadAnalysisRules();
   } catch (e) { showToast(e.message, 'danger'); }
 }
 </script>

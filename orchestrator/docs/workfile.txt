@@ -719,3 +719,38 @@
   captured for this server x LP — check BaselineExecutionResult.stats_path
   and SnapshotProfileData.stats_data on the compare snapshot)" instead
   of silently rendering a blank space.
+
+2026-05-08 — Rules visibility: reference page + agent rule editor + Comparison Detail links
+- orchestrator/src/orchestrator/web/views.py
+  Added GET /admin/rules-reference route rendering the new template.
+
+- orchestrator/src/orchestrator/templates/admin/rules_reference.html (new)
+  Read-only catalog of all 26 RuleTemplates from
+  /api/admin/rule-templates, grouped by category, with default
+  thresholds for standard / strict / lenient presets side-by-side.
+  Filter by text/category. URL fragment lookup (#<template_key>) and
+  scroll-to-target so other pages can deep-link to a specific rule.
+  Verdict-logic legend explains live-compare per-rule severity gates
+  vs baseline-compare Cohen-d effect-size gate.
+
+- orchestrator/src/orchestrator/templates/base.html
+  Added "Rules Reference" entry to sidebar (Definitions section).
+
+- orchestrator/src/orchestrator/templates/admin/agents.html
+  Added Analysis Rules panel beneath the existing Detection Rules
+  panel, visible when an agent is selected. Lists current
+  AnalysisRules with template name, metric/stat, threshold, severity,
+  active flag. Per-row Edit / Enable-Disable / Delete. "Apply preset"
+  dropdown (standard/strict/lenient) calls
+  /api/admin/agents/{id}/apply-preset. Add/Edit modal pulls templates
+  + presets, shows the template description and default threshold,
+  prefills from standard preset, locks template_key on edit (immutable).
+  Each rule row links to /admin/rules-reference#<template_key> for
+  context.
+
+- orchestrator/src/orchestrator/static/js/comparison-detail.js
+  Rule Evaluations section header now shows pass/fail counts and a
+  "Rules Reference" link. Each row gets a Template column (template_key
+  in code style) plus a (?) icon link to the reference page anchored on
+  the template_key — operators can jump straight from "this rule failed"
+  to "what does this rule measure and what is the default threshold?".

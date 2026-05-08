@@ -215,6 +215,15 @@ async def admin_agent_installers(request: Request):
     return templates.TemplateResponse("admin/agent_installers.html", {"request": request})
 
 
+@router.get("/admin/rules-reference", response_class=HTMLResponse)
+async def admin_rules_reference(request: Request):
+    """Read-only catalog of every analysis rule template the engine knows
+    about, with default thresholds for each preset (standard/strict/lenient).
+    """
+    return templates.TemplateResponse("admin/rules_reference.html",
+                                      {"request": request})
+
+
 @router.get("/admin/test-batches/new", response_class=HTMLResponse)
 async def admin_test_batch_new(request: Request, parent_id: int):
     """Grouped Test submit form page (pre-bound to an OS-parent test)."""
