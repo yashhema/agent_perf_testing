@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}EUC Lab — Confirm Overwrite{% endblock %}
+{% block page_header %}EUC Lab — Data already exists{% endblock %}
+{% block content %}
+<div class="alert alert-warning">
+  <h5 class="alert-heading"><i class="bi bi-exclamation-triangle me-2"></i>An upload already exists for this combination.</h5>
+  <p class="mb-2">If you continue, the existing folder and DB records will be <strong>deleted</strong> and replaced with your new upload.</p>
+</div>
+<div class="card mb-3">
+  <div class="card-header">Existing upload</div>
+  <div class="card-body">
+    <dl class="row mb-0">
+      <dt class="col-sm-3">Test Case</dt><dd class="col-sm-9">{{ existing.test_case or test_case_id }}</dd>
+      <dt class="col-sm-3">Agent / Version</dt><dd class="col-sm-9">{{ existing.agent or agent_name }} / {{ existing.version or agent_version }}</dd>
+      <dt class="col-sm-3">Host</dt><dd class="col-sm-9">{{ existing.host or "—" }}</dd>
+      <dt class="col-sm-3">Uploaded at</dt><dd class="col-sm-9">{{ existing.uploaded_at or "—" }}</dd>
+      <dt class="col-sm-3">Cycles</dt><dd class="col-sm-9">{{ existing.cycle_count or "—" }}</dd>
+    </dl>
+  </div>
+</div>
+<form method="post" action="/euc/upload/confirm" class="d-inline">
+  <input type="hidden" name="test_case_id" value="{{ test_case_id }}">
+  <input type="hidden" name="agent_name" value="{{ agent_name }}">
+  <input type="hidden" name="agent_version" value="{{ agent_version }}">
+  <input type="hidden" name="host_name" value="{{ host_name }}">
+  <input type="hidden" name="cycle_count" value="{{ cycle_count }}">
+  <button type="submit" class="btn btn-danger"><i class="bi bi-trash me-1"></i>Delete existing &amp; upload</button>
+</form>
+<a href="/euc/upload" class="btn btn-secondary">Cancel</a>
+{% endblock %}

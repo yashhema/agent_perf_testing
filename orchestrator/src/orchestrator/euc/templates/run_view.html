@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% block title %}EUC Run — {{ upload.test_case_id }} / {{ upload.agent_name }} v{{ upload.agent_version }}{% endblock %}
+{% block page_header %}EUC Run — {{ upload.test_case_id }} / {{ upload.agent_name }} v{{ upload.agent_version }}{% endblock %}
+{% block head %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+{% endblock %}
+{% block content %}
+
+<div class="card mb-3">
+  <div class="card-body">
+    <dl class="row mb-0 small">
+      <dt class="col-sm-2">Test Case</dt><dd class="col-sm-4">{{ upload.test_case_id }}</dd>
+      <dt class="col-sm-2">Host</dt><dd class="col-sm-4">{{ upload.host_name }}</dd>
+      <dt class="col-sm-2">Agent</dt><dd class="col-sm-4">{{ upload.agent_name }}</dd>
+      <dt class="col-sm-2">Version</dt><dd class="col-sm-4">{{ upload.agent_version }}</dd>
+      <dt class="col-sm-2">Cycles</dt><dd class="col-sm-4">{{ upload.cycle_count }}</dd>
+      <dt class="col-sm-2">Uploaded</dt><dd class="col-sm-4">{{ upload.uploaded_at.strftime("%Y-%m-%d %H:%M") if upload.uploaded_at else "" }}</dd>
+    </dl>
+  </div>
+</div>
+
+<ul class="nav nav-tabs" id="eucTabs">
+  <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-procyon">Procyon Scores</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-system">System Stats</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-agents">Per-Agent Overhead</button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-tasks">Per-Task Timings</button></li>
+</ul>
+<div class="tab-content border border-top-0 p-3">
+
+  <div class="tab-pane fade show active" id="tab-procyon">
+    <canvas id="chart-procyon-overall" height="100"></canvas>
+  </div>
+
+  <div class="tab-pane fade" id="tab-system">
+    <div class="mb-3">
+      <label class="form-label me-2">Metric:</label>
+      <select id="sys-metric-select" class="form-select form-select-sm d-inline-block w-auto"></select>
+    </div>
+    <canvas id="chart-system" height="100"></canvas>
+  </div>
+
+  <div class="tab-pane fade" id="tab-agents">
+    <div class="mb-3">
+      <label class="form-label me-2">Counter:</label>
+      <select id="agent-counter-select" class="form-select form-select-sm d-inline-block w-auto">
+        <option value="cpu_pct">CPU %</option>
+        <option value="private_bytes">Private Bytes</option>
+        <option value="io_data_bps">IO Data B/s</option>
+        <option value="io_other_bps">IO Other B/s</option>
+      </select>
+      <label class="form-label ms-3 me-2">Stat:</label>
+      <select id="agent-stat-select" class="form-select form-select-sm d-inline-block w-auto">
+        <option value="mean">mean</option>
+        <option value="p50">p50</option>
+        <option value="p95" selected>p95</option>
+        <option value="max">max</option>
+      </select>
+    </div>
+    <canvas id="chart-agents" height="120"></canvas>
+  </div>
+
+  <div class="tab-pane fade" id="tab-tasks">
+    <div class="table-responsive">
+      <table class="table table-sm table-striped" id="tasks-table"><thead></thead><tbody></tbody></table>
+    </div>
+  </div>
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+const CYCLES = {{ cycles_json|safe }};
+const TIMESERIES = {{ timeseries_json|safe }};
+const COLORS = ["#0d6efd","#dc3545","#198754","#ffc107","#6f42c1","#fd7e14","#20c997","#6610f2"];
+
+// --- Procyon overall bars (grouped by cycle) ---
+(function(){
+  const ctx = document.getElementById("chart-procyon-overall");
+  const labels = ["Overall","Word","Excel","PowerPoint","Outlook"];
+  const datasets = CYCLES.map((c, i) => ({
+    label: "Cycle " + c.cycle_number,
+    backgroundColor: COLORS[i % COLORS.length],
+    data: [c.overall.overall_score, c.overall.word_score, c.overall.excel_score, c.overall.ppt_score, c.overall.outlook_score],
+  }));
+  new Chart(ctx, { type: "bar", data: {labels, datasets}, options: {responsive: true, plugins: {legend: {position: "top"}}} });
+})();
+
+// --- System metrics ---
+(function(){
+  const sel = document.getElementById("sys-metric-select");
+  // Discover available metrics from first cycle's stats
+  const first = CYCLES[0];
+  const sysKeys = first && first.stats && first.stats.system ? Object.keys(first.stats.system) : [];
+  sysKeys.forEach(k => { const o = document.createElement("option"); o.value = k; o.textContent = k; sel.appendChild(o); });
+  if (!sysKeys.length) return;
+  let chart;
+  function render() {
+    const metric = sel.value;
+    const datasets = [];
+    Object.entries(TIMESERIES).forEach(([cycleN, cols], i) => {
+      if (!cols[metric]) return;
+      const data = cols[metric].map((v, idx) => ({x: idx, y: v === "" ? null : parseFloat(v)}));
+      datasets.push({label: "Cycle " + cycleN, data, borderColor: COLORS[i % COLORS.length], fill: false, tension: 0.2, spanGaps: true});
+    });
+    if (chart) chart.destroy();
+    chart = new Chart(document.getElementById("chart-system"), {
+      type: "line",
+      data: {datasets},
+      options: {responsive: true, parsing: false, scales: {x: {type: "linear", title: {display: true, text: "Sample index"}}}}
+    });
+  }
+  sel.onchange = render;
+  render();
+})();
+
+// --- Per-agent bars ---
+(function(){
+  const counterSel = document.getElementById("agent-counter-select");
+  const statSel = document.getElementById("agent-stat-select");
+  let chart;
+  function render() {
+    const counter = counterSel.value;
+    const stat = statSel.value;
+    const agentNames = new Set();
+    CYCLES.forEach(c => { if (c.stats && c.stats.agents) Object.keys(c.stats.agents).forEach(a => agentNames.add(a)); });
+    const labels = [...agentNames].sort();
+    const datasets = CYCLES.map((c, i) => ({
+      label: "Cycle " + c.cycle_number,
+      backgroundColor: COLORS[i % COLORS.length],
+      data: labels.map(a => {
+        const v = c.stats?.agents?.[a]?.[counter]?.[stat];
+        return (v === undefined || v === null) ? 0 : v;
+      })
+    }));
+    if (chart) chart.destroy();
+    chart = new Chart(document.getElementById("chart-agents"), {
+      type: "bar",
+      data: {labels, datasets},
+      options: {responsive: true, indexAxis: "y", scales: {x: {beginAtZero: true}}}
+    });
+  }
+  counterSel.onchange = render;
+  statSel.onchange = render;
+  render();
+})();
+
+// --- Per-task table ---
+(function(){
+  const tbl = document.getElementById("tasks-table");
+  const thead = tbl.querySelector("thead");
+  const tbody = tbl.querySelector("tbody");
+  const taskNames = new Set();
+  CYCLES.forEach(c => Object.keys(c.per_task || {}).forEach(t => taskNames.add(t)));
+  const tasks = [...taskNames].sort();
+  const headRow = document.createElement("tr");
+  headRow.innerHTML = "<th>Task</th>" + CYCLES.map(c => "<th>Cycle " + c.cycle_number + "</th>").join("");
+  thead.appendChild(headRow);
+  tasks.forEach(t => {
+    const tr = document.createElement("tr");
+    let html = "<td>" + t + "</td>";
+    CYCLES.forEach(c => {
+      const v = c.per_task[t];
+      html += "<td>" + (v === undefined || v === null ? "—" : (typeof v === "number" ? v.toFixed(3) : v)) + "</td>";
+    });
+    tr.innerHTML = html;
+    tbody.appendChild(tr);
+  });
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}EUC Lab — Runs{% endblock %}
+{% block page_header %}EUC Lab — Uploaded Runs{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between mb-3">
+  <div></div>
+  <a class="btn btn-primary" href="/euc/upload"><i class="bi bi-cloud-upload me-1"></i>New Upload</a>
+</div>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-sm table-hover mb-0">
+      <thead>
+        <tr><th>Test Case</th><th>Agent</th><th>Version</th><th>Host</th><th>Cycles</th><th>Uploaded</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for r in runs %}
+        <tr>
+          <td>{{ r.test_case_id }}</td>
+          <td>{{ r.agent_name }}</td>
+          <td><span class="badge bg-secondary">{{ r.agent_version }}</span></td>
+          <td>{{ r.host_name }}</td>
+          <td>{{ r.cycle_count }}</td>
+          <td>{{ r.uploaded_at.strftime("%Y-%m-%d %H:%M") if r.uploaded_at else "" }}</td>
+          <td><a class="btn btn-sm btn-outline-primary" href="/euc/run/{{ r.id }}">View</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="text-center text-muted py-4">No uploads yet.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}EUC Lab — Upload (Metadata){% endblock %}
+{% block page_header %}EUC Lab — Upload (Step 1 of 2){% endblock %}
+{% block content %}
+<div class="card">
+  <div class="card-body">
+    <h5 class="card-title mb-3">Upload metadata</h5>
+    <form method="post" action="/euc/upload/files">
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label">Test Case ID</label>
+          <input type="text" class="form-control" name="test_case_id" required placeholder="e.g. CS733">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">Agent In Scope</label>
+          <input type="text" class="form-control" name="agent_name" required placeholder="e.g. CrowdStrike">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">Version</label>
+          <input type="text" class="form-control" name="agent_version" required placeholder="e.g. 7.20.18605">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">Host / Server name</label>
+          <input type="text" class="form-control" name="host_name" required placeholder="e.g. LW30264C4">
+        </div>
+        <div class="col-md-4">
+          <label class="form-label">Number of cycles</label>
+          <input type="number" class="form-control" name="cycle_count" min="1" max="50" value="2" required>
+        </div>
+      </div>
+      <hr class="my-4">
+      <button type="submit" class="btn btn-primary">Next: Upload files <i class="bi bi-arrow-right"></i></button>
+    </form>
+  </div>
+</div>
+{% endblock %}

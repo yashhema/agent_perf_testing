@@ -245,6 +245,10 @@ def create_app() -> FastAPI:
     from orchestrator.web.views import router as web_router
     application.include_router(web_router)
 
+    # EUC Lab (manual upload + parse for EUC devices) — self-contained module
+    from orchestrator.euc.routes import router as euc_router
+    application.include_router(euc_router)
+
     @application.get("/health")
     async def health():
         return {"status": "ok"}

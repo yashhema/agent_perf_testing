@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}EUC Lab — Upload (Files){% endblock %}
+{% block page_header %}EUC Lab — Upload (Step 2 of 2){% endblock %}
+{% block content %}
+<div class="card mb-3">
+  <div class="card-body">
+    <dl class="row mb-0">
+      <dt class="col-sm-3">Test Case</dt><dd class="col-sm-9">{{ test_case_id }}</dd>
+      <dt class="col-sm-3">Agent</dt><dd class="col-sm-9">{{ agent_name }} <span class="badge bg-secondary">v{{ agent_version }}</span></dd>
+      <dt class="col-sm-3">Host</dt><dd class="col-sm-9">{{ host_name }}</dd>
+      <dt class="col-sm-3">Cycles</dt><dd class="col-sm-9">{{ cycle_count }}</dd>
+    </dl>
+  </div>
+</div>
+<form method="post" action="/euc/upload/submit" enctype="multipart/form-data">
+  <input type="hidden" name="test_case_id" value="{{ test_case_id }}">
+  <input type="hidden" name="agent_name" value="{{ agent_name }}">
+  <input type="hidden" name="agent_version" value="{{ agent_version }}">
+  <input type="hidden" name="host_name" value="{{ host_name }}">
+  <input type="hidden" name="cycle_count" value="{{ cycle_count }}">
+
+  {% for n in cycle_range %}
+  <div class="card mb-3">
+    <div class="card-header">Cycle {{ n }}</div>
+    <div class="card-body row g-3">
+      <div class="col-md-6">
+        <label class="form-label">Procyon CSV</label>
+        <input class="form-control" type="file" name="procyon_files" accept=".csv" required>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">PerfMon Stats CSV</label>
+        <input class="form-control" type="file" name="perfmon_files" accept=".csv" required>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+
+  <button type="submit" class="btn btn-primary">Upload &amp; Parse <i class="bi bi-cloud-upload"></i></button>
+  <a href="/euc/upload" class="btn btn-link">Back</a>
+</form>
+{% endblock %}

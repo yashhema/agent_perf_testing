@@ -16,68 +16,99 @@
       <div class="sidebar-header px-3 py-3 border-bottom border-secondary">
         <h5 class="mb-0"><i class="bi bi-speedometer2 me-2"></i>Orchestrator</h5>
       </div>
+      {% set lab_group = (request.url.path.startswith('/euc')) | string %}
       <ul class="nav flex-column px-2 pt-2">
-        <li class="nav-section text-uppercase text-secondary small px-3 mt-2 mb-1">Testing</li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/dashboard"><i class="bi bi-grid-1x2 me-2"></i>Dashboard</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/os-level-tests"><i class="bi bi-motherboard me-2"></i>Tests</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/snapshots"><i class="bi bi-camera me-2"></i>Snapshot Manager</a>
-        </li>
 
-        <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Configuration</li>
+        <!-- ===== Server Lab (collapsible) ===== -->
         <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/servers"><i class="bi bi-hdd-rack me-2"></i>Servers</a>
+          <a class="nav-link text-white d-flex align-items-center justify-content-between px-3"
+             data-bs-toggle="collapse" href="#lab-server" role="button"
+             aria-expanded="{{ 'false' if lab_group == 'True' else 'true' }}" aria-controls="lab-server">
+            <span><i class="bi bi-hdd-rack me-2"></i>Server Lab</span>
+            <i class="bi bi-chevron-down small"></i>
+          </a>
         </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/load-profiles"><i class="bi bi-bar-chart-line me-2"></i>Load Profiles</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/agents"><i class="bi bi-shield-check me-2"></i>Agents</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/agent-installers"><i class="bi bi-box-seam me-2"></i>Agent Installers</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/subgroup-definitions"><i class="bi bi-folder2-open me-2"></i>Agent Sets</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/rules-reference"><i class="bi bi-card-checklist me-2"></i>Rules Reference</a>
-        </li>
+        <div class="collapse {% if lab_group == 'False' %}show{% endif %}" id="lab-server">
+          <li class="nav-section text-uppercase text-secondary small px-3 mt-2 mb-1">Testing</li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/dashboard"><i class="bi bi-grid-1x2 me-2"></i>Dashboard</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/os-level-tests"><i class="bi bi-motherboard me-2"></i>Tests</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/snapshots"><i class="bi bi-camera me-2"></i>Snapshot Manager</a>
+          </li>
 
-        <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Analytics</li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/server-health"><i class="bi bi-heart-pulse me-2"></i>Server Health</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/trending"><i class="bi bi-graph-up me-2"></i>Trending</a>
-        </li>
+          <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Configuration</li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/servers"><i class="bi bi-hdd-rack me-2"></i>Servers</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/load-profiles"><i class="bi bi-bar-chart-line me-2"></i>Load Profiles</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/agents"><i class="bi bi-shield-check me-2"></i>Agents</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/agent-installers"><i class="bi bi-box-seam me-2"></i>Agent Installers</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/subgroup-definitions"><i class="bi bi-folder2-open me-2"></i>Agent Sets</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/rules-reference"><i class="bi bi-card-checklist me-2"></i>Rules Reference</a>
+          </li>
 
-        <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Admin</li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/labs"><i class="bi bi-building me-2"></i>Labs</a>
+          <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Analytics</li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/server-health"><i class="bi bi-heart-pulse me-2"></i>Server Health</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/trending"><i class="bi bi-graph-up me-2"></i>Trending</a>
+          </li>
+
+          <li class="nav-section text-uppercase text-secondary small px-3 mt-3 mb-1">Admin</li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/labs"><i class="bi bi-building me-2"></i>Labs</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/hardware-profiles"><i class="bi bi-cpu me-2"></i>Hardware Profiles</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/packages"><i class="bi bi-box-seam me-2"></i>Package Groups</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/scenarios"><i class="bi bi-diagram-3 me-2"></i>Scenarios</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/baselines"><i class="bi bi-layers me-2"></i>Baselines</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/users"><i class="bi bi-people me-2"></i>Users</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/admin/db-schema-config"><i class="bi bi-database me-2"></i>DB Schema Config</a>
+          </li>
+        </div>
+
+        <!-- ===== EUC Lab (collapsible) ===== -->
+        <li class="nav-item mt-2">
+          <a class="nav-link text-white d-flex align-items-center justify-content-between px-3"
+             data-bs-toggle="collapse" href="#lab-euc" role="button"
+             aria-expanded="{{ 'true' if lab_group == 'True' else 'false' }}" aria-controls="lab-euc">
+            <span><i class="bi bi-laptop me-2"></i>EUC Lab</span>
+            <i class="bi bi-chevron-down small"></i>
+          </a>
         </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/hardware-profiles"><i class="bi bi-cpu me-2"></i>Hardware Profiles</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/packages"><i class="bi bi-box-seam me-2"></i>Package Groups</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/scenarios"><i class="bi bi-diagram-3 me-2"></i>Scenarios</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/baselines"><i class="bi bi-layers me-2"></i>Baselines</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/users"><i class="bi bi-people me-2"></i>Users</a>
-        </li>
-        <li class="nav-item">
-          <a class="nav-link text-white-50" href="/admin/db-schema-config"><i class="bi bi-database me-2"></i>DB Schema Config</a>
-        </li>
+        <div class="collapse {% if lab_group == 'True' %}show{% endif %}" id="lab-euc">
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/euc/runs"><i class="bi bi-list-ul me-2"></i>EUC Runs</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link text-white-50" href="/euc/upload"><i class="bi bi-cloud-upload me-2"></i>EUC Upload</a>
+          </li>
+        </div>
       </ul>
     </nav>
 
