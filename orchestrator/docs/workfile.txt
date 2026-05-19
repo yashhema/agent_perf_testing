@@ -921,3 +921,98 @@ Not addressed in this change (deliberate, per scope):
     detection (status_command auth failure -> detected=False ->
     [OK] expect_clean=True). Will be a follow-up; left as-is for
     now so this commit stays minimal.
+
+
+2026-05-19 -- setup/replace_snapshot_inplace.py (new): in-place snapshot replace
+======================================================================
+
+Motivation: Windows targets' AD machine-account password rotates
+every 30 days. When a snapshot taken before rotation is reverted to,
+domain trust is broken and any flow that does revert+verify (e.g.
+verify_agent_installer.py) fails with WinRM 401. Operator manually
+prepped the LIVE VM (added local '.\\labadmin' account marked
+PasswordNeverExpires, set HKLM\\...\\Netlogon\\Parameters\\
+DisablePasswordChange=1, etc.) and needs that live state preserved
+as the new snapshot WITHOUT a revert step destroying the prep.
+
+The existing UI "Prepare & Snapshot" button (admin.py:
+_prepare_snapshot_bg) almost does this -- runs 11 steps including
+WinRM/SSH verify (step 2) and the no-configured-agents-running
+check (step 10, _check_no_agents_running_inline), and skips revert
+when delete_all_snapshots=False. BUT step 11 CREATES a new
+SnapshotORM row and re-points server.root_snapshot_id at it,
+leaving the OLD SnapshotORM row orphaned. Any BaselineTestRunTarget
+ORM / SnapshotGroupORM / SnapshotProfileDataORM row that already
+referenced the old row by FK keeps pointing at it -- so "existing
+tests aren't hindered" is NOT actually true with the button alone.
+
+- setup/replace_snapshot_inplace.py  (new)
+  Standalone CLI. Reuses the SAME inline helpers imported from
+  orchestrator.api.admin so verification logic stays in lockstep
+  with the button (no parallel implementations):
+    _fix_sudo_inline, _open_firewall_inline, _install_prereqs_inline,
+    _setup_data_disk_inline, _ensure_winrm_autostart_inline,
+    _cleanup_server_inline, _check_no_agents_running_inline.
+  Plus post_revert_wait_for_ssh from core.baseline_execution for
+  the WinRM/SSH connectivity ladder.
+
+  Flow (10 steps, no revert):
+    1. Verify WinRM/SSH against current LIVE state
+    2. Detect OS info, write to ServerORM
+    3. Fix passwordless sudo (Linux only)
+    4. Open firewall 8080
+    5. Install Java 17 prereqs
+    6. Setup /data disk (Linux only)
+    7. Ensure WinRM autostart (Windows only)
+    8. Cleanup processes + emulator/jmeter dirs
+    9. _check_no_agents_running_inline (REQUIRED -- detect + auto-
+       uninstall + re-check; raises if anything still detected)
+   10. IN-PLACE replace on hypervisor + DB:
+        (a) provider.delete_snapshot(existing provider_ref)
+        (b) provider.create_snapshot(refreshed name, today's date)
+        (c) UPDATE the SAME SnapshotORM row -- only provider_snapshot_id,
+            provider_ref, name, description, snapshot_tree, created_at
+            change. SnapshotORM.id (PK) is preserved.
+
+  What the script explicitly does NOT touch:
+    - server.root_snapshot_id (still points at same DB id)
+    - server.clean_snapshot_id
+    - SnapshotBaselineORM rows (no new group created)
+    - SnapshotGroupORM rows (no new subgroup created)
+    - SnapshotProfileDataORM rows (still reference same snapshot_id)
+    - BaselineTestRunTargetORM (test_snapshot_id / compare_snapshot_id /
+      prev_run_snapshot_id all still resolve correctly)
+
+  Failure handling:
+    - WinRM unreachable / OS detect fails / any prep step raises:
+      aborts BEFORE deleting the old hypervisor snapshot, no state
+      change. Operator fixes and retries.
+    - _check_no_agents_running_inline raises (agent still running
+      after auto-uninstall attempt): aborts BEFORE delete. Operator
+      uninstalls manually and retries.
+    - delete_snapshot fails: DB unchanged, old hypervisor snap still
+      present, no further action needed. Retry.
+    - create_snapshot fails AFTER delete succeeded: degraded state
+      surfaced loudly -- DB row id=N still points at deleted
+      provider_ref. Operator re-runs script (no hypervisor snap to
+      delete, will fall through to create) or uses Prepare & Snapshot
+      from UI. Exit code 2 (vs 1 for normal failure) to distinguish.
+
+  CLI:
+    python setup/replace_snapshot_inplace.py            # interactive picker
+    python setup/replace_snapshot_inplace.py --server 7
+    python setup/replace_snapshot_inplace.py --server 7 --yes  # no confirm
+
+  Anchors credentials.json + orchestrator.yaml to REPO/orchestrator/
+  config (same convention as cleanup_targets.py, retake_snapshots.py,
+  fetch_agent_versions.py, troubleshoot_credentials.py).
+
+  Interactive picker only shows servers with root_snapshot_id IS NOT
+  NULL -- first-time prep must still go through the UI button.
+
+  Exit codes: 0 success, 1 normal failure (no DB change), 2 degraded
+  state (delete succeeded, create failed -- needs manual recovery),
+  3 unexpected exception.
+
+UI counterpart will follow in a separate change once this CLI is
+validated end-to-end.
