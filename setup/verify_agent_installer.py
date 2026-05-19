@@ -160,6 +160,61 @@ def _ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
         print("  please answer yes or no")
 
 
+def _print_resolved_credentials(credentials, server, cred_path: str) -> None:
+    """Print which credential entry will be used and the connection target.
+
+    Intended to give the operator a chance to manually verify the username/
+    password against the box (e.g. via a separate WinRM / SSH tool) BEFORE
+    the script reverts the snapshot. Prints the password in clear text on
+    purpose -- this script is interactive and only run by an admin who has
+    DB access anyway. Run from a private terminal.
+    """
+    os_family = server.os_family.value if server.os_family else "linux"
+    raw = credentials.raw_data
+    servers_section = raw.get("servers", {}) if isinstance(raw, dict) else {}
+    by_id_keys = sorted((servers_section.get("by_server_id") or {}).keys())
+    by_os_keys = sorted((servers_section.get("by_os_type") or {}).keys())
+
+    cred = credentials.get_server_credential(server.id, os_family)
+    # Identify which key in credentials.json actually matched.
+    matched = None
+    by_id = servers_section.get("by_server_id", {}) or {}
+    by_os = servers_section.get("by_os_type", {}) or {}
+    if str(server.id) in by_id:
+        matched = f"by_server_id[{server.id}]"
+    elif os_family in by_os:
+        matched = f"by_os_type[{os_family}]"
+
+    _section("Credentials resolution (manual verification)")
+    _info(f"credentials.json: {cred_path}")
+    _info(f"lookup cascade tried: by_server_id[{server.id}] -> by_os_type[{os_family}]")
+    _info(f"available keys: by_server_id={by_id_keys}, by_os_type={by_os_keys}")
+    if cred is None:
+        _warn("NO credential resolved for this server. Probe will fail with "
+              "auth/connect errors. Fix credentials.json before continuing.")
+        return
+    _info(f"matched entry:    {matched}")
+    _info(f"username:         {cred.username}")
+    _info(f"password:         {cred.password}")
+    _info(f"target host:      {server.ip_address}")
+    _info(f"os_family:        {os_family}")
+    if os_family == "windows":
+        _info(f"will connect via: WinRM http://{server.ip_address}:5985/wsman  (transport=ntlm)")
+        _info("manual test (from another shell on the orchestrator):")
+        _info(f"  python setup/troubleshoot_credentials.py --server {server.id}")
+    else:
+        _info(f"will connect via: SSH {cred.username}@{server.ip_address}:22")
+        _info("manual test (from another shell on the orchestrator):")
+        _info(f"  ssh {cred.username}@{server.ip_address}")
+        _info(f"  python setup/troubleshoot_credentials.py --server {server.id}")
+    _warn("Verify the above credentials work against the target NOW. After "
+          "revert (mode 1) the snapshot's local account state is restored; "
+          "if the snapshot has a stale password and credentials.json has a "
+          "newer one (or vice versa), every subsequent WinRM/SSH call will "
+          "fail with 401 / auth-rejected.")
+    input("  >>> Press Enter to continue, or Ctrl-C to abort: ")
+
+
 class CheckFailed(Exception):
     """Stops the script on first problem with a clear message."""
 
@@ -708,6 +763,7 @@ def main():
                 "is assumed to already have the agent installed."
             )
             session.refresh(server)
+            _print_resolved_credentials(credentials, server, cred_path)
             cred = credentials.get_server_credential(
                 server.id, server.os_family.value,
             )
@@ -767,6 +823,7 @@ def main():
 
         _section("Step 4 - Confirm and revert")
         _info(f"About to revert '{server.hostname}' to OS snapshot '{snap.name}'.")
+        _print_resolved_credentials(credentials, server, cred_path)
         if not _ask_yes_no("Proceed?", default_yes=True):
             _info("User declined. Exiting.")
             return 0

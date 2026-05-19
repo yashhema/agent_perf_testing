@@ -754,3 +754,170 @@
   in code style) plus a (?) icon link to the reference page anchored on
   the template_key — operators can jump straight from "this rule failed"
   to "what does this rule measure and what is the default threshold?".
+
+
+==============================================================
+2026-05-10 — EUC Lab feature (Phase 1: upload + parse + single-run graphs)
+==============================================================
+
+New self-contained module for the EUC lab type. EUC devices are
+tested manually (no orchestrator-driven runs); operator uploads
+Procyon Office Productivity CSV outputs + Windows PerfMon SysMetrics
+CSV outputs per cycle. The orchestrator only stores, parses, and
+graphs. Comparison across agent versions is Phase 2 (later).
+
+Spec: memory file project_euc_lab.md.
+
+- orchestrator/src/orchestrator/euc/__init__.py
+  New package marker. Self-contained, no imports from Server-lab code.
+
+- orchestrator/src/orchestrator/euc/config.py
+  Paths: data root = <repo>/data/euc_uploads, plus helpers for
+  upload_dir / raw_dir / parsed_dir keyed by (test_case, agent, version).
+
+- orchestrator/src/orchestrator/euc/models.py
+  Two ORM models: EucUploadORM (unique on test_case+agent+version)
+  and EucCycleORM (cascade-delete via FK upload_id). JSON blobs as
+  TEXT for SQL Server + PostgreSQL compatibility.
+
+- orchestrator/src/orchestrator/euc/parsers/procyon.py
+  parse_procyon_csv(path) → {meta, benchmark_run_id, overall, per_task}.
+  Collapses the multiple sparse rows (passIndex=-1 overall scores +
+  passIndex=0 per-task durations) into ONE flat record by taking the
+  first non-empty value per column. Drops name/description/passIndex.
+  Extracts test_case/host/timestamp/loop from filename.
+
+- orchestrator/src/orchestrator/euc/parsers/perfmon.py
+  parse_perfmon_csv(path) → {server_name, sample_count,
+  duration_seconds, system, agents, system_series}. Classifies each
+  counter via regex; system metrics → short canonical keys
+  (cpu_total_pct, mem_committed_pct, disk_bytes_per_sec, net per NIC).
+  Process counters: strips "#N" PID suffix from instance and SUMS
+  values across PIDs of the same image at each timestamp before
+  time-aggregating. Aggregates: mean/p50/p95/max/n. Also exposes
+  write_cleaned_timeseries(parsed, out_csv) for charting.
+
+- orchestrator/src/orchestrator/euc/storage.py
+  upload_exists / existing_upload_info / delete_upload_folder.
+  save_and_parse_cycle writes raw + parsed files for one cycle.
+  write_summary emits summary.json at the upload-folder root.
+
+- orchestrator/src/orchestrator/euc/routes.py
+  APIRouter prefix /euc. Endpoints:
+    GET  /euc/upload            — Step 1 metadata form
+    POST /euc/upload/files      — Step 2 per-cycle file inputs
+    POST /euc/upload/submit     — saves, parses, redirects to run view.
+                                  If folder exists and overwrite!=yes,
+                                  stages files and renders confirm page.
+    POST /euc/upload/confirm    — re-runs from staged files after user
+                                  confirms overwrite (rmtree + cascade
+                                  delete + reinsert).
+    GET  /euc/runs              — list of uploaded runs
+    GET  /euc/run/{upload_id}   — single-run view with 4 tabs
+                                  (Procyon scores, System Stats,
+                                  Per-Agent Overhead, Per-Task Timings).
+  Templates use Jinja2Templates with directory=[euc/templates,
+  main templates] so base.html is found.
+
+- orchestrator/src/orchestrator/euc/templates/{upload_page1,
+  upload_page2, confirm_overwrite, runs_list, run_view}.html
+  Bootstrap UI extending base.html. run_view.html loads Chart.js
+  4.4 from CDN and renders: grouped bars for Procyon overall +
+  per-app scores (one series per cycle), line chart per selectable
+  system metric over time (cycles overlaid), horizontal bar chart
+  of per-agent overhead with counter+stat selectors, and a
+  per-task timings table.
+
+- orchestrator/src/orchestrator/app.py
+  ONE edit: added `app.include_router(euc_router)` after the web
+  router include. No other Server-lab files touched.
+
+- orchestrator/src/orchestrator/templates/base.html
+  ONE edit: added "EUC Lab" sidebar section with links to
+  /euc/runs and /euc/upload, between Configuration and Analytics.
+
+- orchestrator/migrations/add_euc_lab.sql
+  PostgreSQL migration: creates euc_uploads + euc_cycles with
+  unique constraint and cascade FK. Idempotent (IF NOT EXISTS).
+
+- orchestrator/migrations/add_euc_lab_mssql.sql
+  SQL Server variant: same schema with IDENTITY columns,
+  DATETIME2 / SYSUTCDATETIME defaults, NVARCHAR(MAX) for JSON
+  blobs, cascade FK constraint.
+
+Storage layout produced by an upload:
+  data/euc_uploads/{test_case}/{agent}/{version}/
+    raw/procyon_cycle_{N}.csv
+    raw/sysmetrics_cycle_{N}.csv
+    parsed/procyon_cycle_{N}.json
+    parsed/stats_cycle_{N}.csv            (cleaned time-series)
+    parsed/stats_aggregated_cycle_{N}.json
+    summary.json
+
+
+- orchestrator/src/orchestrator/templates/base.html
+  Sidebar reorganized into two collapsible groups: "Server Lab"
+  (existing Testing/Configuration/Analytics/Admin sections, unchanged)
+  and "EUC Lab" (Runs + Upload links). Bootstrap 5 collapse component
+  drives expand/collapse via data-bs-toggle. Auto-opens the group that
+  matches the current URL path: /euc/* opens EUC, anything else opens
+  Server. Initial collapse state derived server-side from
+  request.url.path so the correct group is open on first paint
+  (no flash).
+
+
+2026-05-19 -- Credential troubleshooting + cred-printing on verify_agent_installer.py
+======================================================================
+
+Context: verify_agent_installer.py hit WinRM 401 (the specified
+credentials were rejected by the server) against a Windows target
+right after revert. Pre-install detection silently passed (the auth
+failure was coerced into "agent not detected, OK because expected
+clean"); first real command in download_agent stage then failed hard.
+Operator needs a way to (1) see WHICH credentials the runner is about
+to use, before revert burns the snapshot, and (2) isolate auth from
+network/command issues without burning a revert.
+
+- setup/verify_agent_installer.py
+  Added _print_resolved_credentials(credentials, server, cred_path).
+  Prints credentials.json path, lookup cascade (by_server_id ->
+  by_os_type), which key matched, username, password (clear text --
+  interactive admin tool), target host/port/transport, and a manual-
+  test command-line. Pauses with input("Press Enter to continue, or
+  Ctrl-C to abort"). Called in two spots:
+    (a) Step 4 (full round-trip mode 1 + install-only mode 2) just
+        after "About to revert" info and before the Proceed? prompt.
+        Lets operator verify creds before revert.
+    (b) Uninstall-only branch (mode 3) right after credentials are
+        resolved, before create_executor.
+  Password printed in clear text on purpose -- this is an interactive
+  admin tool, the credentials are already on disk in the same repo,
+  and the alternative ("hidden" 401s) is what burned us. Run from a
+  private terminal.
+
+- setup/troubleshoot_credentials.py  (new)
+  Standalone, read-only probe. No DB writes, no revert, no install.
+  Same REPO-anchored credentials.json convention as
+  cleanup_targets.py / retake_snapshots.py / fetch_agent_versions.py.
+  Per server, runs 4 independent checks and labels each one:
+    1. Credential resolution (cascade, matched key, user+pass print).
+    2. TCP reachability  (socket.create_connection to 5985/22).
+    3. Auth-only session (winrm protocol.open_shell() WITHOUT running
+       a command; for Linux, paramiko SSHClient.connect + close).
+       For Windows tries transport='ntlm' first, then 'basic'.
+    4. Trivial command  (run_cmd('hostname') / exec_command
+       ('hostname && whoami')).
+  Status tags: ok | network_unreachable | auth_failed |
+  command_failed | cred_missing | error.
+  Interactive picker (target-role servers only) or
+    --server <id>  /  --servers 7,8.
+  Independent of verify_agent_installer's flow so an operator can
+  loop: edit credentials.json -> run troubleshooter -> re-edit ->
+  re-run, without ever reverting a snapshot or touching the live
+  test runner.
+
+Not addressed in this change (deliberate, per scope):
+  - The silent-mask bug in verify_agent_installer.py pre-install
+    detection (status_command auth failure -> detected=False ->
+    [OK] expect_clean=True). Will be a follow-up; left as-is for
+    now so this commit stays minimal.
