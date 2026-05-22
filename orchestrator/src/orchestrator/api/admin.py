@@ -958,7 +958,7 @@ def verify_server(
             )
             if auto_fix:
                 try:
-                    _attempt_uninstall_agents(
+                    executor = _attempt_uninstall_agents(
                         executor, os_family, server.os_vendor_family,
                         detected, session,
                     )
@@ -1623,7 +1623,12 @@ def _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, s
     """For each detected agent, find its AgentInstallerORM matching the
     server's installer-style OS string ('{vendor}/{major}'), and if it
     has an uninstall_command, run it. Best-effort — failures are
-    logged but don't raise. Re-check afterwards decides truth."""
+    logged but don't raise. Re-check afterwards decides truth.
+
+    Returns the live executor (may differ from the input if an uninstall
+    step triggered a reboot — the reboot handler rebuilds it). Callers
+    MUST rebind their executor reference to the return value before
+    running follow-up commands."""
     import re as _re
     from orchestrator.core.agent_installer_runner import (
         DEFAULT_TIMEOUT_SEC, run_command_list,
@@ -1652,6 +1657,11 @@ def _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, s
 
     def _url_basename(url):
         return _os.path.basename(urlparse(url or "").path) or "pkg"
+
+    # Hoisted so a reboot triggered inside any one agent's uninstall
+    # rebuilds the executor and subsequent agents in this loop (and the
+    # caller's post-loop re-detect) keep using the live session.
+    executor_box = [executor]
 
     for entry in detected:
         agent = entry["agent"]
@@ -1713,11 +1723,40 @@ def _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, s
             "Uninstall: running uninstall_command for agent %r (installer #%d, %d step(s))",
             agent.name, installer.id, len(installer.uninstall_command),
         )
+        def _reboot_handler(wait_sec, _server=server):
+            """Uninstall-path reboot handler. Closes the dead session, sleeps
+            the canonical grace, waits for SSH/WinRM (port 22 or 5985) back,
+            rebuilds the executor with the same credentials, and returns it
+            so subsequent uninstall steps continue on the fresh session."""
+            from orchestrator.core.baseline_execution import (
+                POST_POWER_GRACE_SEC, wait_for_ssh,
+            )
+            from orchestrator import app as _app
+            from orchestrator.infra.remote_executor import create_executor
+            import time as _time
+            try:
+                executor_box[0].close()
+            except Exception:
+                pass
+            os_fam = (
+                _server.os_family.value
+                if hasattr(_server.os_family, "value") else _server.os_family
+            )
+            _time.sleep(POST_POWER_GRACE_SEC)
+            wait_for_ssh(_server.ip_address, os_family=os_fam, timeout_sec=wait_sec)
+            cred = _app.credentials.get_server_credential(_server.id, os_fam)
+            executor_box[0] = create_executor(
+                os_family=os_fam, host=_server.ip_address,
+                username=cred.username, password=cred.password,
+            )
+            return executor_box[0]
+
         try:
             result = run_command_list(
                 installer.uninstall_command,
-                executor=executor, placeholders=placeholders,
+                executor=executor_box[0], placeholders=placeholders,
                 log_dir=log_dir, timeout_sec=timeout,
+                reboot_handler=_reboot_handler,
             )
             if result.success:
                 logger.info("Uninstall: agent %r uninstall_command succeeded", agent.name)
@@ -1728,6 +1767,8 @@ def _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, s
                 )
         except Exception as e:
             logger.warning("Uninstall: agent %r uninstall raised: %s", agent.name, e)
+
+    return executor_box[0]
 
 
 def _check_no_agents_running_inline(executor, os_family, os_vendor_family, session):
@@ -1747,7 +1788,9 @@ def _check_no_agents_running_inline(executor, os_family, os_vendor_family, sessi
         "Pre-snapshot: found %d running agent(s): %s. Attempting uninstall.",
         len(detected), summary,
     )
-    _attempt_uninstall_agents(executor, os_family, os_vendor_family, detected, session)
+    executor = _attempt_uninstall_agents(
+        executor, os_family, os_vendor_family, detected, session,
+    )
 
     still_running = _detect_running_agents(executor, os_family, os_vendor_family, session)
     if still_running:

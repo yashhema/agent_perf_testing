@@ -378,6 +378,10 @@ function stepCardHtml(list, idx, total, s) {
   const safeCwd = escHtml(s.cwd || '');
   const safeLog = escHtml(s.log_path || '');
   const safeRegex = escHtml(s.success_regex || '');
+  const expReboots = (typeof s.expected_reboots === 'number' && s.expected_reboots > 0) ? s.expected_reboots : 0;
+  const postWait = (typeof s.post_reboot_wait_sec === 'number' && s.post_reboot_wait_sec > 0) ? s.post_reboot_wait_sec : '';
+  const rebootDisabled = where === 'orchestrator' ? 'disabled' : '';
+  const postWaitDisabled = (where === 'orchestrator' || expReboots === 0) ? 'disabled' : '';
   const upBtn = idx > 0 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},-1)" title="Move up"><i class="bi bi-arrow-up"></i></button>` : '';
   const downBtn = idx < total - 1 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},1)" title="Move down"><i class="bi bi-arrow-down"></i></button>` : '';
   return `
@@ -425,6 +429,24 @@ function stepCardHtml(list, idx, total, s) {
                  data-list="${list}" data-idx="${idx}" data-field="success_regex"
                  onchange="updateStepField(this); validateRegex(this)">
         </div>
+        <div class="row g-2 mt-1">
+          <div class="col-md-4">
+            <label class="form-label small mb-1">Expected Reboots <small class="text-muted">(target only)</small></label>
+            <input type="number" min="0" step="1" class="form-control form-control-sm"
+                   ${rebootDisabled} value="${expReboots}"
+                   data-list="${list}" data-idx="${idx}" data-field="expected_reboots"
+                   onchange="updateStepField(this); renderSteps('${list}', getSteps('${list}'))">
+            <small class="text-muted">0 = none. N&gt;0 = installer reboots N times; runner waits then reconnects.</small>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small mb-1">Post-Reboot Wait (sec)</label>
+            <input type="number" min="1" step="1" class="form-control form-control-sm"
+                   ${postWaitDisabled} value="${postWait}" placeholder="300"
+                   data-list="${list}" data-idx="${idx}" data-field="post_reboot_wait_sec"
+                   onchange="updateStepField(this)">
+            <small class="text-muted">SSH/WinRM reconnect timeout per reboot. Default 300.</small>
+          </div>
+        </div>
       </div>
     </div>`;
 }
@@ -447,6 +469,9 @@ function updateStepField(el) {
   let val = el.value;
   if (field === 'cwd' || field === 'log_path' || field === 'success_regex') {
     val = val.trim() === '' ? null : val;
+  } else if (field === 'expected_reboots' || field === 'post_reboot_wait_sec') {
+    const n = parseInt(val, 10);
+    val = (Number.isFinite(n) && n > 0) ? n : null;
   }
   arr[idx][field] = val;
   setSteps(list, arr);
@@ -545,6 +570,12 @@ function cleanStep(s) {
   if (s.cwd) out.cwd = s.cwd;
   if (s.log_path) out.log_path = s.log_path;
   if (s.success_regex) out.success_regex = s.success_regex;
+  if (typeof s.expected_reboots === 'number' && s.expected_reboots > 0) {
+    out.expected_reboots = s.expected_reboots;
+    if (typeof s.post_reboot_wait_sec === 'number' && s.post_reboot_wait_sec > 0) {
+      out.post_reboot_wait_sec = s.post_reboot_wait_sec;
+    }
+  }
   return out;
 }
 
@@ -553,6 +584,13 @@ function validateStepList(arr, label) {
     const s = arr[i];
     if (!s.cmd || !s.cmd.trim()) return `${label} step ${i + 1}: command is required`;
     if (s.where === 'orchestrator' && s.log_path) return `${label} step ${i + 1}: log_path not allowed when where=orchestrator`;
+    if (s.where === 'orchestrator' && s.expected_reboots) return `${label} step ${i + 1}: expected_reboots not allowed when where=orchestrator`;
+    if (s.expected_reboots != null && (!Number.isInteger(s.expected_reboots) || s.expected_reboots < 0)) {
+      return `${label} step ${i + 1}: expected_reboots must be a non-negative integer`;
+    }
+    if (s.post_reboot_wait_sec != null && (!Number.isInteger(s.post_reboot_wait_sec) || s.post_reboot_wait_sec <= 0)) {
+      return `${label} step ${i + 1}: post_reboot_wait_sec must be a positive integer`;
+    }
     if (s.success_regex) {
       try { new RegExp(s.success_regex); }
       catch { return `${label} step ${i + 1}: success_regex is not a valid regex`; }

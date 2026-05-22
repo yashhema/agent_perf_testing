@@ -268,14 +268,35 @@ def run_agent_uninstall(
         }
 
     executor = _build_executor(server)
+    executor_box = [executor]
+
+    def _reboot_handler(wait_sec):
+        """Uninstall-path reboot handler — same pattern as admin._attempt_uninstall_agents.
+        Sleeps grace, waits for SSH (port 22) or WinRM (port 5985) back,
+        rebuilds executor, returns it for subsequent steps."""
+        from orchestrator.core.baseline_execution import (
+            POST_POWER_GRACE_SEC, wait_for_ssh,
+        )
+        import time as _time
+        try:
+            executor_box[0].close()
+        except Exception:
+            pass
+        os_fam = server.os_family.value if server.os_family else "linux"
+        _time.sleep(POST_POWER_GRACE_SEC)
+        wait_for_ssh(server.ip_address, os_family=os_fam, timeout_sec=wait_sec)
+        executor_box[0] = _build_executor(server)
+        return executor_box[0]
+
     try:
         timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
         result = run_command_list(
             installer.uninstall_command,
-            executor=executor,
+            executor=executor_box[0],
             placeholders={},
             log_dir=None,
             timeout_sec=timeout,
+            reboot_handler=_reboot_handler,
         )
         message = (
             f"Uninstall succeeded ({len(result.executions)} step(s))"
@@ -284,7 +305,7 @@ def run_agent_uninstall(
             f"{result.failure_reason}"
         )
         recheck = check_os_clean(
-            session, server, close_executor=False, _executor=executor,
+            session, server, close_executor=False, _executor=executor_box[0],
         )
         return {
             "agent_id": agent_id,
@@ -294,6 +315,6 @@ def run_agent_uninstall(
         }
     finally:
         try:
-            executor.close()
+            executor_box[0].close()
         except Exception:
             pass

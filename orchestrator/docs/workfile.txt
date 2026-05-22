@@ -1016,3 +1016,91 @@ tests aren't hindered" is NOT actually true with the button alone.
 
 UI counterpart will follow in a separate change once this CLI is
 validated end-to-end.
+
+================================================================
+2026-05-22 -- Agent installer reboot-aware commands: UI fields +
+              uninstall-path reboot handler
+================================================================
+
+Backend reboot support (expected_reboots / post_reboot_wait_sec per
+command, plus connection-drop tolerance and reboot_handler loop in
+core/agent_installer_runner.py) was already in place and wired up by
+core/test_batch_worker.py for the main install flow. Two gaps closed
+in this change:
+
+A. UI fields in templates/admin/agent_installers.html
+   --------------------------------------------------
+   stepCardHtml: appended a new row with two inputs --
+     - Expected Reboots (data-field=expected_reboots, type=number
+       min=0). Disabled when where=orchestrator. onchange re-renders
+       the card so the post-wait input enables/disables correctly.
+     - Post-Reboot Wait (sec) (data-field=post_reboot_wait_sec,
+       type=number min=1, placeholder 300). Disabled when
+       expected_reboots == 0 or where=orchestrator.
+   updateStepField: int-parse branch for both new fields; blank or
+     <= 0 stored as null (so cleanStep omits them).
+   cleanStep: emits expected_reboots only when > 0; emits
+     post_reboot_wait_sec only when also > 0 (default 300 stays
+     implicit in backend).
+   validateStepList: orchestrator+expected_reboots combo rejected
+     client-side (matches backend validator); both fields must be
+     non-negative / positive integers respectively.
+   Storage shape unchanged -- backend already accepted both fields,
+   no API/DB change.
+
+B. reboot_handler in the two uninstall callers
+   --------------------------------------------
+   Before: api/admin.py:_attempt_uninstall_agents and
+   services/clean_os_check.py:_uninstall_agent_recheck called
+   run_command_list without reboot_handler. If any uninstall step
+   set expected_reboots > 0 the runner raised.
+
+   Both now build a reboot_handler closure that:
+     1. closes the dead executor,
+     2. sleeps core.baseline_execution.POST_POWER_GRACE_SEC (30s --
+        matches the canonical post-revert ladder; needed because
+        Windows WinRM listener binds well after the OS reports up),
+     3. calls core.baseline_execution.wait_for_ssh(host, os_family,
+        timeout_sec=wait_sec). That helper picks port 22 for Linux
+        and port 5985 for Windows, so it covers both transports
+        despite the legacy "wait_for_ssh" name.
+     4. rebuilds the executor with the same credentials and returns
+        it via an executor_box[0] mutable closure so subsequent
+        steps in the command list pick up the fresh session.
+
+   Chose plain wait_for_ssh over post_revert_wait_for_ssh (which is
+   what test_batch_worker uses): the latter needs a hypervisor
+   provider for its hard-reset recovery ladder, and the uninstall
+   sites don't have one in scope. An uninstall-triggered reboot is
+   a normal guest reboot -- if the OS doesn't come back on its own
+   there's no snapshot to revert to anyway. Operator can rerun.
+
+   admin.py:_attempt_uninstall_agents:
+     - executor_box hoisted above the per-agent for-loop so a reboot
+       inside agent N's uninstall keeps the live executor for agent
+       N+1 (and for the caller's post-loop re-detect).
+     - Function signature unchanged but now RETURNS the live
+       executor. Docstring updated to note callers must rebind.
+     - Both call sites (admin.py:961 check_os_clean auto_fix branch,
+       admin.py:1781 _check_no_agents_running_inline) updated to
+       `executor = _attempt_uninstall_agents(...)`.
+
+   services/clean_os_check.py:_uninstall_agent_recheck:
+     - executor_box rebinding pattern.
+     - check_os_clean(_executor=...) at the bottom now passes
+       executor_box[0] (was executor -- which would be stale after
+       a reboot).
+     - finally block closes executor_box[0] (live one), not the
+       original executor (already closed by reboot_handler).
+
+   Net: any installer can now mark a step `expected_reboots: N`
+   (and optionally `post_reboot_wait_sec: <seconds>`) and the
+   runner+UI+uninstall paths all handle it for both Windows
+   (WinRM, port 5985) and Linux (SSH, port 22).
+
+Files changed:
+  orchestrator/src/orchestrator/templates/admin/agent_installers.html
+  orchestrator/src/orchestrator/api/admin.py
+  orchestrator/src/orchestrator/services/clean_os_check.py
+
+No DB migration, no schema change, no new dependency.
