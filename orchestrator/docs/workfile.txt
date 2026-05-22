@@ -1104,3 +1104,58 @@ Files changed:
   orchestrator/src/orchestrator/services/clean_os_check.py
 
 No DB migration, no schema change, no new dependency.
+
+================================================================
+2026-05-22 -- verify_agent_installer.py: reboot-aware install+uninstall
+================================================================
+
+Follow-up to the same-day reboot work. setup/verify_agent_installer.py
+exists to mirror the production install/uninstall flow end-to-end so
+admins can validate an installer against a real target. After the
+backend gained per-step expected_reboots support, the verify script
+was the only remaining caller of run_command_list with no reboot
+handler -- a reboot-marked step would have raised here even though
+production would have handled it.
+
+The script now mirrors prod EXACTLY for each leg:
+
+  install path (modes 1 + 2)
+    -> _install_reboot_handler uses post_revert_wait_for_ssh(provider,
+       server_ref, host, os_family, timeout_sec=wait_sec) -- the full
+       grace + recovery ladder (power_on / hard_reset). Same helper
+       test_batch_worker._reboot_handler uses for the real run.
+
+  uninstall path (modes 1 + 3)
+    -> _uninstall_reboot_handler uses POST_POWER_GRACE_SEC sleep +
+       bare wait_for_ssh(host, os_family, timeout_sec=wait_sec).
+       Same pattern as the prod uninstall callers
+       (admin._attempt_uninstall_agents,
+        clean_os_check._uninstall_agent_recheck) -- no hypervisor
+       provider needed; uninstall reboot is a guest reboot, not a
+       snapshot revert.
+
+Mechanics:
+- revert_to_os now RETURNS the hypervisor provider (was discarded).
+  Caller in mode 1/2 captures it and closes it over in the install
+  handler.
+- executor_box = [executor] pattern; each reboot handler closes the
+  dead session, runs the appropriate wait helper, rebuilds the
+  executor with the same credentials, mutates executor_box[0],
+  returns the new executor.
+- After each run_command_list call we reassign
+  `executor = executor_box[0]` so subsequent run_single /
+  detection_stage / version-check calls (which read the local
+  `executor` var, not executor_box) pick up the live session.
+- Mode 3 (uninstall-only, no revert -> no provider) gets only the
+  bare uninstall handler -- still consistent with prod uninstall.
+- Both install and uninstall lambdas now pass executor_box[0] (not
+  executor) so on subsequent reboot iterations within the same
+  command list, the runner has the freshest session reference.
+
+Net: the verify script can validate any installer that uses
+expected_reboots / post_reboot_wait_sec on either Windows (WinRM)
+or Linux (SSH), and its handling of the reboot is byte-for-byte
+the same code path production uses for the same leg.
+
+Files changed:
+  setup/verify_agent_installer.py

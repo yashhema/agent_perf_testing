@@ -450,6 +450,7 @@ def revert_to_os(session, credentials, server, snap):
             f"Server unreachable after revert: {e}. Check hypervisor console."
         )
     _ok("Revert complete, server reachable.")
+    return provider
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +778,34 @@ def main():
             timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
             placeholders = build_placeholders(installer)
 
+            # Mode 3 has no revert and no hypervisor provider in scope.
+            # Uninstall-side reboots use the bare wait_for_ssh + grace
+            # pattern -- same as the production uninstall paths
+            # (admin._attempt_uninstall_agents, clean_os_check._uninstall_agent_recheck).
+            executor_box = [executor]
+
+            def _uninstall_reboot_handler(wait_sec, _server=server):
+                from orchestrator.core.baseline_execution import (
+                    POST_POWER_GRACE_SEC, wait_for_ssh,
+                )
+                import time as _time
+                try:
+                    executor_box[0].close()
+                except Exception:
+                    pass
+                os_fam = (
+                    _server.os_family.value
+                    if hasattr(_server.os_family, "value") else _server.os_family
+                )
+                _time.sleep(POST_POWER_GRACE_SEC)
+                wait_for_ssh(_server.ip_address, os_family=os_fam, timeout_sec=wait_sec)
+                cred2 = credentials.get_server_credential(_server.id, os_fam)
+                executor_box[0] = create_executor(
+                    os_family=os_fam, host=_server.ip_address,
+                    username=cred2.username, password=cred2.password,
+                )
+                return executor_box[0]
+
             # Pre-check: warn (but do not fail) if nothing is there to
             # uninstall -- the admin may still want to confirm the
             # uninstall command is a safe no-op.
@@ -804,10 +833,12 @@ def main():
                 "uninstall_command", run_root / "01_uninstall",
                 lambda d: run_command_list(
                     installer.uninstall_command,
-                    executor=executor, placeholders=placeholders,
+                    executor=executor_box[0], placeholders=placeholders,
                     log_dir=d, timeout_sec=timeout,
+                    reboot_handler=_uninstall_reboot_handler,
                 ),
             )
+            executor = executor_box[0]  # may have been rebuilt
             detection_stage(
                 session, executor, server, agent, installer,
                 expect_clean=True, label="post-uninstall",
@@ -827,7 +858,7 @@ def main():
         if not _ask_yes_no("Proceed?", default_yes=True):
             _info("User declined. Exiting.")
             return 0
-        revert_to_os(session, credentials, server, snap)
+        provider = revert_to_os(session, credentials, server, snap)
 
         # Fresh executor AFTER revert (IP may have changed).
         session.refresh(server)
@@ -843,6 +874,60 @@ def main():
 
         timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
         placeholders = build_placeholders(installer)
+
+        # Reboot-aware execution. Mirror prod exactly:
+        #   install path  -> post_revert_wait_for_ssh full ladder
+        #                    (matches test_batch_worker._reboot_handler)
+        #   uninstall path -> bare wait_for_ssh + grace
+        #                    (matches admin._attempt_uninstall_agents +
+        #                     clean_os_check._uninstall_agent_recheck)
+        # executor_box lets the handler closure rebuild the session
+        # in-place; we reassign `executor` after each reboot-capable
+        # call so subsequent run_single / detection_stage uses the live one.
+        executor_box = [executor]
+
+        def _install_reboot_handler(wait_sec, _server=server, _provider=provider):
+            from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
+            try:
+                executor_box[0].close()
+            except Exception:
+                pass
+            os_fam = (
+                _server.os_family.value
+                if hasattr(_server.os_family, "value") else _server.os_family
+            )
+            post_revert_wait_for_ssh(
+                _provider, _server.server_infra_ref, _server.ip_address,
+                os_fam, timeout_sec=wait_sec,
+            )
+            cred2 = credentials.get_server_credential(_server.id, os_fam)
+            executor_box[0] = create_executor(
+                os_family=os_fam, host=_server.ip_address,
+                username=cred2.username, password=cred2.password,
+            )
+            return executor_box[0]
+
+        def _uninstall_reboot_handler(wait_sec, _server=server):
+            from orchestrator.core.baseline_execution import (
+                POST_POWER_GRACE_SEC, wait_for_ssh,
+            )
+            import time as _time
+            try:
+                executor_box[0].close()
+            except Exception:
+                pass
+            os_fam = (
+                _server.os_family.value
+                if hasattr(_server.os_family, "value") else _server.os_family
+            )
+            _time.sleep(POST_POWER_GRACE_SEC)
+            wait_for_ssh(_server.ip_address, os_family=os_fam, timeout_sec=wait_sec)
+            cred2 = credentials.get_server_credential(_server.id, os_fam)
+            executor_box[0] = create_executor(
+                os_family=os_fam, host=_server.ip_address,
+                username=cred2.username, password=cred2.password,
+            )
+            return executor_box[0]
 
         # -------- (a) pre-check detection: should be clean --------
         detection_stage(
@@ -900,10 +985,12 @@ def main():
             "install_command", run_root / "05_install",
             lambda d: run_command_list(
                 installer.install_command,
-                executor=executor, placeholders=placeholders,
+                executor=executor_box[0], placeholders=placeholders,
                 log_dir=d, timeout_sec=timeout,
+                reboot_handler=_install_reboot_handler,
             ),
         )
+        executor = executor_box[0]  # may have been rebuilt by reboot handler
 
         # -------- (f) status_command --------
         run_step(
@@ -941,10 +1028,12 @@ def main():
                 "uninstall_command", run_root / "07_uninstall",
                 lambda d: run_command_list(
                     installer.uninstall_command,
-                    executor=executor, placeholders=placeholders,
+                    executor=executor_box[0], placeholders=placeholders,
                     log_dir=d, timeout_sec=timeout,
+                    reboot_handler=_uninstall_reboot_handler,
                 ),
             )
+            executor = executor_box[0]  # may have been rebuilt
             detection_stage(
                 session, executor, server, agent, installer,
                 expect_clean=True, label="post-uninstall",
