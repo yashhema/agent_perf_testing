@@ -41,10 +41,11 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from orchestrator.infra.remote_executor import CommandResult, RemoteExecutor
 
@@ -400,3 +401,435 @@ def run_single(
         executor=executor, placeholders=placeholders,
         secrets=secrets, log_dir=log_dir, timeout_sec=timeout_sec,
     )
+
+
+# ===========================================================================
+# Step list — SingleTime Setup / Live Action
+# (AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md §4.0/§6)
+#
+# A "step" is a command one-liner OR a pasted script, runs on target or
+# orchestrator, has its own success_regex and on_failure policy. Per-agent
+# parameters are injected as environment variables (per-key + the combined
+# AGENT_PARAMS_JSON); script steps get a generated language preamble that
+# maps those env vars into native, typed variables. Secret values are
+# redacted from all captured output.
+# ===========================================================================
+
+_STEP_KNOWN_KEYS = {"cmd", "script", "language", "where", "success_regex",
+                    "timeout_sec", "on_failure"}
+_LANGS = {"python", "bash", "powershell"}
+_ON_FAILURE = {"abort", "continue"}
+
+
+@dataclass
+class StepExecution:
+    index: int
+    kind: str                        # "command" | "script"
+    where: str
+    label: str                       # the cmd (redacted) or "<lang> script"
+    exit_code: int
+    stdout: str
+    stderr: str
+    regex_matched: Optional[bool]
+    on_failure: str
+    duration_sec: float
+    failure_reason: Optional[str] = None
+
+    @property
+    def success(self) -> bool:
+        return self.failure_reason is None
+
+
+@dataclass
+class StepListResult:
+    executions: List[StepExecution] = field(default_factory=list)
+    success: bool = True
+    failed_index: Optional[int] = None
+    failure_reason: Optional[str] = None
+
+
+def _orchestrator_os() -> str:
+    return "windows" if os.name == "nt" else "linux"
+
+
+def _validate_step(obj: Any, index: int) -> dict:
+    if not isinstance(obj, dict):
+        raise CommandValidationError(f"step[{index}] is not an object: {obj!r}")
+    has_cmd = bool(obj.get("cmd"))
+    has_script = bool(obj.get("script"))
+    if has_cmd == has_script:
+        raise CommandValidationError(
+            f"step[{index}] must have exactly one of 'cmd' or 'script'"
+        )
+    where = obj.get("where", "target")
+    if where not in ("target", "orchestrator"):
+        raise CommandValidationError(
+            f"step[{index}].where must be 'target' or 'orchestrator', got {where!r}"
+        )
+    language = obj.get("language")
+    if has_script:
+        if language not in _LANGS:
+            raise CommandValidationError(
+                f"step[{index}].language must be one of {sorted(_LANGS)} for a script step"
+            )
+    success_regex = obj.get("success_regex")
+    if success_regex is not None:
+        if not isinstance(success_regex, str):
+            raise CommandValidationError(f"step[{index}].success_regex must be a string or null")
+        try:
+            re.compile(success_regex)
+        except re.error as e:
+            raise CommandValidationError(
+                f"step[{index}].success_regex is not a valid regex: {e}"
+            )
+    on_failure = obj.get("on_failure", "abort")
+    if on_failure not in _ON_FAILURE:
+        raise CommandValidationError(
+            f"step[{index}].on_failure must be 'abort' or 'continue', got {on_failure!r}"
+        )
+    timeout_sec = obj.get("timeout_sec")
+    if timeout_sec is not None and (not isinstance(timeout_sec, int) or timeout_sec <= 0):
+        raise CommandValidationError(f"step[{index}].timeout_sec must be a positive integer or null")
+    unknown = set(obj.keys()) - _STEP_KNOWN_KEYS
+    if unknown:
+        raise CommandValidationError(f"step[{index}] has unknown keys: {sorted(unknown)}")
+    return {
+        "kind": "script" if has_script else "command",
+        "cmd": obj.get("cmd"),
+        "script": obj.get("script"),
+        "language": language,
+        "where": where,
+        "success_regex": success_regex,
+        "on_failure": on_failure,
+        "timeout_sec": timeout_sec,
+    }
+
+
+def _build_preamble(language: str, param_types: Dict[str, str]) -> str:
+    """Generate a language preamble that reads each parameter from the
+    environment into a native, typed variable. bash needs none (env is
+    already present)."""
+    if not param_types:
+        return ""
+    if language == "python":
+        lines = ["import os as _os, json as _json"]
+        for key, dt in param_types.items():
+            if dt == "int":
+                lines.append(f'{key} = int(_os.environ["{key}"]) if _os.environ.get("{key}", "") != "" else None')
+            elif dt == "float":
+                lines.append(f'{key} = float(_os.environ["{key}"]) if _os.environ.get("{key}", "") != "" else None')
+            elif dt == "bool":
+                lines.append(f'{key} = _os.environ.get("{key}", "").strip().lower() in ("true","1","yes","on")')
+            else:
+                lines.append(f'{key} = _os.environ.get("{key}")')
+        return "\n".join(lines) + "\n# ---- operator script below ----\n"
+    if language == "powershell":
+        lines = []
+        for key, dt in param_types.items():
+            if dt == "int":
+                lines.append(f'[int]${key} = $env:{key}')
+            elif dt == "float":
+                lines.append(f'[double]${key} = $env:{key}')
+            elif dt == "bool":
+                lines.append(f'${key} = @("true","1","yes","on") -contains ($env:{key}).ToString().ToLower()')
+            else:
+                lines.append(f'${key} = $env:{key}')
+        return "\n".join(lines) + "\n# ---- operator script below ----\n"
+    # bash and anything else: values already in the environment
+    return ""
+
+
+def _interp_and_ext(language: str, effective_os: str) -> tuple:
+    """Return (interpreter_command_str, file_extension) for a script step."""
+    if language == "python":
+        interp = "python" if effective_os == "windows" else "python3"
+        return interp, ".py"
+    if language == "bash":
+        return "bash", ".sh"
+    if language == "powershell":
+        interp = ("powershell -ExecutionPolicy Bypass -File"
+                  if effective_os == "windows" else "pwsh -File")
+        return interp, ".ps1"
+    raise CommandValidationError(f"no interpreter for language {language!r}")
+
+
+def _sh_single_quote(v: str) -> str:
+    return "'" + v.replace("'", "'\\''") + "'"
+
+
+def _target_env_prefix(os_family: str, env: Dict[str, str]) -> str:
+    """Shell prefix that sets env vars for a target command/interpreter."""
+    if not env:
+        return ""
+    if os_family == "windows":
+        # cmd.exe: `set "K=V"&& ...`
+        return "".join(f'set "{k}={v}"&& ' for k, v in env.items())
+    # linux/unix bash: `export K='V'; ...`
+    return "".join(f"export {k}={_sh_single_quote(v)}; " for k, v in env.items())
+
+
+def _redact(text: str, values: List[str]) -> str:
+    if not text or not values:
+        return text or ""
+    for v in values:
+        if v:
+            text = text.replace(v, "<redacted>")
+    return text
+
+
+def _run_orchestrator_with_env(cmd: str, env: Dict[str, str],
+                               cwd: Optional[str], timeout_sec: int) -> CommandResult:
+    full_env = os.environ.copy()
+    full_env.update(env or {})
+    try:
+        proc = subprocess.run(cmd, shell=True, cwd=cwd, env=full_env,
+                              capture_output=True, text=True, timeout=timeout_sec)
+        return CommandResult(exit_code=proc.returncode,
+                             stdout=proc.stdout or "", stderr=proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        return CommandResult(exit_code=124, stdout="", stderr=f"timeout after {timeout_sec}s")
+
+
+def _run_orchestrator_script(full_script: str, language: str, env: Dict[str, str],
+                             timeout_sec: int) -> CommandResult:
+    interp, ext = _interp_and_ext(language, _orchestrator_os())
+    full_env = os.environ.copy()
+    full_env.update(env or {})
+    tmp = tempfile.NamedTemporaryFile("w", suffix=ext, delete=False, encoding="utf-8")
+    try:
+        tmp.write(full_script)
+        tmp.close()
+        argv = interp.split() + [tmp.name]
+        proc = subprocess.run(argv, env=full_env, capture_output=True,
+                              text=True, timeout=timeout_sec)
+        return CommandResult(exit_code=proc.returncode,
+                             stdout=proc.stdout or "", stderr=proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        return CommandResult(exit_code=124, stdout="", stderr=f"timeout after {timeout_sec}s")
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
+def _run_target_script(executor: RemoteExecutor, full_script: str, language: str,
+                       os_family: str, env: Dict[str, str], index: int,
+                       timeout_sec: int) -> CommandResult:
+    interp, ext = _interp_and_ext(language, os_family)
+    if os_family == "windows":
+        remote = f"C:\\Windows\\Temp\\agent_step_{index}{ext}"
+    else:
+        remote = f"/tmp/agent_step_{index}{ext}"
+    local = tempfile.NamedTemporaryFile("w", suffix=ext, delete=False, encoding="utf-8")
+    try:
+        local.write(full_script)
+        local.close()
+        executor.upload(local.name, remote)
+    finally:
+        try:
+            os.unlink(local.name)
+        except OSError:
+            pass
+    prefix = _target_env_prefix(os_family, env)
+    return executor.execute(f"{prefix}{interp} {remote}", timeout_sec=timeout_sec)
+
+
+def run_step_list(
+    steps: Optional[List[dict]],
+    *,
+    executor: Optional[RemoteExecutor],
+    os_family: str,
+    env: Optional[Dict[str, str]] = None,
+    param_types: Optional[Dict[str, str]] = None,
+    redact_values: Optional[List[str]] = None,
+    log_dir: Optional[Path] = None,
+    timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+) -> StepListResult:
+    """Execute a SingleTime Setup / Live Action step list.
+
+    - env: per-key environment map (string values) injected into every step;
+      typically includes AGENT_PARAMS_JSON.
+    - param_types: {datakey: datatype} used to build the script preamble.
+    - os_family: the TARGET OS ('linux'/'windows'); orchestrator steps use the
+      orchestrator host's own OS.
+    - redact_values: secret strings masked in all captured output.
+    - on_failure per step: 'abort' stops the list (fail); 'continue' records
+      the failure and proceeds.
+    """
+    result = StepListResult()
+    if not steps:
+        return result
+    env = env or {}
+    param_types = param_types or {}
+    redact_values = redact_values or []
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+    normalized = [_validate_step(obj, i) for i, obj in enumerate(steps)]
+
+    for index, st in enumerate(normalized):
+        start = time.monotonic()
+        step_timeout = st["timeout_sec"] or timeout_sec
+        where = st["where"]
+        label = (f"<{st['language']} script>" if st["kind"] == "script"
+                 else _redact(st["cmd"], redact_values))
+
+        try:
+            if st["kind"] == "command":
+                if where == "orchestrator":
+                    res = _run_orchestrator_with_env(st["cmd"], env, None, step_timeout)
+                else:
+                    if executor is None:
+                        raise CommandValidationError(
+                            f"step[{index}] where='target' but no executor provided")
+                    prefix = _target_env_prefix(os_family, env)
+                    res = executor.execute(f"{prefix}{st['cmd']}", timeout_sec=step_timeout)
+            else:  # script
+                full = _build_preamble(st["language"], param_types) + (st["script"] or "")
+                if where == "orchestrator":
+                    res = _run_orchestrator_script(full, st["language"], env, step_timeout)
+                else:
+                    if executor is None:
+                        raise CommandValidationError(
+                            f"step[{index}] where='target' but no executor provided")
+                    res = _run_target_script(executor, full, st["language"],
+                                             os_family, env, index, step_timeout)
+        except Exception as e:  # noqa: BLE001 — capture as step failure
+            res = CommandResult(exit_code=1, stdout="", stderr=str(e))
+
+        stdout = _redact(res.stdout or "", redact_values)
+        stderr = _redact(res.stderr or "", redact_values)
+
+        if log_dir is not None:
+            try:
+                (log_dir / f"{index}.stdout").write_text(stdout, encoding="utf-8")
+                (log_dir / f"{index}.stderr").write_text(stderr, encoding="utf-8")
+            except Exception as e:  # noqa: BLE001
+                logger.debug("step log persistence failed: %s", e)
+
+        regex_matched: Optional[bool] = None
+        failure_reason: Optional[str] = None
+        if not res.success:
+            failure_reason = f"exit={res.exit_code}"
+        elif st["success_regex"]:
+            combined = stdout + "\n" + stderr
+            regex_matched = re.search(st["success_regex"], combined) is not None
+            if not regex_matched:
+                failure_reason = f"success_regex {st['success_regex']!r} did not match output"
+
+        result.executions.append(StepExecution(
+            index=index, kind=st["kind"], where=where, label=label,
+            exit_code=res.exit_code, stdout=stdout, stderr=stderr,
+            regex_matched=regex_matched, on_failure=st["on_failure"],
+            duration_sec=time.monotonic() - start, failure_reason=failure_reason,
+        ))
+
+        if failure_reason:
+            if st["on_failure"] == "abort":
+                result.success = False
+                result.failed_index = index
+                result.failure_reason = failure_reason
+                return result
+            logger.warning("step[%d] failed (%s) but on_failure=continue; proceeding",
+                           index, failure_reason)
+
+    # Any continue-mode failures still mark the overall run as failed, but we
+    # ran every step. Report the first failed index for diagnostics.
+    failed = [e for e in result.executions if not e.success]
+    if failed:
+        result.success = False
+        result.failed_index = failed[0].index
+        result.failure_reason = (f"{len(failed)} step(s) failed "
+                                 f"(on_failure=continue): "
+                                 f"{failed[0].failure_reason}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Persist-time validators (no execution) — reused by the API + UI mirror
+# ---------------------------------------------------------------------------
+def validate_steps(steps: Any) -> None:
+    """Validate a step list shape without executing. Raises on error."""
+    if steps is None:
+        return
+    if not isinstance(steps, list):
+        raise CommandValidationError("steps must be a list")
+    for i, obj in enumerate(steps):
+        _validate_step(obj, i)
+
+
+def validate_singletime_setup(cfg: Any) -> None:
+    if cfg is None:
+        return
+    if not isinstance(cfg, dict):
+        raise CommandValidationError("singletime_setup must be an object")
+    extra = set(cfg) - {"steps"}
+    if extra:
+        raise CommandValidationError(f"singletime_setup has unknown keys: {sorted(extra)}")
+    validate_steps(cfg.get("steps"))
+
+
+def validate_live_action(cfg: Any) -> None:
+    if cfg is None:
+        return
+    if not isinstance(cfg, dict):
+        raise CommandValidationError("live_action must be an object")
+    extra = set(cfg) - {"number_of_cycles", "wait_time_sec", "steps"}
+    if extra:
+        raise CommandValidationError(f"live_action has unknown keys: {sorted(extra)}")
+    n = cfg.get("number_of_cycles", 1)
+    if not isinstance(n, int) or n < 1:
+        raise CommandValidationError("live_action.number_of_cycles must be an integer >= 1")
+    w = cfg.get("wait_time_sec", 0)
+    if not isinstance(w, (int, float)) or w < 0:
+        raise CommandValidationError("live_action.wait_time_sec must be a number >= 0")
+    validate_steps(cfg.get("steps"))
+
+
+def run_live_action(
+    config: Optional[dict],
+    *,
+    executor: Optional[RemoteExecutor],
+    os_family: str,
+    env: Optional[Dict[str, str]] = None,
+    param_types: Optional[Dict[str, str]] = None,
+    redact_values: Optional[List[str]] = None,
+    log_dir: Optional[Path] = None,
+    timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+    stop_check: Optional[Callable[[], bool]] = None,
+) -> List[StepListResult]:
+    """Run a Live Action config: repeat its step list `number_of_cycles`
+    times with `wait_time_sec` between cycles.
+
+    - `stop_check`, if given, is polled before each cycle; returning True
+      stops the loop early (used so a caller can bound the action).
+    - A cycle that fails on an `abort` step stops the whole action; a
+      `continue`-only failure proceeds to the next cycle.
+    Returns one StepListResult per cycle actually run.
+    """
+    if not config:
+        return []
+    cycles = int(config.get("number_of_cycles", 1))
+    wait = config.get("wait_time_sec", 0)
+    steps = config.get("steps") or []
+    results: List[StepListResult] = []
+    for c in range(cycles):
+        if stop_check and stop_check():
+            logger.info("live action stopped early before cycle %d/%d", c + 1, cycles)
+            break
+        cycle_log = (log_dir / f"cycle{c + 1}") if log_dir else None
+        r = run_step_list(steps, executor=executor, os_family=os_family, env=env,
+                          param_types=param_types, redact_values=redact_values,
+                          log_dir=cycle_log, timeout_sec=timeout_sec)
+        results.append(r)
+        if not r.success and any(
+            (not e.success and e.on_failure == "abort") for e in r.executions
+        ):
+            logger.warning("live action cycle %d/%d hit an abort failure; stopping",
+                           c + 1, cycles)
+            break
+        if c < cycles - 1:
+            sleep(wait)
+    return results

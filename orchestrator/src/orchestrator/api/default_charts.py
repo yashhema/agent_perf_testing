@@ -217,8 +217,17 @@ def _resolve_initial_stats_paths(session: Session, run_id: int, server_id: int,
 
 def _build_chart(session: Session, run_id: int, server: ServerORM,
                  lp: LoadProfileORM, metric: str,
-                 agents: List[AgentORM]) -> Dict[str, Any]:
-    """Assemble one chart's series + stats for (server, load_profile, metric)."""
+                 agents: List[AgentORM],
+                 include_cycles: bool = False) -> Dict[str, Any]:
+    """Assemble one chart's series + stats for (server, load_profile, metric).
+
+    When ``include_cycles`` is True, each series additionally carries a
+    ``cycles`` list — one entry per cycle with that cycle's own
+    ``{cycle, x, y, stats}`` (x/y bucketed for the single cycle, stats
+    computed on that cycle's raw samples). This is opt-in so the existing
+    API endpoint and live UI (which only want the mean-of-cycles view)
+    keep their original payload shape.
+    """
     target = (session.query(BaselineTestRunTargetORM)
               .filter(BaselineTestRunTargetORM.baseline_test_run_id == run_id,
                       BaselineTestRunTargetORM.target_id == server.id)
@@ -238,22 +247,34 @@ def _build_chart(session: Session, run_id: int, server: ServerORM,
     init_per_cycle: List[List[Tuple[float, float]]] = []
     agent_per_cycle: Dict[int, List[List[Tuple[float, float]]]] = {a.id: [] for a in agents}
 
+    # Same samples keyed by cycle number, for the optional per-cycle breakdown.
+    # The mean/pooled computations below don't care about cycle identity, so
+    # these run alongside the existing lists without changing their behaviour.
+    base_by_cycle: Dict[int, List[Tuple[float, float]]] = {}
+    init_by_cycle: Dict[int, List[Tuple[float, float]]] = {}
+    agent_by_cycle: Dict[int, Dict[int, List[Tuple[float, float]]]] = {a.id: {} for a in agents}
+
     for cyc in cycles:
         # Base
         path = base_paths.get(cyc) or (next(iter(base_paths.values()), None))
         stats = _load_stats_file(path) if path else None
         if stats:
-            base_per_cycle.append(_system_samples(stats, metric))
+            samples = _system_samples(stats, metric)
+            base_per_cycle.append(samples)
+            base_by_cycle[cyc] = samples
 
         # Initial (system + agents pull from same file)
         path = initial_paths.get(cyc)
         stats = _load_stats_file(path) if path else None
         if stats:
-            init_per_cycle.append(_system_samples(stats, metric))
+            samples = _system_samples(stats, metric)
+            init_per_cycle.append(samples)
+            init_by_cycle[cyc] = samples
             for a in agents:
                 patterns, _ = _resolve_agent_patterns(session, a, server)
-                agent_per_cycle[a.id].append(
-                    _agent_samples(stats, metric, patterns, cpu_count))
+                a_samples = _agent_samples(stats, metric, patterns, cpu_count)
+                agent_per_cycle[a.id].append(a_samples)
+                agent_by_cycle[a.id][cyc] = a_samples
 
     metric_meta = next((m for m in SYSTEM_METRICS if m["key"] == metric), {})
     series: List[Dict[str, Any]] = []
@@ -282,6 +303,26 @@ def _build_chart(session: Session, run_id: int, server: ServerORM,
             "x": ax, "y": ay,
             "stats": _pooled_stats(agent_per_cycle[a.id]),
         })
+
+    if include_cycles:
+        def _per_cycle_payload(
+            by_cycle: Dict[int, List[Tuple[float, float]]]
+        ) -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
+            for c in cycles:
+                cyc_samples = by_cycle.get(c)
+                if not cyc_samples:
+                    continue
+                cx, cy = _bucket_mean([cyc_samples])
+                out.append({"cycle": c, "x": cx, "y": cy,
+                            "stats": _pooled_stats([cyc_samples])})
+            return out
+
+        # series order is fixed: [system_base, system_test, agent_0, agent_1, ...]
+        series[0]["cycles"] = _per_cycle_payload(base_by_cycle)
+        series[1]["cycles"] = _per_cycle_payload(init_by_cycle)
+        for idx, a in enumerate(agents):
+            series[2 + idx]["cycles"] = _per_cycle_payload(agent_by_cycle[a.id])
 
     return {
         "server_id": server.id,

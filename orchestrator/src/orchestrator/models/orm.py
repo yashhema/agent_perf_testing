@@ -700,6 +700,12 @@ class BaselineTestRunORM(Base):
     lab_id = Column(Integer, ForeignKey("labs.id"), nullable=False)
     scenario_id = Column(Integer, ForeignKey("scenarios.id"), nullable=False)
     test_type = Column(Enum(BaselineTestType), nullable=False)
+    # The "agent of interest" this test is run for — the join key for
+    # cross-test / cross-version comparison. Nullable in the DB for backward
+    # compatibility with existing runs (backfilled by
+    # setup/backfill_main_agent_id.py); the create API will require it for
+    # new runs once the comparison feature lands.
+    main_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     parent_run_id = Column(Integer, ForeignKey("baseline_test_runs.id"), nullable=True)
     state = Column(
         Enum(BaselineTestState), nullable=False, default=BaselineTestState.created,
@@ -717,6 +723,7 @@ class BaselineTestRunORM(Base):
     # Relationships
     lab = relationship("LabORM")
     scenario = relationship("ScenarioORM")
+    main_agent = relationship("AgentORM", foreign_keys=[main_agent_id])
     parent_run = relationship("BaselineTestRunORM", remote_side=[id], backref="child_runs")
     current_load_profile = relationship("LoadProfileORM", foreign_keys=[current_load_profile_id])
     comparison_results = relationship("ComparisonResultORM", back_populates="baseline_test_run")
@@ -946,6 +953,13 @@ class AgentInstallerORM(Base):
     uninstall_command = Column(JSON, nullable=True)      # list of command objects
     status_command = Column(Text, nullable=False)         # single command string
     command_timeout_sec = Column(Integer, nullable=True)
+    # SingleTime Setup (runs once between install and the load test) and Live
+    # Action (runs concurrently with the load test). Both are
+    # {"steps": [<step>...]} where a step is a command one-liner or a pasted
+    # script; live_action adds number_of_cycles / wait_time_sec. See
+    # AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md.
+    singletime_setup = Column(JSON, nullable=True)
+    live_action = Column(JSON, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     agent = relationship("AgentORM")

@@ -667,6 +667,41 @@ def run_step(label: str, log_dir: Path, fn):
     _ok(f"Stage '{label}' passed ({len(result.executions)} command(s))")
 
 
+def _render_step_executions(executions, step_label: str):
+    """Pretty-print StepExecution items (SingleTime Setup / Live Action)."""
+    for ex in executions:
+        _emit("")
+        _emit(f"  --- {step_label} [step {ex.index}] ---")
+        _emit(f"    [STEP]    {ex.label}  (kind={ex.kind}, where={ex.where}, "
+              f"on_failure={ex.on_failure})")
+        _emit(f"    [EXIT]    {ex.exit_code}")
+        _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
+        if ex.regex_matched is not None:
+            _emit(f"    [REGEX]   matched={ex.regex_matched}")
+        _emit("    --- stdout ---")
+        for line in (ex.stdout or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        _emit("    --- stderr ---")
+        for line in (ex.stderr or "").splitlines() or ["(empty)"]:
+            _emit(f"      {line}")
+        if ex.failure_reason:
+            _emit(f"    [FAIL]    {ex.failure_reason}")
+
+
+def run_step_stage(label: str, log_dir: Path, fn):
+    """Run a SingleTime/Live-Action step list stage (StepListResult)."""
+    _section(f"Stage: {label}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    result = fn(log_dir)
+    _render_step_executions(result.executions, label)
+    if not result.success:
+        raise CheckFailed(
+            f"Stage '{label}' failed: {result.failure_reason} "
+            f"(failed_index={result.failed_index})"
+        )
+    _ok(f"Stage '{label}' passed ({len(result.executions)} step(s))")
+
+
 # ---------------------------------------------------------------------------
 # Placeholders (mirror test_batch_worker._install_agent_once)
 # ---------------------------------------------------------------------------
@@ -706,7 +741,8 @@ def main():
     from orchestrator.config.credentials import CredentialsStore
     from orchestrator.config.settings import load_config
     from orchestrator.core.agent_installer_runner import (
-        run_command_list, run_single, DEFAULT_TIMEOUT_SEC,
+        run_command_list, run_single, run_step_list, run_live_action,
+        DEFAULT_TIMEOUT_SEC,
     )
     from orchestrator.infra.remote_executor import create_executor
     from orchestrator.models.database import SessionLocal, init_db
@@ -1011,6 +1047,53 @@ def main():
         # -------- (g.5) version check (read-only) --------
         _section("Version check - post-install")
         _run_version_check(session, executor, server, agent)
+
+        # -------- (g.6/g.7) SingleTime Setup + Live Action --------
+        # Mirror prod: SingleTime runs after install (before the load test);
+        # Live Action runs as a standalone verify pass here (no load test).
+        # Per-agent parameters are env-injected exactly as prod does.
+        os_family = server.os_family.value if server.os_family else "linux"
+        from orchestrator.config.agent_parameters import (
+            AgentParameterStore, build_injection, default_store_path,
+        )
+        _pstore = AgentParameterStore(default_store_path(cred_path))
+        la_env, la_ptypes, la_redact = build_injection(_pstore, agent.id)
+
+        st_cfg = installer.singletime_setup or {}
+        st_steps = st_cfg.get("steps") if isinstance(st_cfg, dict) else None
+        if st_steps:
+            run_step_stage(
+                "singletime_setup", run_root / "08_singletime_setup",
+                lambda d: run_step_list(
+                    st_steps, executor=executor, os_family=os_family,
+                    env=la_env, param_types=la_ptypes, redact_values=la_redact,
+                    log_dir=d, timeout_sec=timeout,
+                ),
+            )
+        else:
+            _info("Installer has no singletime_setup - skipping.")
+
+        la_cfg = installer.live_action or {}
+        if isinstance(la_cfg, dict) and la_cfg.get("steps"):
+            _section("Stage: live_action (standalone verify - cycles run back-to-back)")
+            la_dir = run_root / "09_live_action"
+            la_dir.mkdir(parents=True, exist_ok=True)
+            la_results = run_live_action(
+                la_cfg, executor=executor, os_family=os_family,
+                env=la_env, param_types=la_ptypes, redact_values=la_redact,
+                log_dir=la_dir, timeout_sec=timeout,
+            )
+            la_failed = False
+            for ci, r in enumerate(la_results, 1):
+                _render_step_executions(r.executions, f"live_action cycle {ci}")
+                if not r.success:
+                    la_failed = True
+            if la_failed:
+                raise CheckFailed(
+                    "Live Action verify failed (a cycle had a failing step)")
+            _ok(f"Live Action verified ({len(la_results)} cycle(s)).")
+        else:
+            _info("Installer has no live_action - skipping.")
 
         # -------- (h,i) uninstall and re-detect --------
         if install_only:

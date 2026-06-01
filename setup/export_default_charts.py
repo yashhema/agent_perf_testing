@@ -31,7 +31,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "orchestrator" / "src"
@@ -71,6 +71,11 @@ HEADER_FILL = PatternFill("solid", fgColor="305496")
 SUBHEADER_FILL = PatternFill("solid", fgColor="D9E1F2")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 BOLD = Font(bold=True)
+CYCLE_FONT = Font(italic=True, color="555555")
+
+# Vertical rows a 9cm-tall chart occupies — used to stack the mean chart and
+# the per-cycle charts down the right-hand column without overlap.
+CHART_ROW_SPAN = 18
 
 
 def _safe_sheet_name(name: str) -> str:
@@ -79,42 +84,37 @@ def _safe_sheet_name(name: str) -> str:
     return out[:31] or "Sheet"
 
 
-def _write_raw_block(ws, start_row: int, chart_data: Dict[str, Any]) -> Dict[str, int]:
-    """Write the raw data block for one (server x lp) onto a 'raw_<metric>' sheet.
+def _write_points_block(ws, start_row: int, title: str, subtitle: str,
+                        labels: List[str],
+                        series_xy: List[Tuple[List[float], List[float]]]
+                        ) -> Dict[str, Any]:
+    """Write a generic 'Time (s) + one column per series' table.
 
-    Returns row coordinates the chart sheet needs to build a Reference back
-    to this block: {header_row, data_first, data_last, n_series, next_row}.
+    Returns coordinates a chart Reference needs to point back at this block:
+    {header_row, data_first, data_last, n_series, has_data, next_row}.
     """
-    series = chart_data["series"]
-    server_name = chart_data["server_name"]
-    lp_name = chart_data["load_profile_name"]
-    metric_label = chart_data["metric_label"]
-    metric_unit = chart_data["metric_unit"]
-
-    title = f"{server_name}  ·  LP: {lp_name}  ·  {metric_label}"
     ws.cell(row=start_row, column=1, value=title).font = BOLD
-    cycles = chart_data.get("cycles") or []
-    ws.cell(row=start_row, column=6,
-            value=f"Cycles: {len(cycles)}  CPU cores: {chart_data.get('cpu_count')}"
-                  f"  Unit: {metric_unit or '-'}").font = Font(italic=True, color="555555")
+    if subtitle:
+        ws.cell(row=start_row, column=6, value=subtitle).font = CYCLE_FONT
 
     all_x: set = set()
-    for s in series:
-        all_x.update(int(x) for x in s.get("x") or [])
+    for xs, _ in series_xy:
+        all_x.update(int(x) for x in xs or [])
     times = sorted(all_x)
 
     header_row = start_row + 2
-    ws.cell(row=header_row, column=1, value="Time (s)").font = HEADER_FONT
-    ws.cell(row=header_row, column=1).fill = HEADER_FILL
-    for i, s in enumerate(series, start=2):
-        c = ws.cell(row=header_row, column=i, value=s["label"])
+    hc = ws.cell(row=header_row, column=1, value="Time (s)")
+    hc.font = HEADER_FONT
+    hc.fill = HEADER_FILL
+    for i, lbl in enumerate(labels, start=2):
+        c = ws.cell(row=header_row, column=i, value=lbl)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
 
     maps: List[Dict[int, float]] = []
-    for s in series:
+    for xs, ys in series_xy:
         m: Dict[int, float] = {}
-        for x, y in zip(s.get("x") or [], s.get("y") or []):
+        for x, y in zip(xs or [], ys or []):
             m[int(x)] = y
         maps.append(m)
 
@@ -127,85 +127,192 @@ def _write_raw_block(ws, start_row: int, chart_data: Dict[str, Any]) -> Dict[str
             if v is not None:
                 ws.cell(row=row, column=i, value=v)
     data_last = data_first + max(len(times), 1) - 1
-    if not times:
-        data_last = data_first
 
     return {
         "header_row": header_row,
         "data_first": data_first,
         "data_last": data_last,
-        "n_series": len(series),
+        "n_series": len(labels),
         "has_data": bool(times),
         "next_row": start_row + max(len(times) + 4, 6) + 2,
     }
 
 
-def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
-                       raw_ws, raw_coords: Dict[str, int]) -> int:
-    """Place one chart + stats table on the metric sheet.
+def _write_raw_block(ws, start_row: int, chart_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Write the mean-of-cycles block plus one block per cycle onto the raw sheet.
 
-    The chart references cells on `raw_ws` (separate sheet), so the chart
-    sheet stays clean — no inline raw data. Returns next free row.
+    Returns {"mean": coords, "cycles": [{"cycle", "coords"}...], "next_row"}.
+    """
+    series = chart_data["series"]
+    server_name = chart_data["server_name"]
+    lp_name = chart_data["load_profile_name"]
+    metric_label = chart_data["metric_label"]
+    metric_unit = chart_data["metric_unit"]
+    cycles = chart_data.get("cycles") or []
+
+    base_title = f"{server_name}  ·  LP: {lp_name}  ·  {metric_label}"
+    subtitle = (f"Cycles: {len(cycles)}  CPU cores: {chart_data.get('cpu_count')}"
+                f"  Unit: {metric_unit or '-'}")
+
+    # Mean-of-cycles block
+    labels = [s["label"] for s in series]
+    series_xy = [(s.get("x") or [], s.get("y") or []) for s in series]
+    mean_coords = _write_points_block(
+        ws, start_row, f"{base_title}  —  mean of cycles", subtitle,
+        labels, series_xy)
+
+    # One block per cycle
+    row = mean_coords["next_row"]
+    cycle_blocks: List[Dict[str, Any]] = []
+    for c in cycles:
+        c_labels: List[str] = []
+        c_series_xy: List[Tuple[List[float], List[float]]] = []
+        for s in series:
+            entry = next((e for e in (s.get("cycles") or [])
+                          if e.get("cycle") == c), None)
+            if entry is None:
+                continue
+            c_labels.append(s["label"])
+            c_series_xy.append((entry.get("x") or [], entry.get("y") or []))
+        if not c_labels:
+            continue
+        coords = _write_points_block(
+            ws, row, f"{base_title}  —  cycle {c}", subtitle,
+            c_labels, c_series_xy)
+        cycle_blocks.append({"cycle": c, "coords": coords})
+        row = coords["next_row"]
+
+    return {"mean": mean_coords, "cycles": cycle_blocks, "next_row": row}
+
+
+def _style_time_chart(chart, title: str, metric_label: str,
+                      metric_unit: str) -> None:
+    """Apply titles + force axis tick labels (the scale values) to render.
+
+    openpyxl leaves x_axis.delete / y_axis.delete unset on a fresh chart, and
+    Excel then draws the axis line + title but HIDES the numeric tick labels —
+    which is why the charts showed no values on either axis. Setting delete to
+    False (plus tick-label position / tick marks) makes the X = elapsed-seconds
+    and Y = measurement scales visible.
+    """
+    chart.title = title
+    chart.height = 9
+    chart.width = 22
+    chart.y_axis.title = (f"{metric_label} ({metric_unit})"
+                          if metric_unit else metric_label)
+    chart.x_axis.title = "Elapsed (seconds)"
+    chart.x_axis.delete = False
+    chart.y_axis.delete = False
+    chart.x_axis.tickLblPos = "low"
+    chart.y_axis.tickLblPos = "nextTo"
+    chart.x_axis.majorTickMark = "out"
+    chart.y_axis.majorTickMark = "out"
+    chart.x_axis.number_format = "0"
+
+
+def _make_line_chart(raw_ws, coords: Dict[str, Any], title: str,
+                     metric_label: str, metric_unit: str) -> LineChart:
+    """Build a styled LineChart referencing one block on the raw sheet."""
+    chart = LineChart()
+    _style_time_chart(chart, title, metric_label, metric_unit)
+    n_series = coords["n_series"]
+    data_ref = Reference(raw_ws, min_col=2, max_col=1 + n_series,
+                         min_row=coords["header_row"],
+                         max_row=coords["data_last"])
+    cats_ref = Reference(raw_ws, min_col=1, max_col=1,
+                         min_row=coords["data_first"],
+                         max_row=coords["data_last"])
+    chart.add_data(data_ref, titles_from_data=True)
+    chart.set_categories(cats_ref)
+    return chart
+
+
+def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
+                       raw_ws, raw_coords: Dict[str, Any]) -> int:
+    """Place the stats table (pooled + per-cycle rows) and the charts
+    (mean-of-cycles + one per cycle) for one (server × lp) on the metric sheet.
+
+    Charts reference cells on `raw_ws` (separate sheet) so the chart sheet
+    stays clean. Returns the next free row.
     """
     series = chart_data["series"]
     metric_label = chart_data["metric_label"]
     metric_unit = chart_data["metric_unit"]
     server_name = chart_data["server_name"]
     lp_name = chart_data["load_profile_name"]
-    n_series = raw_coords["n_series"]
+    cycles = chart_data.get("cycles") or []
+    mean_coords = raw_coords["mean"]
 
     title = f"{server_name}  ·  LP: {lp_name}  ·  {metric_label}"
     ws.cell(row=start_row, column=1, value=title).font = BOLD
-    cycles = chart_data.get("cycles") or []
-    raw_link = f"{raw_ws.title}!A{raw_coords['header_row']}"
+    raw_link = f"{raw_ws.title}!A{mean_coords['header_row']}"
     ws.cell(row=start_row, column=6,
             value=f"Cycles: {len(cycles)}  CPU cores: {chart_data.get('cpu_count')}"
                   f"  Unit: {metric_unit or '-'}  Raw: {raw_link}"
-            ).font = Font(italic=True, color="555555")
+            ).font = CYCLE_FONT
 
-    # Stats table — left side
+    # ---- Stats table: pooled row per series, then per-cycle rows ----
     stats_col = 1
-    stat_keys = ["avg", "p50", "p75", "p95", "max", "worst_cycle_max", "cycles", "n"]
-    stat_labels = ["Series", "Avg", "P50", "P75", "P95", "Max",
+    pooled_keys = ["avg", "p50", "p75", "p95", "max", "worst_cycle_max", "cycles", "n"]
+    # Per-cycle rows: worst-cycle-max / cycle-count are meaningless for a
+    # single cycle, so those two columns are left blank (None).
+    cycle_keys = ["avg", "p50", "p75", "p95", "max", None, None, "n"]
+    stat_labels = ["Series / cycle", "Avg", "P50", "P75", "P95", "Max",
                    "WorstCycMax", "Cycles", "Samples"]
     header_row = start_row + 2
     for j, lbl in enumerate(stat_labels):
         c = ws.cell(row=header_row, column=stats_col + j, value=lbl)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
-    for i, s in enumerate(series):
-        r = header_row + 1 + i
+
+    r = header_row
+    for s in series:
+        r += 1
         ws.cell(row=r, column=stats_col, value=s["label"]).font = BOLD
         st = s.get("stats") or {}
-        for j, k in enumerate(stat_keys, start=1):
+        for j, k in enumerate(pooled_keys, start=1):
             ws.cell(row=r, column=stats_col + j, value=st.get(k))
+        for entry in (s.get("cycles") or []):
+            r += 1
+            ws.cell(row=r, column=stats_col,
+                    value=f"    cycle {entry.get('cycle')}").font = CYCLE_FONT
+            cst = entry.get("stats") or {}
+            for j, k in enumerate(cycle_keys, start=1):
+                if k is None:
+                    continue
+                ws.cell(row=r, column=stats_col + j, value=cst.get(k))
+    table_last_row = r
 
-    # Embed chart referencing the raw sheet
-    if raw_coords["has_data"]:
-        chart = LineChart()
-        chart.title = title
-        chart.y_axis.title = f"{metric_label} ({metric_unit})" if metric_unit else metric_label
-        chart.x_axis.title = "Elapsed (seconds)"
-        chart.height = 9
-        chart.width = 22
-        data_ref = Reference(raw_ws, min_col=2, max_col=1 + n_series,
-                             min_row=raw_coords["header_row"],
-                             max_row=raw_coords["data_last"])
-        cats_ref = Reference(raw_ws, min_col=1, max_col=1,
-                             min_row=raw_coords["data_first"],
-                             max_row=raw_coords["data_last"])
-        chart.add_data(data_ref, titles_from_data=True)
-        chart.set_categories(cats_ref)
-        anchor_col = get_column_letter(stats_col + len(stat_labels) + 2)
-        ws.add_chart(chart, f"{anchor_col}{start_row}")
-    else:
-        ws.cell(row=header_row + len(series) + 1, column=stats_col,
+    # ---- Charts: mean-of-cycles + one per cycle, stacked down the right ----
+    anchor_col = get_column_letter(stats_col + len(stat_labels) + 2)
+    anchor_row = start_row
+    charts_added = 0
+    if mean_coords["has_data"]:
+        chart = _make_line_chart(raw_ws, mean_coords,
+                                 f"{title} — mean of cycles",
+                                 metric_label, metric_unit)
+        ws.add_chart(chart, f"{anchor_col}{anchor_row}")
+        anchor_row += CHART_ROW_SPAN
+        charts_added += 1
+    for cb in raw_coords["cycles"]:
+        if not cb["coords"]["has_data"]:
+            continue
+        chart = _make_line_chart(raw_ws, cb["coords"],
+                                 f"{title} — cycle {cb['cycle']}",
+                                 metric_label, metric_unit)
+        ws.add_chart(chart, f"{anchor_col}{anchor_row}")
+        anchor_row += CHART_ROW_SPAN
+        charts_added += 1
+
+    if charts_added == 0:
+        ws.cell(row=table_last_row + 1, column=stats_col,
                 value="(no stats data captured for this server × LP — check "
                       "BaselineExecutionResult.stats_path and "
                       "SnapshotProfileData.stats_data on the compare snapshot)"
                 ).font = Font(italic=True, color="C00000")
 
-    return start_row + max(len(series) + 4, 22) + 2
+    charts_bottom = start_row + charts_added * CHART_ROW_SPAN
+    return max(table_last_row, charts_bottom) + 2
 
 
 def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
@@ -228,9 +335,10 @@ def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
     ws_chart.cell(row=1, column=1,
                   value=f"Default Charts — {metric['label']}").font = Font(bold=True, size=14)
     ws_chart.cell(row=2, column=1,
-                  value=f"One chart + stats table per (server × load profile). "
-                        f"Raw per-second values live on the '{raw_sheet_name}' "
-                        f"sheet."
+                  value=f"Per (server × load profile): a stats table (pooled "
+                        f"row per series + one row per cycle) and charts "
+                        f"(mean-of-cycles, then one per cycle). Raw per-second "
+                        f"values live on the '{raw_sheet_name}' sheet."
                   ).alignment = Alignment(wrap_text=True, vertical="top")
     ws_chart.row_dimensions[2].height = 30
 
@@ -238,9 +346,10 @@ def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
                 value=f"Raw mean-of-cycles per-second values — {metric['label']}"
                 ).font = Font(bold=True, size=14)
     ws_raw.cell(row=2, column=1,
-                value="One block per (server × load profile). Time column "
-                      "is elapsed seconds since test start; series columns "
-                      "are mean-across-cycles values for that second."
+                value="Per (server × load profile): a 'mean of cycles' block "
+                      "followed by one block per cycle. Time column is elapsed "
+                      "seconds since test start; series columns are the values "
+                      "for that second."
                 ).alignment = Alignment(wrap_text=True, vertical="top")
     ws_raw.row_dimensions[2].height = 30
 
@@ -260,7 +369,7 @@ def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
             "server_name": ch["server_name"],
             "lp_name": ch["load_profile_name"],
             "sample_count": total_samples,
-            "has_data": coords["has_data"],
+            "has_data": coords["mean"]["has_data"],
         })
     return {"coverage": coverage,
             "chart_sheet": chart_sheet_name,
@@ -313,7 +422,8 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
         non_empty = False
         for server in servers:
             for lp in lps:
-                ch = _build_chart(session, run_id, server, lp, metric_key, agents)
+                ch = _build_chart(session, run_id, server, lp, metric_key,
+                                  agents, include_cycles=True)
                 charts.append(ch)
                 if any((s.get("y") or []) for s in ch["series"]):
                     non_empty = True

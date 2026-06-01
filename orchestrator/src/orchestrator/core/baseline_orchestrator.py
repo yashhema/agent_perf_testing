@@ -2391,10 +2391,46 @@ class BaselineOrchestrator:
                     pass
                 raise RuntimeError(f"JMeter start failed on {server.hostname}: {e}")
 
-        # ── Phase C: Wait ──
+        # ── Phase C: Wait (load test) + Live Action concurrently ──
+        # Live Action runs alongside the load test; we sleep the load-test
+        # window and then JOIN the workers, so the test is not finished until
+        # all cycles complete (window = max(load duration, live-action total)).
+        #
+        # Agents only exist for grouped-test CHILD runs (via the child run's
+        # agent SET) — a standalone baseline run has no agents, so no Live
+        # Action runs there. One worker per (target server x agent that has a
+        # live_action installer for that OS).
+        live_action_handle = None
+        try:
+            from orchestrator.core.live_action import (
+                resolve_run_agent_ids, start_live_action_workers,
+            )
+            la_agent_ids = resolve_run_agent_ids(
+                session, test_run.id, [tr["target_orm"] for tr in target_resources])
+            la_entries = []
+            for tr in target_resources:
+                results_dir = (Path(self._config.results_dir) / str(test_run.id)
+                               / f"server_{tr['server'].id}")
+                for aid in la_agent_ids:
+                    la_entries.append({"server": tr["server"], "agent_id": aid,
+                                       "results_dir": results_dir})
+            if la_entries:
+                live_action_handle = start_live_action_workers(
+                    session, la_entries,
+                    credentials=self._credentials,
+                    orchestrator_url=self._get_orchestrator_url(),
+                )
+        except Exception as la_err:  # never let live action break the test
+            logger.warning("Live action start failed (non-fatal): %s", la_err)
+
         total_wait = eff_ramp_up + eff_duration
         logger.info("Waiting %ds (ramp_up=%d + duration=%d)", total_wait, eff_ramp_up, eff_duration)
         time.sleep(total_wait)
+
+        if live_action_handle is not None:
+            live_action_handle.join()  # hold completion until all cycles done
+            for line in live_action_handle.summary_lines():
+                logger.info("Live action: %s", line)
 
         # ── Phase D: Stop + collect from all targets ──
         try:
@@ -2532,6 +2568,15 @@ class BaselineOrchestrator:
                     tr["em_client"].close()
                 except Exception:
                     pass
+
+        # Live Action abort → fail the run. Done HERE (after Phase D
+        # collection + resource teardown) so the run fails cleanly with the
+        # measured data preserved, rather than leaving JMeter/stats running.
+        if live_action_handle is not None and live_action_handle.any_abort_failure:
+            raise RuntimeError(
+                "Live Action failed (abort step): "
+                + "; ".join(live_action_handle.summary_lines())
+            )
 
         # Determine next state
         next_iter = self._next_test_iteration(test_run, load_profiles)

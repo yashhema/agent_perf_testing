@@ -1147,6 +1147,8 @@ class AgentInstallerCreate(BaseModel):
     uninstall_command: Optional[List[Dict[str, Any]]] = None
     status_command: str
     command_timeout_sec: Optional[int] = None
+    singletime_setup: Optional[Dict[str, Any]] = None
+    live_action: Optional[Dict[str, Any]] = None
 
 
 class AgentInstallerUpdate(BaseModel):
@@ -1164,6 +1166,8 @@ class AgentInstallerUpdate(BaseModel):
     uninstall_command: Optional[List[Dict[str, Any]]] = None
     status_command: Optional[str] = None
     command_timeout_sec: Optional[int] = None
+    singletime_setup: Optional[Dict[str, Any]] = None
+    live_action: Optional[Dict[str, Any]] = None
 
 
 class AgentInstallerResponse(BaseModel):
@@ -1183,7 +1187,23 @@ class AgentInstallerResponse(BaseModel):
     uninstall_command: Optional[List[Dict[str, Any]]]
     status_command: str
     command_timeout_sec: Optional[int]
+    singletime_setup: Optional[Dict[str, Any]] = None
+    live_action: Optional[Dict[str, Any]] = None
     created_at: datetime
+
+
+# ---- Per-agent parameter dictionary (AGENT_SETUP_AND_LIVE_ACTION_DESIGN §5) ----
+
+class AgentParameterItem(BaseModel):
+    datakey: str
+    datatype: str = "string"          # string | int | float | bool
+    issecret: bool = False
+    datavalue: Optional[Any] = None   # write-only for secrets; null in GET responses
+    has_value: Optional[bool] = None  # response-only: whether a value is stored
+
+
+class AgentParametersWrite(BaseModel):
+    parameters: List[AgentParameterItem]
 
 
 # ---------------------------------------------------------------------------

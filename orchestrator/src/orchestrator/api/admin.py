@@ -39,6 +39,7 @@ from orchestrator.api.schemas import (
     TestDraftCreate, TestDraftResponse, TestDraftUpdate,
     UserCreate, UserResponse, UserUpdate,
     AgentInstallerCreate, AgentInstallerUpdate, AgentInstallerResponse,
+    AgentParametersWrite,
     TestBatchSubmitRequest, TestBatchResponse,
     TestBatchSnapshotStatusResponse, TestBatchChildRunResponse,
     TestBatchDetailResponse, TestBatchPrecheckError, TestBatchLogEntry,
@@ -2743,6 +2744,61 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
 # Agent Installers CRUD (GROUPED_TEST_DESIGN.md section 2.1)
 # ---------------------------------------------------------------------------
 
+def _validate_installer_sections(singletime_setup, live_action) -> None:
+    """Validate SingleTime Setup / Live Action configs; 400 on bad shape."""
+    from orchestrator.core.agent_installer_runner import (
+        CommandValidationError, validate_live_action, validate_singletime_setup,
+    )
+    try:
+        validate_singletime_setup(singletime_setup)
+        validate_live_action(live_action)
+    except CommandValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _agent_parameter_store():
+    """Build the file-backed per-agent parameter store (sibling of creds)."""
+    from orchestrator.config.agent_parameters import (
+        AgentParameterStore, default_store_path,
+    )
+    config_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))),
+        "config", "orchestrator.yaml")
+    cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+    return AgentParameterStore(default_store_path(cred_path))
+
+
+@router.get("/agents/{agent_id}/parameters")
+def get_agent_parameters(agent_id: int, session: Session = Depends(get_session)):
+    """Per-agent parameter dictionary, masked: secret values are never
+    returned (datavalue=null + has_value flag)."""
+    from orchestrator.models.orm import AgentORM
+    if not session.get(AgentORM, agent_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return {"agent_id": agent_id, "parameters": _agent_parameter_store().read_masked(agent_id)}
+
+
+@router.put("/agents/{agent_id}/parameters")
+def put_agent_parameters(
+    agent_id: int,
+    data: AgentParametersWrite,
+    session: Session = Depends(get_session),
+):
+    """Replace an agent's parameter dictionary. Write-only secrets: a secret
+    param with a blank datavalue keeps its stored value."""
+    from orchestrator.config.agent_parameters import AgentParameterError
+    from orchestrator.models.orm import AgentORM
+    if not session.get(AgentORM, agent_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    incoming = [p.model_dump() for p in data.parameters]
+    try:
+        masked = _agent_parameter_store().write(agent_id, incoming)
+    except AgentParameterError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"agent_id": agent_id, "parameters": masked}
+
+
 @router.post(
     "/agent-installers",
     response_model=AgentInstallerResponse,
@@ -2751,6 +2807,7 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
 def create_agent_installer(
     data: AgentInstallerCreate, session: Session = Depends(get_session),
 ):
+    _validate_installer_sections(data.singletime_setup, data.live_action)
     obj = AgentInstallerORM(**data.model_dump())
     session.add(obj)
     session.commit()
@@ -2786,6 +2843,10 @@ def update_agent_installer(
     obj = session.get(AgentInstallerORM, installer_id)
     if not obj:
         raise HTTPException(status_code=404, detail="Agent installer not found")
+    # Validate the merged (incoming-or-existing) section configs.
+    st = data.singletime_setup if data.singletime_setup is not None else obj.singletime_setup
+    la = data.live_action if data.live_action is not None else obj.live_action
+    _validate_installer_sections(st, la)
     _apply_update(obj, data)
     session.commit()
     session.refresh(obj)

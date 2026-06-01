@@ -36,6 +36,7 @@ _wizard_*.db-wal
 
 # Credentials and environment-specific config (keep local only)
 orchestrator/config/credentials.json
+orchestrator/config/agent_parameters.json
 orchestrator/config/orchestrator.yaml
 orchestrator/config/orchestrator_local.yaml
 

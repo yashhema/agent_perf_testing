@@ -1159,3 +1159,219 @@ the same code path production uses for the same leg.
 
 Files changed:
   setup/verify_agent_installer.py
+
+================================================================
+2026-06-01  Default Charts: Excel axis values + per-cycle dump
+================================================================
+
+Three changes to the Default Charts / Excel export feature.
+
+1. Excel axis values (the X/Y scales were blank).
+   File: setup/export_default_charts.py
+   Root cause: openpyxl leaves x_axis.delete / y_axis.delete unset
+   on a fresh LineChart, so Excel drew the axis line + title but
+   HID the numeric tick labels. New _style_time_chart() helper sets
+   delete=False on both axes (the actual fix) plus tickLblPos,
+   majorTickMark and an X number_format so the X=elapsed-seconds and
+   Y=measurement scales render. Titles were already correct.
+
+2. Per-cycle data dumped to Excel (table + chart).
+   File: orchestrator/src/orchestrator/api/default_charts.py  [SRC]
+     _build_chart() gains an OPT-IN include_cycles flag (default
+     False -> existing API endpoint and live UI payload unchanged).
+     When True, each series additionally carries a `cycles` list of
+     {cycle, x, y, stats}: x/y bucketed for the single cycle, stats
+     via _pooled_stats on that one cycle. Implemented by recording
+     the per-cycle samples in *_by_cycle dicts alongside the existing
+     *_per_cycle lists (mean/pooled math untouched).
+   File: setup/export_default_charts.py
+     - new _write_points_block() generic Time(s)+series table writer
+       (the old _write_raw_block logic, generalised).
+     - _write_raw_block() now emits a "mean of cycles" block followed
+       by one block per cycle; returns {"mean","cycles","next_row"}.
+     - _write_chart_block() stats table now has a pooled row per
+       series PLUS one row per cycle (WorstCycMax/Cycles blank for
+       cycle rows); charts are the mean-of-cycles chart followed by
+       one chart per cycle, stacked CHART_ROW_SPAN rows apart down
+       the right-hand column. All charts use _style_time_chart.
+     - exporter now calls _build_chart(..., include_cycles=True).
+   Smoke-tested with synthetic 2-cycle/3-series data: produced 3
+   charts (mean + 2 cycles), all axes delete=False, 6 per-cycle rows.
+
+3. New read-only diagnostic for disk/network = 0.
+   File: setup/diagnose_zero_metrics.py  (new)
+   Offline mode (default): scans every stats JSON a run references
+   (BaselineExecutionResult.stats_path + SnapshotProfileData.
+   stats_data) and reports per file whether the disk/net RATE
+   columns and the underlying *_bytes counters are zero / constant /
+   advancing, with a verdict distinguishing "psutil counters None",
+   "counters frozen / no IO", and "advance-but-rate-0 (calc bug)".
+   --probe mode: runs psutil disk_io_counters()/net_io_counters()
+   twice and reports None / non-advancing — run it on a target.
+   Background: emulator collector computes disk/net as MB/s rates
+   from psutil counter deltas with max(0,...) clamping, so a
+   persistent 0 means None counters, no real IO, or a counter reset.
+
+Files changed:
+  orchestrator/src/orchestrator/api/default_charts.py   [SRC]
+  setup/export_default_charts.py
+  setup/diagnose_zero_metrics.py  (new)
+
+================================================================
+2026-06-01  baseline_test_runs.main_agent_id + backfill script
+================================================================
+
+Prep for the "agent of interest" / cross-test comparison feature
+(see FinalProcess/AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md context).
+
+1. ORM [SRC]: BaselineTestRunORM.main_agent_id =
+   Column(Integer, ForeignKey("agents.id"), nullable=True) + a
+   `main_agent` relationship. NULLABLE on purpose — existing rows
+   have no value, so a NOT NULL/no-default column would fail the
+   ALTER on a non-empty table on BOTH SQL Server and PostgreSQL.
+   The create API will require it for new runs once the comparison
+   feature lands; the column stays nullable in the DB for back-compat.
+
+2. Migration: migrations/add_main_agent_id_to_baseline_test_runs.sql
+   — portable single-statement form (ADD main_agent_id INT NULL, no
+   COLUMN keyword; works on SQL Server + Postgres, same style as
+   add_clean_snapshot_id.sql) + FK to agents(id).
+
+3. Script (new): setup/backfill_main_agent_id.py — assigns each
+   existing baseline_test_run a random main_agent_id from the agents
+   already in the DB. Defaults to NULL rows only; --all reassigns
+   every row; --dry-run previews; --seed for reproducibility.
+   Smoke-tested on a copy of orchestrator/local_test.db (column added
+   manually): 5 agents, 17 runs -> dry-run, real commit (0 NULLs
+   left, all 5 agents represented), second pass idempotent.
+
+Files changed:
+  orchestrator/src/orchestrator/models/orm.py            [SRC]
+  orchestrator/migrations/add_main_agent_id_to_baseline_test_runs.sql  (new)
+  setup/backfill_main_agent_id.py                        (new)
+
+================================================================
+2026-06-01  Agent SingleTime Setup + Live Action — IMPLEMENTED
+================================================================
+
+Built the full feature per FinalProcess/AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md.
+
+1. Per-agent parameter store (new):
+   config/agent_parameters.py [SRC] — AgentParameterStore over a gitignored
+   sibling agent_parameters.json (default_store_path). Typed params
+   {datakey,datatype,issecret,datavalue}; write-only secrets (read_masked
+   returns null+has_value; write keeps stored secret on blank). env_map()
+   gives (str env, typed dict, redact list); build_injection() adds
+   AGENT_PARAMS_JSON. NOT stored in DB. .gitignore updated.
+
+2. Runner (agent_installer_runner.py) [SRC] — new run_step_list():
+   step = command OR script(language+blob); per-step where/success_regex/
+   on_failure(abort|continue)/timeout. Env injected per-key + AGENT_PARAMS_JSON
+   (orchestrator: subprocess env; target: export/set shell prefix). Script
+   steps get a generated language PREAMBLE mapping env->typed native vars
+   (python/powershell; bash uses env directly). Secret values redacted from
+   output. validate_singletime_setup/validate_live_action (persist-time).
+   run_live_action() loops number_of_cycles with wait_time_sec + stop_check.
+
+3. ORM + migration: AgentInstallerORM.singletime_setup + live_action JSON
+   cols [SRC]; migrations/add_singletime_live_action.sql (nullable JSONB /
+   NVARCHAR(MAX), Postgres+SQL Server).
+
+4. API (admin.py + schemas.py) [SRC]: installer Create/Update/Response gain
+   singletime_setup/live_action, validated via runner. New
+   GET/PUT /api/admin/agents/{id}/parameters (masked read / write-only-secret
+   write). AgentParameterItem/AgentParametersWrite schemas.
+
+5. UI (templates/admin/agent_installers.html): Sections 7 (SingleTime) & 8
+   (Live Action: cycles+wait) using a new-step editor (kind=command|script,
+   where, on_failure, timeout, success_regex); per-agent Parameters modal
+   (masked secrets). Wired into saveInstaller/showEditInstaller/resetForm.
+
+6. Orchestration:
+   - SingleTime stage in test_batch_worker._install_agent_once [SRC], after
+     status_check, via _do_step_recoverable + run_step_list (env from the
+     param store). Between install and the load test.
+   - Live Action concurrent worker: new core/live_action.py [SRC] resolves
+     the installer.live_action per target (by tested_agent_id + os regex),
+     starts a daemon thread per target running run_live_action on its own
+     executor. Wired into baseline_orchestrator Phase C [SRC]: started when
+     the load test starts, JOINED after the load-test sleep (window =
+     max(load, live-action)).
+
+DELIBERATE SAFETY DEVIATION (needs user confirmation): Live Action workers
+are RESILIENT — a worker failure (incl. an abort-step failure) is captured
+in handle.any_abort_failure + summary_lines and logged, but does NOT auto-
+fail the baseline run in this cut (protecting the core measurement/teardown
+loop). Design §8 says abort should fail the test; wiring that into the run's
+pass/fail state is left as a follow-up to confirm exact placement.
+
+Tested (no live targets needed): param store masking/write-only/env;
+run_step_list env injection + python preamble typed cast + on_failure
+abort/continue + redaction; run_live_action cycle loop + sleep + stop_check;
+live_action OS-regex resolution + threaded worker + join + abort detection;
+UI JS syntax (node --check); cross-module imports + ORM/schema fields.
+NOT run end-to-end against a real target.
+
+Files changed:
+  orchestrator/src/orchestrator/config/agent_parameters.py        (new)
+  orchestrator/src/orchestrator/core/agent_installer_runner.py    [SRC]
+  orchestrator/src/orchestrator/core/live_action.py               (new)
+  orchestrator/src/orchestrator/core/test_batch_worker.py         [SRC]
+  orchestrator/src/orchestrator/core/baseline_orchestrator.py     [SRC]
+  orchestrator/src/orchestrator/models/orm.py                     [SRC]
+  orchestrator/src/orchestrator/api/admin.py                      [SRC]
+  orchestrator/src/orchestrator/api/schemas.py                    [SRC]
+  orchestrator/src/orchestrator/templates/admin/agent_installers.html
+  orchestrator/migrations/add_singletime_live_action.sql          (new)
+  .gitignore
+
+----------------------------------------------------------------
+2026-06-01  Live Action agent-resolution FIX
+----------------------------------------------------------------
+Correction: a standalone baseline run has NO agents — agents only
+exist for grouped-test CHILD runs, via the child run's agent SET
+(TestBatchChildRunORM -> SubgroupAgentORM), NOT the baseline
+target's tested_agent_id. The first cut keyed Phase C Live Action
+off tr.target_orm.tested_agent_id (wrong source / empty for plain
+baselines).
+
+Fix:
+- core/live_action.py: new resolve_run_agent_ids(session, run_id,
+  targets) mirroring default_charts._scoped_agent_ids (agent-set
+  agents + tested_agent_id fold-in; [] for standalone baselines).
+  Worker log_dir now namespaced per agent (live_action/agent_<id>)
+  since a server can have multiple agents.
+- baseline_orchestrator.py Phase C: resolve agent ids for the run;
+  start one worker per (target server x agent); skip entirely when
+  the run has no agents. Tested with fakes (standalone -> none,
+  child run agent set {2,3} -> 2 workers/target, tested_id fold-in).
+
+----------------------------------------------------------------
+2026-06-01  Live Action abort->fail-run + verify-script legs
+----------------------------------------------------------------
+Closed the two follow-ups from the implementation entry.
+
+1. abort -> fail the run [SRC baseline_orchestrator.py]:
+   After Phase D collection + the resource-teardown finally (so the
+   measured stats/JTL are saved and JMeter/emulator/executors are
+   closed first), if live_action_handle.any_abort_failure the cycle
+   raises RuntimeError("Live Action failed (abort step): ...") which
+   the state machine turns into a failed run. Clean failure, data
+   preserved. (continue-mode failures still only log + summarize.)
+
+2. verify_agent_installer.py legs [setup]:
+   - Imports run_step_list + run_live_action.
+   - New _render_step_executions + run_step_stage (StepExecution has
+     different fields than CommandExecution, so a dedicated renderer).
+   - After post-install version check (modes 1 & 2): runs
+     singletime_setup via run_step_stage, then live_action via
+     run_live_action as a standalone verify pass (cycles back-to-back,
+     no load test), rendering each cycle and failing on any bad step.
+     Per-agent params env-injected via build_injection (same as prod).
+   Mirrors prod: SingleTime after install; both skipped if unset.
+
+Compiled clean. Both legs use the live target executor + os_family.
+
+Files changed:
+  orchestrator/src/orchestrator/core/baseline_orchestrator.py   [SRC]
+  setup/verify_agent_installer.py

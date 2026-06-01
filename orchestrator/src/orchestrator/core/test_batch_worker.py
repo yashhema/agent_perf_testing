@@ -19,6 +19,7 @@ Any failure -> batch fails -> cancel pending work. Cancellation check
 runs between agent_sets.
 """
 
+import json
 import logging
 import os
 import re
@@ -30,7 +31,9 @@ from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
-from orchestrator.core.agent_installer_runner import run_command_list, run_single
+from orchestrator.core.agent_installer_runner import (
+    run_command_list, run_single, run_step_list,
+)
 from orchestrator.core.baseline_orchestrator import BaselineOrchestrator
 from orchestrator.infra.hypervisor import create_hypervisor_provider
 from orchestrator.infra.remote_executor import create_executor
@@ -360,6 +363,25 @@ def _install_agent_with_retry(
     return (False, "unreachable")
 
 
+def _agent_param_store():
+    """File-backed per-agent parameter store (sibling of credentials JSON)."""
+    from orchestrator.config.agent_parameters import (
+        AgentParameterStore, default_store_path,
+    )
+    config_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))),
+        "config", "orchestrator.yaml")
+    cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
+    return AgentParameterStore(default_store_path(cred_path))
+
+
+def _agent_param_env(agent_id: int):
+    """Build (env, param_types, redact_values) for an agent's step injection."""
+    from orchestrator.config.agent_parameters import build_injection
+    return build_injection(_agent_param_store(), agent_id)
+
+
 def _install_agent_once(
     session,
     batch_id: int,
@@ -493,6 +515,27 @@ def _install_agent_once(
     )
     if not r.success:
         return (False, "status_check", r.failure_reason)
+
+    # SingleTime Setup — runs once between install and the load test.
+    # (AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md §7.) Steps execute on target or
+    # orchestrator with the per-agent parameter dictionary env-injected.
+    st_cfg = installer.singletime_setup or {}
+    st_steps = st_cfg.get("steps") if isinstance(st_cfg, dict) else None
+    if st_steps:
+        st_os = server.os_family.value if hasattr(server.os_family, "value") else server.os_family
+        st_env, st_ptypes, st_redact = _agent_param_env(agent_id)
+        r = _do_step_recoverable(
+            session, ctx, "singletime_setup", rec,
+            lambda: run_step_list(
+                st_steps,
+                executor=executor_box[0], os_family=st_os,
+                env=st_env, param_types=st_ptypes, redact_values=st_redact,
+                log_dir=_log_dir(*ctx[:-1], "singletime_setup", attempt),
+                timeout_sec=timeout,
+            ),
+        )
+        if not r.success:
+            return (False, "singletime_setup", r.failure_reason)
 
     return (True, None, None)
 
