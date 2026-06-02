@@ -273,6 +273,13 @@
           values are write-only — never shown again; leave blank to keep the stored value.
           Stored in a gitignored file, never in the database.
         </p>
+        <p class="small text-muted">
+          <strong>Reserved (auto-injected, do not define here):</strong> for steps whose
+          execution point is the <em>orchestrator</em>, the target's connection details are
+          injected automatically as <code>target_host</code> and
+          <code>winrmuser</code>/<code>winrmpassword</code> (Windows targets) or
+          <code>linuxuser</code>/<code>linuxpassword</code> (Linux targets).
+        </p>
         <div class="d-flex justify-content-end mb-2">
           <button class="btn btn-sm btn-outline-primary" onclick="addParamRow()">
             <i class="bi bi-plus"></i> Add Parameter</button>
@@ -819,11 +826,14 @@ function addParamRow() {
   renderParamRows();
 }
 function removeParamRow(i) { paramsState.splice(i, 1); renderParamRows(); }
+const RESERVED_PARAM_KEYS = ['target_host', 'winrmuser', 'winrmpassword', 'linuxuser', 'linuxpassword'];
 async function saveAgentParams() {
   const seen = new Set();
   for (const p of paramsState) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.datakey || ''))
       return showToast(`Key "${p.datakey}" must be a valid env-var name`, 'warning');
+    if (RESERVED_PARAM_KEYS.includes(p.datakey))
+      return showToast(`Key "${p.datakey}" is reserved (auto-injected for orchestrator steps)`, 'warning');
     if (seen.has(p.datakey)) return showToast(`Duplicate key "${p.datakey}"`, 'warning');
     seen.add(p.datakey);
   }

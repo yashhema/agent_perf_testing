@@ -532,6 +532,8 @@ def _install_agent_once(
                 env=st_env, param_types=st_ptypes, redact_values=st_redact,
                 log_dir=_log_dir(*ctx[:-1], "singletime_setup", attempt),
                 timeout_sec=timeout,
+                target_credential=(cred.username, cred.password),
+                target_host=server.ip_address,
             ),
         )
         if not r.success:

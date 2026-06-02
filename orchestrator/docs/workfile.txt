@@ -1424,3 +1424,32 @@ Files changed:
   - templates/admin/agent_installers.html: removed the button, the modal,
     and the JS editor block (now only on the Agents page).
   Both templates verified to parse (jinja2 env.parse).
+
+2026-06-02 — Auto-inject target creds/host into where=orchestrator steps
+  Steps whose execution point is the orchestrator (not the target) now get
+  the target server's connection details injected automatically, so an
+  orchestrator-side script can reach the box. Injected vars: target_host +
+  winrmuser/winrmpassword (Windows targets) or linuxuser/linuxpassword
+  (others). Resolved per-run from the credential store — NOT stored in the
+  parameter dictionary. Injected ONLY for where=orchestrator steps (target
+  steps never receive them); the password is redacted from ALL step output.
+  - core/agent_installer_runner.py [SRC]: new RESERVED_ORCH_KEYS +
+    _orchestrator_credential_env(os_family, target_credential, target_host)
+    -> (env, types, redact). run_step_list/run_live_action gain
+    target_credential=(user,pw) + target_host params; per-step the cred env +
+    preamble types merge in only when where=orchestrator; cred password added
+    to redact_values for every step. run_live_action threads both into
+    run_step_list.
+  - config/agent_parameters.py [SRC]: RESERVED_DATAKEYS frozenset; _validate_param
+    rejects a dictionary param named any reserved key (would otherwise shadow
+    the auto value on orchestrator steps).
+  - core/test_batch_worker.py [SRC] (SingleTime) + core/live_action.py [SRC]
+    (Live Action): pass target_credential=(cred.username, cred.password) +
+    target_host=server.ip_address (cred/server already in scope at both sites).
+  - setup/verify_agent_installer.py: same two args on its SingleTime +
+    Live Action legs.
+  - templates/admin/agents.html: Parameters modal documents the reserved
+    auto-injected vars; saveAgentParams rejects reserved names client-side.
+  Verified: helper naming (win/linux), orchestrator step receives
+  target_host+winrmuser with password redacted, TARGET step does NOT receive
+  creds, param store rejects reserved names. All compile + jinja parse.

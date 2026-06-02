@@ -147,6 +147,8 @@ def _run_worker(server, os_fam: str, cred, orchestrator_url: Optional[str],
             la_cfg, executor=executor, os_family=os_fam,
             env=env, param_types=param_types, redact_values=redact,
             log_dir=log_dir,
+            target_credential=(cred.username, cred.password),
+            target_host=server.ip_address,
         )
         holder["cycles"] = len(results)
         holder["ok"] = all(r.success for r in results)

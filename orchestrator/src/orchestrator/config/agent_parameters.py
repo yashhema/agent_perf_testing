@@ -25,6 +25,14 @@ from typing import Any, Dict, List, Optional, Tuple
 DATAKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DATATYPES = ("string", "int", "float", "bool")
 
+# Keys auto-injected into where=orchestrator steps from the target server's
+# credentials (see core/agent_installer_runner.RESERVED_ORCH_KEYS). Operators
+# cannot define dictionary params with these names — the auto values would
+# otherwise silently shadow them on orchestrator-side steps.
+RESERVED_DATAKEYS = frozenset({
+    "target_host", "winrmuser", "winrmpassword", "linuxuser", "linuxpassword",
+})
+
 
 class AgentParameterError(ValueError):
     """Raised for malformed parameter input."""
@@ -59,6 +67,12 @@ def _validate_param(p: Any, seen_keys: set) -> Dict[str, Any]:
     if not isinstance(datakey, str) or not DATAKEY_RE.match(datakey):
         raise AgentParameterError(
             f"datakey {datakey!r} must match {DATAKEY_RE.pattern} (env-var-safe)"
+        )
+    if datakey in RESERVED_DATAKEYS:
+        raise AgentParameterError(
+            f"datakey {datakey!r} is reserved — it is auto-injected for "
+            f"orchestrator-side steps from the target's credentials. "
+            f"Reserved names: {sorted(RESERVED_DATAKEYS)}"
         )
     if datakey in seen_keys:
         raise AgentParameterError(f"duplicate datakey {datakey!r}")

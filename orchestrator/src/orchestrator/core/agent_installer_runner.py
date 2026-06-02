@@ -45,7 +45,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from orchestrator.infra.remote_executor import CommandResult, RemoteExecutor
 
@@ -635,6 +635,42 @@ def _run_target_script(executor: RemoteExecutor, full_script: str, language: str
     return executor.execute(f"{prefix}{interp} {remote}", timeout_sec=timeout_sec)
 
 
+# Reserved parameter keys auto-injected ONLY for where=orchestrator steps, so an
+# orchestrator-side script can reach the target. NOT stored in the dictionary;
+# resolved per-run from the target server's credentials. The param store rejects
+# these as user datakeys (config/agent_parameters.py RESERVED_DATAKEYS).
+RESERVED_ORCH_KEYS = ("target_host", "winrmuser", "winrmpassword",
+                      "linuxuser", "linuxpassword")
+
+
+def _orchestrator_credential_env(
+    os_family: str,
+    target_credential: Optional[Tuple[str, str]],
+    target_host: Optional[str],
+) -> Tuple[Dict[str, str], Dict[str, str], List[str]]:
+    """Build (env, types, redact) of target-connection variables exposed to
+    where=orchestrator steps. `target_credential` is (username, password) or
+    None; `target_host` is the target IP/hostname or None. Windows targets get
+    winrmuser/winrmpassword, others linuxuser/linuxpassword; target_host is
+    added whenever a host is supplied. The password is returned for redaction."""
+    env: Dict[str, str] = {}
+    redact: List[str] = []
+    if target_host:
+        env["target_host"] = str(target_host)
+    if target_credential:
+        user, pw = target_credential
+        if os_family == "windows":
+            env["winrmuser"] = user or ""
+            env["winrmpassword"] = pw or ""
+        else:
+            env["linuxuser"] = user or ""
+            env["linuxpassword"] = pw or ""
+        if pw:
+            redact.append(pw)
+    types = {k: "string" for k in env}
+    return env, types, redact
+
+
 def run_step_list(
     steps: Optional[List[dict]],
     *,
@@ -645,6 +681,8 @@ def run_step_list(
     redact_values: Optional[List[str]] = None,
     log_dir: Optional[Path] = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+    target_credential: Optional[Tuple[str, str]] = None,
+    target_host: Optional[str] = None,
 ) -> StepListResult:
     """Execute a SingleTime Setup / Live Action step list.
 
@@ -654,6 +692,11 @@ def run_step_list(
     - os_family: the TARGET OS ('linux'/'windows'); orchestrator steps use the
       orchestrator host's own OS.
     - redact_values: secret strings masked in all captured output.
+    - target_credential/target_host: the target's connection creds + host.
+      Exposed ONLY to where=orchestrator steps (so an orchestrator-side script
+      can reach the target) as target_host + winrmuser/winrmpassword (Windows)
+      or linuxuser/linuxpassword (other). The password is always redacted from
+      output regardless of step location; target steps never receive them.
     - on_failure per step: 'abort' stops the list (fail); 'continue' records
       the failure and proceeds.
     """
@@ -666,35 +709,47 @@ def run_step_list(
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
 
+    # Target-connection vars for orchestrator-side steps. Injected per-step
+    # (only when where=orchestrator); password redacted from ALL output.
+    cred_env, cred_types, cred_redact = _orchestrator_credential_env(
+        os_family, target_credential, target_host)
+    if cred_redact:
+        redact_values = list(redact_values) + cred_redact
+
     normalized = [_validate_step(obj, i) for i, obj in enumerate(steps)]
 
     for index, st in enumerate(normalized):
         start = time.monotonic()
         step_timeout = st["timeout_sec"] or timeout_sec
         where = st["where"]
+        is_orch = (where == "orchestrator")
+        # Only orchestrator steps see the target creds/host.
+        step_env = {**env, **cred_env} if (is_orch and cred_env) else env
+        step_types = ({**param_types, **cred_types}
+                      if (is_orch and cred_types) else param_types)
         label = (f"<{st['language']} script>" if st["kind"] == "script"
                  else _redact(st["cmd"], redact_values))
 
         try:
             if st["kind"] == "command":
-                if where == "orchestrator":
-                    res = _run_orchestrator_with_env(st["cmd"], env, None, step_timeout)
+                if is_orch:
+                    res = _run_orchestrator_with_env(st["cmd"], step_env, None, step_timeout)
                 else:
                     if executor is None:
                         raise CommandValidationError(
                             f"step[{index}] where='target' but no executor provided")
-                    prefix = _target_env_prefix(os_family, env)
+                    prefix = _target_env_prefix(os_family, step_env)
                     res = executor.execute(f"{prefix}{st['cmd']}", timeout_sec=step_timeout)
             else:  # script
-                full = _build_preamble(st["language"], param_types) + (st["script"] or "")
-                if where == "orchestrator":
-                    res = _run_orchestrator_script(full, st["language"], env, step_timeout)
+                full = _build_preamble(st["language"], step_types) + (st["script"] or "")
+                if is_orch:
+                    res = _run_orchestrator_script(full, st["language"], step_env, step_timeout)
                 else:
                     if executor is None:
                         raise CommandValidationError(
                             f"step[{index}] where='target' but no executor provided")
                     res = _run_target_script(executor, full, st["language"],
-                                             os_family, env, index, step_timeout)
+                                             os_family, step_env, index, step_timeout)
         except Exception as e:  # noqa: BLE001 — capture as step failure
             res = CommandResult(exit_code=1, stdout="", stderr=str(e))
 
@@ -799,6 +854,8 @@ def run_live_action(
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     sleep: Callable[[float], None] = time.sleep,
     stop_check: Optional[Callable[[], bool]] = None,
+    target_credential: Optional[Tuple[str, str]] = None,
+    target_host: Optional[str] = None,
 ) -> List[StepListResult]:
     """Run a Live Action config: repeat its step list `number_of_cycles`
     times with `wait_time_sec` between cycles.
@@ -822,7 +879,8 @@ def run_live_action(
         cycle_log = (log_dir / f"cycle{c + 1}") if log_dir else None
         r = run_step_list(steps, executor=executor, os_family=os_family, env=env,
                           param_types=param_types, redact_values=redact_values,
-                          log_dir=cycle_log, timeout_sec=timeout_sec)
+                          log_dir=cycle_log, timeout_sec=timeout_sec,
+                          target_credential=target_credential, target_host=target_host)
         results.append(r)
         if not r.success and any(
             (not e.success and e.on_failure == "abort") for e in r.executions

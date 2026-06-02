@@ -1068,6 +1068,8 @@ def main():
                     st_steps, executor=executor, os_family=os_family,
                     env=la_env, param_types=la_ptypes, redact_values=la_redact,
                     log_dir=d, timeout_sec=timeout,
+                    target_credential=(cred.username, cred.password),
+                    target_host=server.ip_address,
                 ),
             )
         else:
@@ -1082,6 +1084,8 @@ def main():
                 la_cfg, executor=executor, os_family=os_family,
                 env=la_env, param_types=la_ptypes, redact_values=la_redact,
                 log_dir=la_dir, timeout_sec=timeout,
+                target_credential=(cred.username, cred.password),
+                target_host=server.ip_address,
             )
             la_failed = False
             for ci, r in enumerate(la_results, 1):
