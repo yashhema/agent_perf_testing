@@ -1375,3 +1375,23 @@ Compiled clean. Both legs use the live target executor + os_family.
 Files changed:
   orchestrator/src/orchestrator/core/baseline_orchestrator.py   [SRC]
   setup/verify_agent_installer.py
+
+2026-06-02 — setup/verify_pending_migrations.py (new, read-only)
+  Pre-deploy sanity check for the five pending baseline-feature
+  migrations. Connects via the same load_config(...).database.url path
+  as backfill_main_agent_id.py; uses the SQLAlchemy inspector so the
+  one script runs on Postgres (prod), SQL Server, and SQLite (dev).
+  Reports, in dependency order, whether each migration is applied:
+    1. grouped tests        -> 5 tables present
+    2. verifying status     -> 'verifying' in ck_tbsss_status CHECK
+                               (inspector get_check_constraints, with
+                               pg_get_constraintdef / sys.check_constraints
+                               dialect fallbacks)
+    3. singletime/live      -> agent_installers.singletime_setup+live_action
+    4. monitored dirs       -> agent_detection_rules.monitored_directories
+                               + servers.output_folders
+    5. main_agent_id        -> baseline_test_runs.main_agent_id
+  Plus backfill readiness (agent count + NULL main_agent_id count).
+  Closing summary lists exactly which migrations remain, in run order.
+  Exit 0 = all applied; 1 = pending/unverifiable. No writes. Verified
+  end-to-end against orchestrator/local_test.db (all 5 reported pending).
