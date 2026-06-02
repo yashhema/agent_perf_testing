@@ -1395,3 +1395,16 @@ Files changed:
   Closing summary lists exactly which migrations remain, in run order.
   Exit 0 = all applied; 1 = pending/unverifiable. No writes. Verified
   end-to-end against orchestrator/local_test.db (all 5 reported pending).
+
+2026-06-02 — setup/diagnose_zero_metrics.py (all-runs auto-scan)
+  Omitting the run_id now AUTO-SCANS every baseline test run one by one
+  instead of erroring. Refactor: extracted per-run printing into
+  _report_run() (returns (zero_count, file_count) or None when a run has
+  no stats files); run_offline() wraps it (unchanged single-run output +
+  exit codes). New _all_run_ids() (BaselineTestRunORM ids ascending) and
+  run_offline_all() which loops every run, prints full per-run detail
+  (per operator choice), skips no-stats runs with a one-liner, and ends
+  with a grand summary listing the run ids that show zero/suspect
+  disk-network data. main(): run_id None -> run_offline_all (was
+  p.error). --probe and single-run modes unchanged; still read-only.
+  Verified against local_test.db (17 runs discovered + iterated).

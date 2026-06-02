@@ -28,7 +28,12 @@ Two modes:
   whether the rate columns AND the underlying byte counters are all-zero,
   constant, or populated.  This pinpoints capture-vs-downstream.
 
-      python setup/diagnose_zero_metrics.py 26
+  Omit the run id to AUTO-SCAN every baseline test run, one by one (full
+  detail per run), with a grand summary listing the runs that show
+  zero/suspect disk-network data.
+
+      python setup/diagnose_zero_metrics.py             # scan ALL runs
+      python setup/diagnose_zero_metrics.py 26          # scan one run
       python setup/diagnose_zero_metrics.py 26 --db-url sqlite:///local_test.db
 
   Live probe (--probe) — run directly ON a target box (or anywhere) to
@@ -162,12 +167,20 @@ def _verdict(info: Dict[str, Any]) -> str:
             "calculation / clamping issue, not a capture gap" + detail)
 
 
-def run_offline(session, run_id: int) -> int:
+def _all_run_ids(session) -> List[int]:
+    """Every baseline test run id, ascending. Used by the all-scan mode."""
+    from orchestrator.models.orm import BaselineTestRunORM  # noqa: E402
+    rows = (session.query(BaselineTestRunORM.id)
+            .order_by(BaselineTestRunORM.id).all())
+    return [r[0] for r in rows]
+
+
+def _report_run(session, run_id: int) -> Optional[Tuple[int, int]]:
+    """Print full per-file detail for one run. Returns (zero_count,
+    file_count), or None if the run references no stats files."""
     paths = _gather_stats_paths(session, run_id)
     if not paths:
-        print(f"No stats files referenced by run #{run_id}. "
-              "Check the run id and that it has executed.")
-        return 1
+        return None
 
     print(f"# Zero-metric diagnosis for run #{run_id} — {len(paths)} stats file(s)\n")
     zero_count = 0
@@ -197,9 +210,61 @@ def run_offline(session, run_id: int) -> int:
 
     print("# Summary")
     print(f"  {zero_count}/{len(paths)} file(s) show zero/suspect disk-network data.")
+    return zero_count, len(paths)
+
+
+def run_offline(session, run_id: int) -> int:
+    res = _report_run(session, run_id)
+    if res is None:
+        print(f"No stats files referenced by run #{run_id}. "
+              "Check the run id and that it has executed.")
+        return 1
+    zero_count, _ = res
     if zero_count:
         print("  Next: run this script with --probe on an affected target to "
               "confirm whether psutil counters are None / not advancing.")
+    return 0
+
+
+def run_offline_all(session) -> int:
+    """Auto-discover every baseline test run and scan each, one by one."""
+    run_ids = _all_run_ids(session)
+    if not run_ids:
+        print("No baseline test runs found in the DB.")
+        return 1
+
+    print(f"# Scanning ALL {len(run_ids)} baseline test run(s): {run_ids}\n")
+    scanned = 0
+    skipped: List[int] = []
+    bad_runs: List[int] = []
+    total_zero = 0
+    for rid in run_ids:
+        print("=" * 70)
+        res = _report_run(session, rid)
+        if res is None:
+            print(f"=== run #{rid}: no stats files - skipped ===\n")
+            skipped.append(rid)
+            continue
+        scanned += 1
+        zero_count, _ = res
+        if zero_count:
+            bad_runs.append(rid)
+            total_zero += zero_count
+        print()
+
+    print("=" * 70)
+    print("# Grand summary")
+    print(f"  runs in DB        : {len(run_ids)}")
+    print(f"  scanned (w/ stats): {scanned}")
+    print(f"  skipped (no stats): {len(skipped)}"
+          + (f" -> {skipped}" if skipped else ""))
+    if bad_runs:
+        print(f"  runs with zero/suspect disk-network data: {bad_runs} "
+              f"({total_zero} file(s) total)")
+        print("  Next: run this script with --probe on an affected target to "
+              "confirm whether psutil counters are None / not advancing.")
+    else:
+        print("  no runs show zero/suspect disk-network data.")
     return 0
 
 
@@ -251,7 +316,8 @@ def main() -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run_id", type=int, nargs="?",
-                   help="baseline test run id to scan (omit when using --probe)")
+                   help="baseline test run id to scan. Omit to scan ALL runs "
+                        "one by one. Not needed with --probe.")
     p.add_argument("--config",
                    default=str(REPO / "orchestrator" / "config" / "orchestrator.yaml"))
     p.add_argument("--db-url", default=None)
@@ -263,9 +329,6 @@ def main() -> int:
 
     if args.probe:
         return run_probe(args.interval)
-
-    if args.run_id is None:
-        p.error("run_id is required unless --probe is given")
 
     from sqlalchemy import create_engine  # noqa: E402
     from sqlalchemy.orm import Session  # noqa: E402
@@ -279,6 +342,8 @@ def main() -> int:
 
     engine = create_engine(url)
     with Session(engine) as session:
+        if args.run_id is None:
+            return run_offline_all(session)
         return run_offline(session, args.run_id)
 
 
