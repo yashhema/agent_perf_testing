@@ -2758,6 +2758,7 @@ def _validate_installer_sections(singletime_setup, live_action) -> None:
 
 def _agent_parameter_store():
     """Build the file-backed per-agent parameter store (sibling of creds)."""
+    import os
     from orchestrator.config.agent_parameters import (
         AgentParameterStore, default_store_path,
     )

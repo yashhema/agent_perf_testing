@@ -1453,3 +1453,12 @@ Files changed:
   Verified: helper naming (win/linux), orchestrator step receives
   target_host+winrmuser with password redacted, TARGET step does NOT receive
   creds, param store rejects reserved names. All compile + jinja parse.
+
+2026-06-02 — Fix NameError in admin._agent_parameter_store (os not defined)
+  GET/PUT /api/admin/agents/{id}/parameters 500'd with
+  "NameError: name 'os' is not defined". admin.py has NO module-level
+  import os — every function that uses os does a LOCAL `import os` (lines
+  277/411/657/...); _agent_parameter_store (added with the params feature)
+  was missing it while calling os.path.*. Added `import os` inside the
+  function to match the file convention. [SRC orchestrator/api/admin.py]
+  AST-checked: no other function uses os.* without a local import.
