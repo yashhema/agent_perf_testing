@@ -1408,3 +1408,19 @@ Files changed:
   disk-network data. main(): run_id None -> run_offline_all (was
   p.error). --probe and single-run modes unchanged; still read-only.
   Verified against local_test.db (17 runs discovered + iterated).
+
+2026-06-02 — Move Agent Parameters (dictionary) UI from installers to Agents page
+  The per-agent Parameters dictionary is stored per agent_id (API
+  /api/admin/agents/{id}/parameters), independent of any installer, but
+  the editor button lived on the Agent Installers page. Moved it to the
+  Agents page where it belongs (operator feedback: it's an agent-wide,
+  common thing). UI-only relocation — no API/DB/data change.
+  - templates/admin/agents.html: added "Agent Parameters" button in the
+    Detection Rules panel header (visible once an agent is selected),
+    the #params-modal, and the JS editor (showAgentParams/renderParamRows/
+    updateParamField/addParamRow/removeParamRow/saveAgentParams,
+    paramsState). showAgentParams fetches the agent name via API instead
+    of the installer page's agentsCache (Agents page has none).
+  - templates/admin/agent_installers.html: removed the button, the modal,
+    and the JS editor block (now only on the Agents page).
+  Both templates verified to parse (jinja2 env.parse).
