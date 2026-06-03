@@ -434,6 +434,13 @@ class StepExecution:
     on_failure: str
     duration_sec: float
     failure_reason: Optional[str] = None
+    # Diagnostics (script steps only). script_path = an inspectable copy of the
+    # exact combined script (preamble + operator body) saved next to the step
+    # logs; byte-identical to what executed, so traceback line numbers line up
+    # with it. preamble_lines = how many leading lines the injected preamble
+    # occupies, so a file line L maps to operator-script line (L - preamble_lines).
+    script_path: Optional[str] = None
+    preamble_lines: int = 0
 
     @property
     def success(self) -> bool:
@@ -745,6 +752,12 @@ def run_step_list(
         label = (f"<{st['language']} script>" if st["kind"] == "script"
                  else _redact(st["cmd"], redact_values))
 
+        # Script-step diagnostics (set in the script branch below). Execution is
+        # unchanged — these only feed the renderer so a traceback line maps to
+        # the operator's own script line.
+        script_path: Optional[str] = None
+        preamble_lines = 0
+
         try:
             if st["kind"] == "command":
                 if is_orch:
@@ -756,7 +769,9 @@ def run_step_list(
                     prefix = _target_env_prefix(os_family, step_env)
                     res = executor.execute(f"{prefix}{st['cmd']}", timeout_sec=step_timeout)
             else:  # script
-                full = _build_preamble(st["language"], step_types) + (st["script"] or "")
+                preamble = _build_preamble(st["language"], step_types)
+                preamble_lines = preamble.count("\n")
+                full = preamble + (st["script"] or "")
                 if is_orch:
                     res = _run_orchestrator_script(full, st["language"], step_env, step_timeout)
                 else:
@@ -777,6 +792,22 @@ def run_step_list(
                 (log_dir / f"{index}.stderr").write_text(stderr, encoding="utf-8")
             except Exception as e:  # noqa: BLE001
                 logger.debug("step log persistence failed: %s", e)
+            # Save a byte-identical copy of the exact script that ran (preamble
+            # + operator body) so traceback line numbers are inspectable. The
+            # script embeds no secrets — values come from the environment at
+            # runtime — so no redaction is needed. Guarded like the logs above.
+            if st["kind"] == "script":
+                try:
+                    effective_os = _orchestrator_os() if is_orch else os_family
+                    _, ext = _interp_and_ext(st["language"], effective_os)
+                except Exception:  # noqa: BLE001 — unknown language, fall back
+                    ext = ".txt"
+                try:
+                    sp = log_dir / f"{index}.script{ext}"
+                    sp.write_text(full, encoding="utf-8")
+                    script_path = str(sp)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("step script persistence failed: %s", e)
 
         regex_matched: Optional[bool] = None
         failure_reason: Optional[str] = None
@@ -793,6 +824,7 @@ def run_step_list(
             exit_code=res.exit_code, stdout=stdout, stderr=stderr,
             regex_matched=regex_matched, on_failure=st["on_failure"],
             duration_sec=time.monotonic() - start, failure_reason=failure_reason,
+            script_path=script_path, preamble_lines=preamble_lines,
         ))
 
         if failure_reason:

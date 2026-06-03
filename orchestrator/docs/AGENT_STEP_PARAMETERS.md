@@ -107,6 +107,23 @@ print(r.std_out.decode())
 
 (For a Linux target use `linuxuser`/`linuxpassword` with paramiko/SSH.)
 
+> **Detect the target OS from which creds are present — don't hardcode host
+> lists.** For a Windows target only `winrmuser`/`winrmpassword` are injected;
+> for Linux only `linuxuser`/`linuxpassword`. `target_host` is the target's **IP
+> address**, so comparing it against a list of hostnames will never match and
+> silently send every host down one branch. Branch on the injected creds instead:
+>
+> ```python
+> import os
+> if os.environ.get("winrmuser"):           # Windows target
+>     os_kind, port = "windows", 5985
+>     user = os.environ["winrmuser"]; pw = os.environ["winrmpassword"]
+> else:                                       # Linux target
+>     os_kind, port = "linux", 22
+>     user = os.environ["linuxuser"]; pw = os.environ["linuxpassword"]
+> host = os.environ["target_host"]
+> ```
+
 ---
 
 ## 4. Reading in a **command step** or **bash / powershell script**
@@ -182,7 +199,114 @@ Rules of thumb:
 
 ---
 
-## 7. Quick reference
+## 7. Testing your step before a real run (the verifier)
+
+Use **`setup/verify_agent_installer.py`** to dry-run an installer — *including
+your step sections* — against a real target, so a broken step is caught **before**
+it's used in a Grouped Test. No database is written at any point.
+
+**What it does**
+- Interactive CLI: you pick a **mode**, a **target server**, and an **agent**; it
+  auto-resolves the one matching installer and the OS baseline snapshot.
+- Three modes:
+  1. **Full round-trip** — revert to OS snapshot → install → verify detected →
+     run the step sections → uninstall → verify clean.
+  2. **Install-only** — same up to the step sections, then leaves the agent
+     installed.
+  3. **Uninstall-only** — no revert; just verifies the uninstall path.
+- Before reverting, it prints the **resolved credentials + connection target**
+  so you can sanity-check them against the box first.
+- In **modes 1 and 2**, after install + detection it runs your step sections with
+  the **exact same injection prod uses** (agent params + `AGENT_PARAMS_JSON`, the
+  target connection keys for orchestrator steps, and `MONITORED_DIRS_JSON`):
+
+  | Stage | Section | What it verifies |
+  |---|---|---|
+  | **08** | SingleTime Setup | each step runs; `success_regex` matches; `on_failure` honored |
+  | **09** | Live Action | the step list runs for every cycle (back-to-back, no load test) |
+  | **10** | Post-Test Report | runs the single orchestrator step, then **`json.loads` + pretty-prints** the report exactly as the dashboard would table it. **Fails** if the step errors, prints nothing, or emits non-JSON. |
+
+- Every command/step's stdout, stderr, exit code, regex verdict, and downloaded
+  logs are printed **and** saved under
+  `~/.verify_agent_installer_runs/<timestamp>/` (per-stage subdirs incl.
+  `08_singletime_setup/`, `09_live_action/`, `10_post_run_step/`).
+- For every **script** step, a byte-identical copy of the **exact script that
+  ran** — the auto-generated preamble *plus* your body — is saved next to its
+  logs as `<index>.script.<ext>` (e.g. `08_singletime_setup/0.script.py`). This
+  is the file interpreter line numbers refer to (see *Reading a script-step
+  failure* below). The same artifact is now written in **real prod runs** too,
+  under each step's log dir.
+
+**How to run**
+```bash
+cd <repo root: agent_perf_testing/>
+python setup/verify_agent_installer.py
+# answer the prompts: mode -> server -> agent
+```
+Mode 1 reverts the snapshot, so run it against a target you're happy to revert.
+
+**What to check as a step author**
+- The `MONITORED_DIRS_JSON injected into steps: [...]` line prints before the
+  step stages (or a "non-file agent" note if the agent watches nothing) — confirm
+  your dirs are there.
+- SingleTime / Live Action: exit `0`, `success_regex` matched, `on_failure`
+  behaved as intended.
+- **Post-Test Report**: the pretty-printed JSON block is **exactly** what prod
+  will store and render as a table. If you instead see *"stdout is not valid
+  JSON"*, your script wrote extra text to stdout — send diagnostics to **stderr**
+  and keep stdout to the single JSON object.
+- **Redaction applies here too**: secret params and the target password show as
+  `<redacted>` in the transcript, but your script still received the real values.
+
+### Reading a script-step failure (line numbers)
+
+When a **script** step fails, the verifier helps you jump straight to the line
+in *your* script — not the generated preamble:
+
+```
+  --- singletime_setup [step 0] ---
+    [STEP]    <python script>  (kind=script, where=orchestrator, on_failure=abort)
+    [EXIT]    1
+    [SCRIPT]  executed copy: /root/.verify_agent_installer_runs/<ts>/08_singletime_setup/0.script.py
+    [SCRIPT]  your code starts at file line 9 (file line L -> your line L-8)
+    --- stderr ---
+      Traceback (most recent call last):
+        File "/tmp/tmpXXXX.py", line 41, in <module>
+          token = params["API_TOKEN"]
+      KeyError: 'API_TOKEN'
+    [ERROR]   script step 0 line 33: KeyError: 'API_TOKEN'
+    [FAIL]    exit=41
+```
+
+Reading it:
+- **`[ERROR] … line 33`** is the line **in your pasted script** (the verifier has
+  already subtracted the preamble: file line 41 − 8 preamble lines = your line 33).
+- **`[SCRIPT] executed copy:`** is the on-disk file you can open to see exactly
+  what ran (preamble + your body); the interpreter's `File "…", line 41` refers
+  to that combined file, and the saved copy is byte-identical, so line 41 in it
+  is the failing line.
+- **`your code starts at file line N`** is the offset, in case you want to map
+  any other line number by hand.
+
+Two caveats:
+- The mapping is best-effort for **Python** tracebacks (it finds the deepest
+  frame in your script file). For **bash/powershell** steps the raw stderr is
+  still shown and a `[ERROR]` summary is printed when an error line is detectable,
+  but there's no preamble-offset math (those preambles are short or empty).
+- A **clean `exit 1` is not a traceback.** If your script catches its own error
+  and `sys.exit(1)` (or just prints a message and exits non-zero), there's no
+  file/line to map — you'll see `[ERROR]` echo the last stderr line and the
+  `[SCRIPT] executed copy:` path to open. The fix lives in your script's logic,
+  not in a stack frame.
+
+> Related: **`setup/verify_monitor_patterns.py`** is a companion that checks the
+> agent's `service_regex` patterns *and* that each monitored directory exists and
+> is writable on the target — useful when validating the dirs themselves rather
+> than a step script.
+
+---
+
+## 8. Quick reference
 
 | You want… | Read this |
 |---|---|

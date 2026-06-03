@@ -667,6 +667,49 @@ def run_step(label: str, log_dir: Path, fn):
     _ok(f"Stage '{label}' passed ({len(result.executions)} command(s))")
 
 
+def _explain_script_error(ex):
+    """For a failed script step, map the interpreter's reported line number back
+    to the operator's own script line and surface a one-line [ERROR] summary.
+
+    The executed file is `preamble + operator body`, so a traceback that says
+    `File "...0.script.py", line L` corresponds to operator-script line
+    (L - preamble_lines). Returns a list of lines to print, or [] if nothing
+    useful could be extracted (the raw stderr is always shown separately)."""
+    stderr = ex.stderr or ""
+    script_path = getattr(ex, "script_path", None)
+    preamble = getattr(ex, "preamble_lines", 0) or 0
+    out = []
+
+    # Find the deepest traceback frame that points at the executed script file
+    # (ignore frames inside libraries). Match on basename so a path rewritten by
+    # the interpreter still lines up.
+    file_line = None
+    base = os.path.basename(script_path) if script_path else None
+    for m in re.finditer(r'File "([^"]+)", line (\d+)', stderr):
+        path, ln = m.group(1), int(m.group(2))
+        if base is None or os.path.basename(path) == base:
+            file_line = ln  # keep the last (deepest) match
+    # Final exception line is the last non-empty stderr line (e.g. "KeyError: x").
+    exc = ""
+    for ln in reversed(stderr.splitlines()):
+        if ln.strip():
+            exc = ln.strip()
+            break
+
+    if file_line is not None:
+        op_line = file_line - preamble
+        where = f"line {op_line}" if op_line >= 1 else f"file line {file_line} (in injected preamble)"
+        out.append(f"    [ERROR]   {step_name(ex)} {where}: {exc}" if exc
+                   else f"    [ERROR]   {step_name(ex)} {where}")
+    elif exc:
+        out.append(f"    [ERROR]   {exc}")
+    return out
+
+
+def step_name(ex):
+    return f"{ex.kind} step {ex.index}"
+
+
 def _render_step_executions(executions, step_label: str):
     """Pretty-print StepExecution items (SingleTime Setup / Live Action)."""
     for ex in executions:
@@ -678,6 +721,13 @@ def _render_step_executions(executions, step_label: str):
         _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
         if ex.regex_matched is not None:
             _emit(f"    [REGEX]   matched={ex.regex_matched}")
+        sp = getattr(ex, "script_path", None)
+        if sp:
+            pre = getattr(ex, "preamble_lines", 0) or 0
+            _emit(f"    [SCRIPT]  executed copy: {sp}")
+            if pre:
+                _emit(f"    [SCRIPT]  your code starts at file line {pre + 1} "
+                      f"(file line L -> your line L-{pre})")
         _emit("    --- stdout ---")
         for line in (ex.stdout or "").splitlines() or ["(empty)"]:
             _emit(f"      {line}")
@@ -685,6 +735,8 @@ def _render_step_executions(executions, step_label: str):
         for line in (ex.stderr or "").splitlines() or ["(empty)"]:
             _emit(f"      {line}")
         if ex.failure_reason:
+            for line in _explain_script_error(ex):
+                _emit(line)
             _emit(f"    [FAIL]    {ex.failure_reason}")
 
 

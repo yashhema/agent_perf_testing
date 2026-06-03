@@ -1557,3 +1557,33 @@ Files changed:
   non-JSON. Runs in both mode 1 (round-trip) and mode 2 (install-only), before
   the uninstall/return. Import added: validate_post_run_step. Compiles.
   [setup/verify_agent_installer.py]
+
+2026-06-03 — script-step error diagnostics (actual line numbers)
+  When a SingleTime/Live-Action/post-run SCRIPT step failed, the validator only
+  showed exit=N + raw stderr. Any Python traceback referenced a deleted temp
+  file and a line number offset by the injected _build_preamble() lines, so an
+  operator could not map it to their own script. EXECUTION IS UNCHANGED — the
+  script still runs from the same temp file the same way; these are passive
+  diagnostics only.
+  - core/agent_installer_runner.py [SRC]: StepExecution gained two optional
+    fields, script_path + preamble_lines (defaults None/0 → backward-compatible).
+    In run_step_list's script branch: capture preamble = _build_preamble(...),
+    preamble_lines = preamble.count("\n"); after running, when log_dir is set,
+    save a BYTE-IDENTICAL copy of the executed `full` (preamble+body) to
+    <log_dir>/{index}.script.<ext> (ext from _interp_and_ext, effective_os =
+    orchestrator vs target; falls back to .txt on unknown language). Guarded
+    exactly like the existing {index}.stdout/.stderr writes (logger.debug on
+    failure, never raises). No secrets in the file — values come from env at
+    runtime. Affects prod paths (test_batch_worker, live_action) too: they now
+    get an inspectable {index}.script.* artifact in their step log dirs.
+  - setup/verify_agent_installer.py [SRC]: _render_step_executions now prints
+    [SCRIPT] executed-copy path + "your code starts at file line preamble+1",
+    and on failure calls new _explain_script_error(ex): finds the deepest
+    traceback frame matching the script basename, maps file line L -> operator
+    line L-preamble_lines, and emits a one-line [ERROR] <kind step N> line K:
+    <final exception line>. Falls back to just the exception line when no frame
+    matches (non-Python interpreters); raw stderr still shown below regardless.
+  Both files byte-compile. Validator stays a true mirror (still calls the real
+  core run_step_list); the rich line-mapping is validator-only presentation.
+  [orchestrator/src/orchestrator/core/agent_installer_runner.py,
+   setup/verify_agent_installer.py]
