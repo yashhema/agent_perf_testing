@@ -92,6 +92,43 @@ def derive_from_agent_sets(
     return _dedupe_preserve_order(patterns), _dedupe_preserve_order(directories)
 
 
+def derive_directories_for_agent(
+    session: Session,
+    server: ServerORM,
+    agent_id: Optional[int],
+) -> List[str]:
+    """Monitored directories for a SINGLE agent, OS-matched against `server`.
+
+    Same walk as derive_from_agent_sets but keyed on one agent_id instead of
+    agent_sets — used by the SingleTime/Live Action step injection so a setup
+    or live-action script knows which directories the agent watches (the same
+    paths the emulator writes its file workload into). Returns [] when the
+    agent has no OS-matching rule or no monitored_directories (non-file agent).
+    """
+    if not agent_id:
+        return []
+    os_str = _server_os_string(server)
+    rules = (
+        session.query(AgentDetectionRuleORM)
+        .filter(AgentDetectionRuleORM.agent_id == agent_id)
+        .all()
+    )
+    directories: List[str] = []
+    for rule in rules:
+        try:
+            if not re.search(rule.os_regex, os_str, re.IGNORECASE):
+                continue
+        except re.error as e:
+            logger.warning(
+                "derive_directories_for_agent: rule #%d invalid os_regex %r: %s",
+                rule.id, rule.os_regex, e,
+            )
+            continue
+        if rule.monitored_directories:
+            directories.extend(rule.monitored_directories)
+    return _dedupe_preserve_order(directories)
+
+
 def _parse_csv(value: Optional[str]) -> List[str]:
     if not value:
         return []

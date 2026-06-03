@@ -524,6 +524,13 @@ def _install_agent_once(
     if st_steps:
         st_os = server.os_family.value if hasattr(server.os_family, "value") else server.os_family
         st_env, st_ptypes, st_redact = _agent_param_env(agent_id)
+        # The agent's watched directories (OS-matched) — injected into every
+        # SingleTime step as MONITORED_DIRS_JSON (same dirs the emulator writes
+        # file workload into).
+        from orchestrator.services.agent_set_config import (
+            derive_directories_for_agent,
+        )
+        st_dirs = derive_directories_for_agent(session, server, agent_id)
         r = _do_step_recoverable(
             session, ctx, "singletime_setup", rec,
             lambda: run_step_list(
@@ -534,6 +541,7 @@ def _install_agent_once(
                 timeout_sec=timeout,
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
+                monitored_directories=st_dirs,
             ),
         )
         if not r.success:

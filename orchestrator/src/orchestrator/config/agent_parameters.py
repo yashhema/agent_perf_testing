@@ -25,12 +25,15 @@ from typing import Any, Dict, List, Optional, Tuple
 DATAKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DATATYPES = ("string", "int", "float", "bool")
 
-# Keys auto-injected into where=orchestrator steps from the target server's
-# credentials (see core/agent_installer_runner.RESERVED_ORCH_KEYS). Operators
-# cannot define dictionary params with these names — the auto values would
-# otherwise silently shadow them on orchestrator-side steps.
+# Keys auto-injected into the step environment that operators cannot define as
+# dictionary params (the auto values would otherwise silently shadow them):
+#   - the 5 credential keys: injected into where=orchestrator steps from the
+#     target server's credentials (core/agent_installer_runner.RESERVED_ORCH_KEYS).
+#   - MONITORED_DIRS_JSON: the agent's watched directories, injected into BOTH
+#     target and orchestrator steps (core/agent_installer_runner.MONITORED_DIRS_ENV).
 RESERVED_DATAKEYS = frozenset({
     "target_host", "winrmuser", "winrmpassword", "linuxuser", "linuxpassword",
+    "MONITORED_DIRS_JSON",
 })
 
 
@@ -70,8 +73,9 @@ def _validate_param(p: Any, seen_keys: set) -> Dict[str, Any]:
         )
     if datakey in RESERVED_DATAKEYS:
         raise AgentParameterError(
-            f"datakey {datakey!r} is reserved — it is auto-injected for "
-            f"orchestrator-side steps from the target's credentials. "
+            f"datakey {datakey!r} is reserved — it is auto-injected into the "
+            f"step environment (target credentials for orchestrator-side steps; "
+            f"MONITORED_DIRS_JSON for all steps). "
             f"Reserved names: {sorted(RESERVED_DATAKEYS)}"
         )
     if datakey in seen_keys:

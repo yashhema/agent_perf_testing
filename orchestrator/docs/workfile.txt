@@ -1462,3 +1462,86 @@ Files changed:
   was missing it while calling os.path.*. Added `import os` inside the
   function to match the file convention. [SRC orchestrator/api/admin.py]
   AST-checked: no other function uses os.* without a local import.
+
+2026-06-03 — Inject the agent's monitored directories into SingleTime/Live Action steps
+  A SingleTime Setup / Live Action step script had no way to know which
+  directories the agent watches (CTE/PKWare etc.) — the SAME dirs the emulator
+  writes its file workload into (AgentDetectionRule.monitored_directories ->
+  derived into the target's output_folders -> pushed to the emulator). Now those
+  dirs are injected into EVERY step (both where=target and where=orchestrator) as
+  MONITORED_DIRS_JSON, a JSON array string a script reads via json.loads (mirrors
+  the AGENT_PARAMS_JSON convention). Omitted when the agent has no OS-matching
+  monitored dirs (non-file agent). Design confirmed with user: JSON-only shape,
+  both step scopes.
+  - services/agent_set_config.py [SRC]: new derive_directories_for_agent(session,
+    server, agent_id) -> list[str]. Same OS-matched walk as derive_from_agent_sets
+    but keyed on ONE agent_id (the agent under SingleTime/Live Action), deduped,
+    [] for non-file agents. Patterns/dirs still come from the same rule rows.
+  - core/agent_installer_runner.py [SRC]: new MONITORED_DIRS_ENV =
+    "MONITORED_DIRS_JSON". run_step_list gains monitored_directories param; when
+    non-empty it sets env[MONITORED_DIRS_JSON]=json.dumps(list) on the BASE env
+    (so target + orchestrator steps both see it). env now copied (dict(env or {}))
+    to avoid mutating the caller's map. run_live_action gains the param and threads
+    it into run_step_list.
+  - config/agent_parameters.py [SRC]: MONITORED_DIRS_JSON added to RESERVED_DATAKEYS
+    so an operator can't define a dictionary param that shadows it; _validate_param
+    error message generalised (creds for orchestrator steps; MONITORED_DIRS_JSON
+    for all steps).
+  - core/test_batch_worker.py [SRC] (prod SingleTime) + core/live_action.py [SRC]
+    (prod Live Action): derive via derive_directories_for_agent(session, server,
+    agent_id) and pass monitored_directories= to run_step_list/run_live_action.
+    live_action threads it through _run_worker.
+  - setup/verify_agent_installer.py: derive once after build_injection, log the
+    injected list (or "non-file agent"), pass monitored_directories= on both the
+    SingleTime and Live Action legs.
+  Emulator side (CHECKED, no change needed): emulator already honors these dirs as
+  output_folders — operations/file.FileOperation -> services/file_builder.build
+  creates the dir (os.makedirs(..., exist_ok=True)) and writes the file; POST /file
+  400s if no output_folders. Pushed via baseline_orchestrator em_client.set_config.
+  All 6 changed files byte-compile.
+
+2026-06-03 — Post-Test Report: single orchestrator step → key/value table
+  New installer section: one optional step that runs ON THE ORCHESTRATOR after
+  the load test completes, prints a JSON object on stdout, which is stored and
+  rendered as a flat key->value table on the run dashboard. Gets the SAME
+  injected dictionary as SingleTime/Live Action (per-agent params +
+  AGENT_PARAMS_JSON, the reserved target cred keys, MONITORED_DIRS_JSON). User
+  decisions: post-execution timing; arbitrary-JSON (key/value) shape; SINGLE
+  step. (The file-write monitored/non-monitored split + file-count cap +
+  CTE/PKWare encryption-verify ideas were discussed and explicitly DEFERRED —
+  no code for those.)
+  - migrations/add_post_run_step.sql [NEW]: agent_installers.post_run_step +
+    baseline_execution_results.post_run_report (both nullable JSON; dual
+    Postgres JSONB + SQL Server NVARCHAR(MAX), additive). NOT YET APPLIED.
+  - models/orm.py [SRC]: AgentInstallerORM.post_run_step,
+    BaselineExecutionResultORM.post_run_report (Column(JSON, nullable=True)).
+  - core/agent_installer_runner.py [SRC]: validate_post_run_step(cfg) — single
+    step dict, where defaulted/forced to 'orchestrator'. Returns the RAW
+    validated step (NOT _validate_step's normalized output, which carries a
+    'kind' key run_step_list would later reject as unknown — bug caught + fixed).
+  - core/post_run_report.py [NEW]: resolve_post_run_step(session, server,
+    agent_id) (OS-matched, mirrors live_action resolution) + run_post_run_reports
+    (per target x agent: build_injection + derive_directories_for_agent, run via
+    run_step_list([step], executor=None, ...), json.loads stdout). Resilient —
+    resolution/step/JSON-parse failures captured per agent, never raised.
+  - core/baseline_orchestrator.py [SRC]: Phase E in _do_execution after Phase D
+    (before the Live Action abort check, so a failing run still captures the
+    report). New _run_and_store_post_run_reports stores {agent_id:{agent_name,
+    report,error}} on the per-cycle BaselineExecutionResultORM.post_run_report +
+    a results-dir file. la_agent_ids bound early (reused by Phase E). Non-fatal.
+  - api/schemas.py [SRC]: post_run_step on AgentInstaller Create/Update/Response;
+    post_run_report on BaselineExecutionResultResponse.
+  - api/admin.py [SRC]: _validate_installer_sections gained post_run_step arg
+    (validate_post_run_step); wired in create + update (merged-or-existing).
+    _apply_update persists it generically (model_dump exclude_unset).
+  - templates/admin/agent_installers.html: Section 9 (single-step editor, reuses
+    the N-step card; addPostRunStep caps at 1, defaults where=orchestrator;
+    save forces where=orchestrator); load/reset wired.
+  - templates/baseline_tests/dashboard.html: "Post-Test Agent Reports" card +
+    renderAgentReports() (fetches execution-results, flattenReport() -> 2-col
+    table per server x lp x cycle x agent; shows errors inline).
+  Runtime-tested the runner path: validator normalizes where + returns raw step;
+  run_step_list runs an orchestrator echo step and captures/parses its JSON;
+  where=target rejected. All 9 changed Python files byte-compile.
+  STILL OPEN: apply add_post_run_step.sql on prod (+ SQL Server block) before use;
+  e2e on a real grouped run.

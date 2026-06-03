@@ -1059,6 +1059,22 @@ def main():
         _pstore = AgentParameterStore(default_store_path(cred_path))
         la_env, la_ptypes, la_redact = build_injection(_pstore, agent.id)
 
+        # The agent's monitored directories (OS-matched) are injected into every
+        # SingleTime/Live Action step as MONITORED_DIRS_JSON — the same dirs the
+        # emulator writes its file workload into, so a step script can exercise
+        # the file-watching agent against them.
+        from orchestrator.services.agent_set_config import (
+            derive_directories_for_agent,
+        )
+        monitored_dirs = derive_directories_for_agent(session, server, agent.id)
+        if monitored_dirs:
+            _info(f"MONITORED_DIRS_JSON injected into steps: {monitored_dirs}")
+        else:
+            _info(
+                "No monitored directories for this agent/OS — "
+                "MONITORED_DIRS_JSON not injected (non-file agent)."
+            )
+
         st_cfg = installer.singletime_setup or {}
         st_steps = st_cfg.get("steps") if isinstance(st_cfg, dict) else None
         if st_steps:
@@ -1070,6 +1086,7 @@ def main():
                     log_dir=d, timeout_sec=timeout,
                     target_credential=(cred.username, cred.password),
                     target_host=server.ip_address,
+                    monitored_directories=monitored_dirs,
                 ),
             )
         else:
@@ -1086,6 +1103,7 @@ def main():
                 log_dir=la_dir, timeout_sec=timeout,
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
+                monitored_directories=monitored_dirs,
             )
             la_failed = False
             for ci, r in enumerate(la_results, 1):

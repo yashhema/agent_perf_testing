@@ -2744,14 +2744,17 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
 # Agent Installers CRUD (GROUPED_TEST_DESIGN.md section 2.1)
 # ---------------------------------------------------------------------------
 
-def _validate_installer_sections(singletime_setup, live_action) -> None:
-    """Validate SingleTime Setup / Live Action configs; 400 on bad shape."""
+def _validate_installer_sections(singletime_setup, live_action, post_run_step=None) -> None:
+    """Validate SingleTime Setup / Live Action / Post-Test Report configs;
+    400 on bad shape."""
     from orchestrator.core.agent_installer_runner import (
         CommandValidationError, validate_live_action, validate_singletime_setup,
+        validate_post_run_step,
     )
     try:
         validate_singletime_setup(singletime_setup)
         validate_live_action(live_action)
+        validate_post_run_step(post_run_step)
     except CommandValidationError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2808,7 +2811,7 @@ def put_agent_parameters(
 def create_agent_installer(
     data: AgentInstallerCreate, session: Session = Depends(get_session),
 ):
-    _validate_installer_sections(data.singletime_setup, data.live_action)
+    _validate_installer_sections(data.singletime_setup, data.live_action, data.post_run_step)
     obj = AgentInstallerORM(**data.model_dump())
     session.add(obj)
     session.commit()
@@ -2847,7 +2850,8 @@ def update_agent_installer(
     # Validate the merged (incoming-or-existing) section configs.
     st = data.singletime_setup if data.singletime_setup is not None else obj.singletime_setup
     la = data.live_action if data.live_action is not None else obj.live_action
-    _validate_installer_sections(st, la)
+    pr = data.post_run_step if data.post_run_step is not None else obj.post_run_step
+    _validate_installer_sections(st, la, pr)
     _apply_update(obj, data)
     session.commit()
     session.refresh(obj)

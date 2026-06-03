@@ -2401,6 +2401,7 @@ class BaselineOrchestrator:
         # Action runs there. One worker per (target server x agent that has a
         # live_action installer for that OS).
         live_action_handle = None
+        la_agent_ids = []  # also reused by Phase E (post-run report); bind early
         try:
             from orchestrator.core.live_action import (
                 resolve_run_agent_ids, start_live_action_workers,
@@ -2568,6 +2569,19 @@ class BaselineOrchestrator:
                     tr["em_client"].close()
                 except Exception:
                     pass
+
+        # ── Phase E: Post-Test Report (orchestrator-side, after the test) ──
+        # For each (target x agent) with a post_run_step installer, run one
+        # orchestrator step that prints JSON and store it on the per-cycle
+        # execution result for display. Runs before the Live Action abort check
+        # so the report is captured even on a failing run. Never fatal.
+        try:
+            self._run_and_store_post_run_reports(
+                test_run.id, target_resources, la_agent_ids,
+                current_lp.id, current_cycle,
+            )
+        except Exception as pr_err:  # noqa: BLE001 — reporting must not break the run
+            logger.warning("Post-run report phase failed (non-fatal): %s", pr_err)
 
         # Live Action abort → fail the run. Done HERE (after Phase D
         # collection + resource teardown) so the run fails cleanly with the
@@ -3014,6 +3028,76 @@ class BaselineOrchestrator:
                 db_session.close()
         except Exception as e:
             logger.warning("Failed to save execution result to DB: %s", e)
+
+    def _run_and_store_post_run_reports(
+        self, test_run_id: int, target_resources: list, agent_ids: list,
+        lp_id: int, cycle: int,
+    ) -> None:
+        """Phase E: run each agent's post_run_step (orchestrator-side) after the
+        load test and store the captured JSON on the per-cycle execution result.
+
+        Per (target server x agent with a post_run_step installer): one step
+        runs on the orchestrator, prints a JSON object, which we store under
+        BaselineExecutionResultORM.post_run_report keyed by agent id, and also
+        dump to a results-dir file. Never raises — a broken report can't fail an
+        otherwise-good run (mirrors the Live Action policy)."""
+        if not agent_ids:
+            return
+        from orchestrator.core.post_run_report import run_post_run_reports
+        from orchestrator.models.orm import BaselineExecutionResultORM
+
+        db_session = SessionLocal()
+        try:
+            # Build the (server, agent) work list with a per-agent log dir.
+            by_server: dict = {}
+            targets = []
+            for tr in target_resources:
+                server = tr["server"]
+                results_base = (Path(self._config.results_dir) / str(test_run_id)
+                                / f"server_{server.id}")
+                for aid in agent_ids:
+                    log_dir = (results_base / "post_run_report"
+                               / f"lp{lp_id}_cycle{cycle}" / f"agent_{aid}")
+                    targets.append({"server": server, "agent_id": aid,
+                                    "log_dir": log_dir})
+
+            results = run_post_run_reports(
+                db_session, targets, credentials=self._credentials,
+            )
+            if not results:
+                return
+
+            # Aggregate per server: {agent_id: {agent_name, report, error}}.
+            for res in results:
+                by_server.setdefault(res["server_id"], {})[str(res["agent_id"])] = {
+                    "agent_name": res["agent_name"],
+                    "report": res["report"],
+                    "error": res["error"],
+                }
+
+            for server_id, agent_map in by_server.items():
+                # File dump alongside the other per-server results.
+                try:
+                    out_dir = (Path(self._config.results_dir) / str(test_run_id)
+                               / f"server_{server_id}" / "post_run_report")
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    with open(out_dir / f"lp{lp_id}_cycle{cycle}.json", "w",
+                              encoding="utf-8") as f:
+                        json.dump(agent_map, f, indent=2)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("post-run report file dump failed: %s", e)
+
+                row = db_session.query(BaselineExecutionResultORM).filter_by(
+                    baseline_test_run_id=test_run_id, server_id=server_id,
+                    load_profile_id=lp_id, cycle=cycle,
+                ).first()
+                if row is not None:
+                    row.post_run_report = agent_map
+            db_session.commit()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed to run/store post-run reports: %s", e)
+        finally:
+            db_session.close()
 
     def _load_single_execution_result(
         self, test_run_id: int, server_id: int, lp_id: int, cycle: int,

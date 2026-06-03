@@ -847,6 +847,10 @@ class BaselineExecutionResultORM(Base):
     stats_path = Column(String(500), nullable=True)
     jtl_path = Column(String(500), nullable=True)
 
+    # Post-Test Report JSON captured by the installer's post_run_step, keyed by
+    # agent id -> {agent_name, report, error}. Rendered as a key/value table.
+    post_run_report = Column(JSON, nullable=True)
+
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
 
@@ -960,6 +964,11 @@ class AgentInstallerORM(Base):
     # AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md.
     singletime_setup = Column(JSON, nullable=True)
     live_action = Column(JSON, nullable=True)
+    # Post-Test Report: one optional step (command or pasted script) that runs
+    # ON THE ORCHESTRATOR after the load test, prints a JSON object on stdout.
+    # Single <step> dict, where forced to 'orchestrator'. The captured JSON is
+    # stored on BaselineExecutionResultORM.post_run_report and shown as a table.
+    post_run_step = Column(JSON, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     agent = relationship("AgentORM")

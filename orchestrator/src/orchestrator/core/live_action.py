@@ -27,6 +27,7 @@ from orchestrator.config.agent_parameters import (
 )
 from orchestrator.core.agent_installer_runner import run_live_action
 from orchestrator.infra.remote_executor import create_executor
+from orchestrator.services.agent_set_config import derive_directories_for_agent
 from orchestrator.models.orm import (
     AgentInstallerORM, SubgroupAgentORM, TestBatchChildRunORM,
 )
@@ -135,7 +136,8 @@ class LiveActionHandle:
 
 def _run_worker(server, os_fam: str, cred, orchestrator_url: Optional[str],
                 la_cfg: dict, env, param_types, redact, log_dir: Optional[Path],
-                holder: Dict[str, Any]) -> None:
+                holder: Dict[str, Any],
+                monitored_directories: Optional[List[str]] = None) -> None:
     executor = None
     try:
         executor = create_executor(
@@ -149,6 +151,7 @@ def _run_worker(server, os_fam: str, cred, orchestrator_url: Optional[str],
             log_dir=log_dir,
             target_credential=(cred.username, cred.password),
             target_host=server.ip_address,
+            monitored_directories=monitored_directories,
         )
         holder["cycles"] = len(results)
         holder["ok"] = all(r.success for r in results)
@@ -191,6 +194,10 @@ def start_live_action_workers(
             os_fam = _os_family(server)
             cred = credentials.get_server_credential(server.id, os_fam)
             env, ptypes, redact = build_injection(store, agent_id)
+            # The agent's watched directories (OS-matched) — injected into every
+            # Live Action step as MONITORED_DIRS_JSON (same dirs the emulator
+            # writes file workload into).
+            monitored_dirs = derive_directories_for_agent(session, server, agent_id)
             results_dir = t.get("results_dir")
             log_dir = ((Path(results_dir) / "live_action" / f"agent_{agent_id}")
                        if results_dir else None)
@@ -198,7 +205,7 @@ def start_live_action_workers(
             thread = threading.Thread(
                 target=_run_worker,
                 args=(server, os_fam, cred, orchestrator_url, la_cfg,
-                      env, ptypes, redact, log_dir, holder),
+                      env, ptypes, redact, log_dir, holder, monitored_dirs),
                 daemon=True,
                 name=f"live-action-{server.hostname}",
             )

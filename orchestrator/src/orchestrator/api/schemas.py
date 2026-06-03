@@ -726,6 +726,7 @@ class BaselineExecutionResultResponse(BaseModel):
     jtl_success_rate_pct: Optional[float] = None
     stats_path: Optional[str] = None
     jtl_path: Optional[str] = None
+    post_run_report: Optional[Dict[str, Any]] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
 
@@ -1149,6 +1150,7 @@ class AgentInstallerCreate(BaseModel):
     command_timeout_sec: Optional[int] = None
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
+    post_run_step: Optional[Dict[str, Any]] = None
 
 
 class AgentInstallerUpdate(BaseModel):
@@ -1168,6 +1170,7 @@ class AgentInstallerUpdate(BaseModel):
     command_timeout_sec: Optional[int] = None
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
+    post_run_step: Optional[Dict[str, Any]] = None
 
 
 class AgentInstallerResponse(BaseModel):
@@ -1189,6 +1192,7 @@ class AgentInstallerResponse(BaseModel):
     command_timeout_sec: Optional[int]
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
+    post_run_step: Optional[Dict[str, Any]] = None
     created_at: datetime
 
 

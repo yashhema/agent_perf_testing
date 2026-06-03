@@ -236,6 +236,20 @@
             <div id="liveaction-steps-empty" class="text-muted small">No steps (stored as null).</div>
           </div>
         </div>
+
+        <!-- Section 9: Post-Test Report (single step, runs on orchestrator after the test) -->
+        <div class="card mb-3">
+          <div class="card-header py-2 d-flex justify-content-between align-items-center">
+            <span><strong>Post-Test Report</strong>
+              <small class="text-muted">— one step, runs on the orchestrator after the load test; must print a JSON object on stdout (shown as a table)</small></span>
+            <button class="btn btn-sm btn-outline-primary" onclick="addPostRunStep()">
+              <i class="bi bi-plus"></i> Add Step</button>
+          </div>
+          <div class="card-body">
+            <div id="postrun-steps"></div>
+            <div id="postrun-steps-empty" class="text-muted small">No step (stored as null). Runs on the orchestrator; <code>Where</code> is forced to <code>orchestrator</code>. Gets the same injected params as the other sections (<code>AGENT_PARAMS_JSON</code>, target creds, <code>MONITORED_DIRS_JSON</code>).</div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -374,6 +388,7 @@ async function showEditInstaller(id) {
     document.getElementById('la-cycles').value = la.number_of_cycles != null ? la.number_of_cycles : '';
     document.getElementById('la-wait').value = la.wait_time_sec != null ? la.wait_time_sec : '';
     renderNSteps('liveaction', la.steps || []);
+    renderNSteps('postrun', r.post_run_step ? [r.post_run_step] : []);
     new bootstrap.Modal(document.getElementById('installer-modal')).show();
   } catch (e) { showToast(e.message, 'danger'); }
 }
@@ -398,6 +413,7 @@ function resetForm() {
   document.getElementById('la-wait').value = '';
   renderNSteps('singletime', []);
   renderNSteps('liveaction', []);
+  renderNSteps('postrun', []);
 }
 
 function toggleScriptPackage() {
@@ -598,6 +614,17 @@ async function saveInstaller() {
     live_action = { number_of_cycles: cycles, wait_time_sec: wait, steps: laSteps.map(cleanNStep) };
   }
 
+  // Post-Test Report (single step, forced where=orchestrator)
+  const prSteps = getNSteps('postrun');
+  let post_run_step = null;
+  if (prSteps.length) {
+    if (prSteps.length > 1) { showToast('Post-Test Report must be a single step', 'warning'); return; }
+    const prErr = validateNStepList(prSteps, 'Post-Test Report');
+    if (prErr) { showToast(prErr, 'warning'); return; }
+    post_run_step = cleanNStep(prSteps[0]);
+    post_run_step.where = 'orchestrator';  // forced — runs on the orchestrator after the test
+  }
+
   const scriptOn = document.getElementById('installer-script-toggle').checked;
   const tmo = document.getElementById('installer-timeout').value;
 
@@ -618,6 +645,7 @@ async function saveInstaller() {
     command_timeout_sec: tmo ? parseInt(tmo, 10) : null,
     singletime_setup: singletime_setup,
     live_action: live_action,
+    post_run_step: post_run_step,
   };
 
   if (!body.agent_package_url) { showToast('Agent Package URL is required', 'warning'); return; }
@@ -790,6 +818,13 @@ function addNStep(list) {
   const arr = getNSteps(list);
   arr.push({ kind: 'command', where: 'target', on_failure: 'abort' });
   renderNSteps(list, arr);
+}
+// Post-Test Report is a SINGLE step that runs on the orchestrator.
+function addPostRunStep() {
+  const arr = getNSteps('postrun');
+  if (arr.length >= 1) { showToast('Post-Test Report is a single step', 'info'); return; }
+  arr.push({ kind: 'command', where: 'orchestrator', on_failure: 'abort' });
+  renderNSteps('postrun', arr);
 }
 function removeNStep(list, idx) {
   if (!confirm('Remove step ' + (idx + 1) + '?')) return;

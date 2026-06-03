@@ -642,6 +642,13 @@ def _run_target_script(executor: RemoteExecutor, full_script: str, language: str
 RESERVED_ORCH_KEYS = ("target_host", "winrmuser", "winrmpassword",
                       "linuxuser", "linuxpassword")
 
+# Env var carrying the agent's monitored directories (the dirs a file-watching
+# agent like CTE/PKWare watches — the SAME paths the emulator writes its file
+# workload into). Injected into BOTH target and orchestrator steps as a JSON
+# array string, so a SingleTime/Live Action script can read & json.loads it
+# (mirrors the AGENT_PARAMS_JSON convention). Also reserved as a datakey.
+MONITORED_DIRS_ENV = "MONITORED_DIRS_JSON"
+
 
 def _orchestrator_credential_env(
     os_family: str,
@@ -683,6 +690,7 @@ def run_step_list(
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     target_credential: Optional[Tuple[str, str]] = None,
     target_host: Optional[str] = None,
+    monitored_directories: Optional[List[str]] = None,
 ) -> StepListResult:
     """Execute a SingleTime Setup / Live Action step list.
 
@@ -697,13 +705,20 @@ def run_step_list(
       can reach the target) as target_host + winrmuser/winrmpassword (Windows)
       or linuxuser/linuxpassword (other). The password is always redacted from
       output regardless of step location; target steps never receive them.
+    - monitored_directories: the agent's watched dirs (CTE/PKWare etc.) — the
+      same paths the emulator writes its file workload into. Injected into
+      BOTH target and orchestrator steps as MONITORED_DIRS_JSON (a JSON array
+      string); scripts json.loads it (like AGENT_PARAMS_JSON). Omitted when the
+      list is empty (non-file agent).
     - on_failure per step: 'abort' stops the list (fail); 'continue' records
       the failure and proceeds.
     """
     result = StepListResult()
     if not steps:
         return result
-    env = env or {}
+    env = dict(env or {})
+    if monitored_directories:
+        env[MONITORED_DIRS_ENV] = json.dumps(list(monitored_directories))
     param_types = param_types or {}
     redact_values = redact_values or []
     if log_dir is not None:
@@ -825,6 +840,34 @@ def validate_singletime_setup(cfg: Any) -> None:
     validate_steps(cfg.get("steps"))
 
 
+def validate_post_run_step(cfg: Any) -> dict:
+    """Validate the Post-Test Report step. It is a SINGLE step dict (command or
+    pasted script) that runs on the orchestrator after the load test and prints
+    a JSON object on stdout. `where` is forced to 'orchestrator' (the step calls
+    out to the agent/management API from the orchestrator, not on the target).
+
+    Returns the normalized step dict (where set to 'orchestrator'). Raises
+    CommandValidationError on a bad shape. None is allowed (no report)."""
+    if cfg is None:
+        return None
+    if not isinstance(cfg, dict):
+        raise CommandValidationError("post_run_step must be an object (a single step)")
+    step = dict(cfg)
+    where = step.get("where")
+    if where is None:
+        step["where"] = "orchestrator"
+    elif where != "orchestrator":
+        raise CommandValidationError(
+            "post_run_step.where must be 'orchestrator' — it runs on the "
+            "orchestrator after the test (omit it to default to orchestrator)"
+        )
+    # Validate shape; return the RAW (validated) step, not the normalized dict —
+    # _validate_step's output carries a 'kind' key that run_step_list's own
+    # validation would later reject as unknown.
+    _validate_step(step, 0)
+    return step
+
+
 def validate_live_action(cfg: Any) -> None:
     if cfg is None:
         return
@@ -856,6 +899,7 @@ def run_live_action(
     stop_check: Optional[Callable[[], bool]] = None,
     target_credential: Optional[Tuple[str, str]] = None,
     target_host: Optional[str] = None,
+    monitored_directories: Optional[List[str]] = None,
 ) -> List[StepListResult]:
     """Run a Live Action config: repeat its step list `number_of_cycles`
     times with `wait_time_sec` between cycles.
@@ -880,7 +924,8 @@ def run_live_action(
         r = run_step_list(steps, executor=executor, os_family=os_family, env=env,
                           param_types=param_types, redact_values=redact_values,
                           log_dir=cycle_log, timeout_sec=timeout_sec,
-                          target_credential=target_credential, target_host=target_host)
+                          target_credential=target_credential, target_host=target_host,
+                          monitored_directories=monitored_directories)
         results.append(r)
         if not r.success and any(
             (not e.success and e.on_failure == "abort") for e in r.executions

@@ -143,6 +143,12 @@
     </table>
   </div>
 </div>
+
+<!-- Post-Test Agent Reports -->
+<div class="card shadow-sm mb-4 d-none" id="agent-reports-card">
+  <div class="card-header"><h6 class="mb-0">Post-Test Agent Reports</h6></div>
+  <div class="card-body" id="agent-reports-body"></div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -240,6 +246,7 @@ async function loadAll() {
     renderTargetProgress();
     await renderLPProgress();
     await renderCalibrationProgress();
+    await renderAgentReports();
   } catch (e) { showToast(e.message, 'danger'); }
 }
 
@@ -558,6 +565,73 @@ async function renderLPProgress() {
   }
 
   tbody.innerHTML = rows;
+}
+
+// Render the captured Post-Test Report JSON (per server x lp x cycle x agent)
+// as a flat key/value table.
+async function renderAgentReports() {
+  const card = document.getElementById('agent-reports-card');
+  const body = document.getElementById('agent-reports-body');
+  let execResults = [];
+  try {
+    execResults = await API.get('/api/baseline-tests/' + RUN_ID + '/execution-results');
+  } catch { }
+  const withReport = (execResults || []).filter(
+    r => r.post_run_report && Object.keys(r.post_run_report).length);
+  if (!withReport.length) { card.classList.add('d-none'); body.innerHTML = ''; return; }
+  card.classList.remove('d-none');
+
+  let html = '';
+  withReport.forEach(r => {
+    const ctx = `${escHtml(serverName(r.server_id))} · ${escHtml(lpName(r.load_profile_id))} · cycle ${r.cycle}`;
+    Object.entries(r.post_run_report).forEach(([aid, info]) => {
+      const name = escHtml((info && info.agent_name) || ('agent#' + aid));
+      html += `<div class="mb-3"><div class="fw-semibold mb-1"><i class="bi bi-clipboard-data me-1"></i>${name} <small class="text-muted">— ${ctx}</small></div>`;
+      if (info && info.error) {
+        html += `<div class="alert alert-warning py-1 px-2 mb-0 small">Report failed: ${escHtml(info.error)}</div>`;
+      } else if (info && info.report != null) {
+        const kv = flattenReport(info.report, '');
+        if (!kv.length) {
+          html += '<div class="text-muted small">(empty report)</div>';
+        } else {
+          html += '<table class="table table-sm table-bordered mb-0" style="max-width:680px"><tbody>';
+          kv.forEach(([k, v]) => {
+            html += `<tr><th class="text-nowrap bg-light" style="width:40%">${escHtml(k)}</th><td>${escHtml(v)}</td></tr>`;
+          });
+          html += '</tbody></table>';
+        }
+      } else {
+        html += '<div class="text-muted small">(no data)</div>';
+      }
+      html += '</div>';
+    });
+  });
+  body.innerHTML = html;
+}
+
+// Flatten arbitrary JSON into [[dottedKey, stringValue], ...] for a 2-col table.
+function flattenReport(obj, prefix) {
+  const out = [];
+  prefix = prefix || '';
+  if (obj === null || typeof obj !== 'object') {
+    return [[prefix || '(value)', obj === null ? 'null' : String(obj)]];
+  }
+  if (Array.isArray(obj)) {
+    if (obj.length === 0) return [[prefix || '(value)', '[]']];
+    obj.forEach((v, i) => {
+      const key = prefix ? prefix + '[' + i + ']' : '[' + i + ']';
+      out.push(...flattenReport(v, key));
+    });
+    return out;
+  }
+  const entries = Object.entries(obj);
+  if (entries.length === 0) return [[prefix || '(value)', '{}']];
+  entries.forEach(([k, v]) => {
+    const key = prefix ? prefix + '.' + k : k;
+    if (v !== null && typeof v === 'object') out.push(...flattenReport(v, key));
+    else out.push([key, v === null ? 'null' : String(v)]);
+  });
+  return out;
 }
 
 async function runSanityCheck() {
