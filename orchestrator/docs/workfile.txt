@@ -1545,3 +1545,15 @@ Files changed:
   where=target rejected. All 9 changed Python files byte-compile.
   STILL OPEN: apply add_post_run_step.sql on prod (+ SQL Server block) before use;
   e2e on a real grouped run.
+
+2026-06-03 — verify_agent_installer.py: Post-Test Report dry-run leg
+  The interactive installer validator could already dry-run SingleTime (stage
+  08) and Live Action (stage 09) but had no leg for the new post_run_step.
+  Added stage 10: validate_post_run_step(installer.post_run_step), run it
+  standalone via run_step_list([step]) with the SAME injection as the other
+  legs (la_env/la_ptypes/la_redact + target_credential + target_host +
+  monitored_directories), then json.loads the step's stdout and pretty-print it
+  — failing the run (CheckFailed) if the step errors, prints nothing, or emits
+  non-JSON. Runs in both mode 1 (round-trip) and mode 2 (install-only), before
+  the uninstall/return. Import added: validate_post_run_step. Compiles.
+  [setup/verify_agent_installer.py]

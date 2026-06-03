@@ -742,7 +742,7 @@ def main():
     from orchestrator.config.settings import load_config
     from orchestrator.core.agent_installer_runner import (
         run_command_list, run_single, run_step_list, run_live_action,
-        DEFAULT_TIMEOUT_SEC,
+        validate_post_run_step, DEFAULT_TIMEOUT_SEC,
     )
     from orchestrator.infra.remote_executor import create_executor
     from orchestrator.models.database import SessionLocal, init_db
@@ -1116,6 +1116,50 @@ def main():
             _ok(f"Live Action verified ({len(la_results)} cycle(s)).")
         else:
             _info("Installer has no live_action - skipping.")
+
+        # -------- (g.8) Post-Test Report (orchestrator step -> JSON table) --------
+        # Mirror prod Phase E: one orchestrator-side step that prints a JSON
+        # object (which the dashboard renders as a key/value table). Here we run
+        # it standalone (no load test) with the same injection, then json.loads
+        # and pretty-print it so the operator can confirm it yields valid table
+        # JSON before relying on it in a real run.
+        try:
+            pr_step = validate_post_run_step(installer.post_run_step)
+        except Exception as e:
+            pr_step = None
+            _warn(f"post_run_step is invalid - skipping: {e}")
+        if pr_step:
+            _section("Stage: post_run_step (standalone verify - orchestrator step -> JSON)")
+            pr_dir = run_root / "10_post_run_step"
+            pr_dir.mkdir(parents=True, exist_ok=True)
+            pr_res = run_step_list(
+                [pr_step], executor=executor, os_family=os_family,
+                env=la_env, param_types=la_ptypes, redact_values=la_redact,
+                log_dir=pr_dir, timeout_sec=timeout,
+                target_credential=(cred.username, cred.password),
+                target_host=server.ip_address,
+                monitored_directories=monitored_dirs,
+            )
+            _render_step_executions(pr_res.executions, "post_run_step")
+            if not pr_res.success:
+                raise CheckFailed(
+                    f"Post-Test Report step failed: {pr_res.failure_reason}")
+            raw = (pr_res.executions[-1].stdout or "").strip() if pr_res.executions else ""
+            if not raw:
+                raise CheckFailed(
+                    "Post-Test Report step printed no stdout (expected a JSON object)")
+            import json as _json
+            try:
+                report = _json.loads(raw)
+            except (ValueError, TypeError) as e:
+                raise CheckFailed(
+                    f"Post-Test Report stdout is not valid JSON: {e}. "
+                    f"stdout was: {raw[:500]!r}")
+            _ok("Post-Test Report produced valid JSON (rendered as a table in prod):")
+            for line in _json.dumps(report, indent=2).splitlines():
+                _emit(f"    {line}")
+        else:
+            _info("Installer has no post_run_step - skipping.")
 
         # -------- (h,i) uninstall and re-detect --------
         if install_only:
