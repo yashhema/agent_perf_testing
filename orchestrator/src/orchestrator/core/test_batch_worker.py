@@ -48,6 +48,7 @@ from orchestrator.models.orm import (
     TestBatchORM,
     TestBatchServerSnapshotStatusORM,
 )
+from orchestrator.core.reboot_state import check_pending_reboot
 from orchestrator.services.agent_presence import (
     detect_agent, enumerate_processes,
 )
@@ -266,6 +267,19 @@ def _process_server(
         # session if the install reboots the VM and we recreate the
         # underlying winrm.Session / paramiko.SSHClient mid-flight.
         executor_box = [_make_executor(server, cred)]
+
+        # --- boot-stability gate: reject a snapshot with a pending reboot ---
+        # A snapshot that reboots itself shortly after boot drops connectivity
+        # mid-install and thrashes the whole Phase A through endless retries.
+        # Catch it once here with an actionable failure instead. (fail-fast,
+        # high-confidence signals only -- see core/reboot_state.py.)
+        try:
+            check_pending_reboot(
+                executor_box[0], server.os_family.value,
+                server.hostname, os_baseline.name,
+            )
+        except RuntimeError as e:
+            return _row_fail(session, row, str(e))
 
         # --- install each agent in order ---
         row.status = "installing"

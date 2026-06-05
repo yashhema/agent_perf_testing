@@ -1610,3 +1610,36 @@ Files changed:
   'live_action' added pre-emptively (not written to this table today) to avoid
   a second constraint migration later. No Python runtime-path change -> no
   orchestrator restart needed after the migration runs.
+
+2026-06-04 — core/reboot_state.py (NEW), core/test_batch_worker.py,
+             core/baseline_orchestrator.py, setup/check_pending_reboot.py (NEW)
+  New post-revert "pending reboot" / boot-stability check. Motivated by a real
+  failure on s4wl2tstapp0008: the target snapshot booted, WinRM bound, then the
+  OS rebooted itself ~15s later (pending Windows Update / pending rename), so
+  every download_agent/install attempt lost connectivity mid-call and Phase A
+  thrashed through retries forever ("connectivity lost mid-call ... Connection
+  refused" on every attempt). Now caught once with an actionable failure.
+  Design (user-confirmed): FAIL FAST on detection (raise, same contract as
+  _check_dirty_snapshot); HIGH-CONFIDENCE signals only block.
+  - NEW core/reboot_state.py: probe_pending_reboot(executor, os_family) ->
+    (blocking, info); check_pending_reboot(...) logs info + raises on blocking.
+    Windows (single-line PowerShell -> BLOCK=/INFO= lines): blocking =
+    WindowsUpdate RebootRequired, pending computer-rename (ComputerName vs
+    ActiveComputerName), pending domain-join; info-only = CBS RebootPending,
+    PendingFileRenameOperations (noisy, never fails). Linux: blocking =
+    /var/run/reboot-required, `needs-restarting -r`. A probe that can't run
+    (connection refused right after bind) is itself treated as blocking.
+  - test_batch_worker (grouped-test Phase A, the path that failed): call
+    check_pending_reboot right after revert+_make_executor, before the install
+    loop; RuntimeError -> _row_fail. New top import of reboot_state (module has
+    no orchestrator deps -> no circular import).
+  - baseline_orchestrator: new _check_pending_reboot method (mirrors
+    _check_dirty_snapshot, lazy import). Wired into sanity_check (new
+    "pending_reboot" check row, pass/fail) and BOTH emulator-target post-revert
+    pre-checks (right after _check_dirty_snapshot).
+  - NEW setup/check_pending_reboot.py: standalone read-only probe (no revert,
+    no DB writes) reusing create_executor + the shared probe; per-server
+    pass/fail report. Probes CURRENT live state -- to judge a snapshot, revert
+    first or use the dashboard Sanity Check (which reverts then runs this).
+  No DB/migration (pure runtime check). All 4 files byte-compile clean
+  (SyntaxWarning-as-error); reboot_state imports clean in isolation.

@@ -467,6 +467,18 @@ class BaselineOrchestrator:
             )
 
     # ------------------------------------------------------------------
+    # Helper: pending-reboot (boot-stability) check
+    # ------------------------------------------------------------------
+    def _check_pending_reboot(self, executor, server: ServerORM, snapshot_name: str) -> None:
+        """Reject a snapshot that reboots itself on boot. Raises if pending.
+
+        Fail-fast, high-confidence signals only -- see core/reboot_state.py."""
+        from orchestrator.core.reboot_state import check_pending_reboot
+        check_pending_reboot(
+            executor, server.os_family.value, server.hostname, snapshot_name,
+        )
+
+    # ------------------------------------------------------------------
     # Helper: dirty loadgen check
     # ------------------------------------------------------------------
     def _check_dirty_loadgen(self, executor, loadgen: ServerORM, test_run_id: int) -> List[str]:
@@ -831,6 +843,12 @@ class BaselineOrchestrator:
                 except RuntimeError as e:
                     all_passed = False
                     checks.append({"target": target_label, "check": "dirty_state", "status": "fail", "detail": str(e)})
+                try:
+                    self._check_pending_reboot(target_exec, server, test_snapshot.name)
+                    checks.append({"target": target_label, "check": "pending_reboot", "status": "pass", "detail": "Snapshot is boot-stable (no pending reboot after revert)"})
+                except RuntimeError as e:
+                    all_passed = False
+                    checks.append({"target": target_label, "check": "pending_reboot", "status": "fail", "detail": str(e)})
                 finally:
                     # Infrastructure checks (run regardless of dirty state)
                     checks.extend(self._check_infra_prerequisites(target_exec, target_label, server.os_family.value))
@@ -1575,6 +1593,7 @@ class BaselineOrchestrator:
                         target_exec.execute("rm -rf /data/emulator/output/* /data/emulator/stats/* 2>/dev/null; true")
 
                     self._check_dirty_snapshot(target_exec, thread_session.get(ServerORM, server_id), snap_name)
+                    self._check_pending_reboot(target_exec, thread_session.get(ServerORM, server_id), snap_name)
 
                     if emu_grp_id:
                         emu_packages = resolver.resolve(
@@ -2167,6 +2186,7 @@ class BaselineOrchestrator:
                         target_exec.execute("rm -rf /data/emulator/output/* /data/emulator/stats/* 2>/dev/null; true")
 
                     self._check_dirty_snapshot(target_exec, thread_session.get(ServerORM, server_id), snap_name)
+                    self._check_pending_reboot(target_exec, thread_session.get(ServerORM, server_id), snap_name)
 
                     if emu_grp_id:
                         emu_packages = resolver.resolve(
