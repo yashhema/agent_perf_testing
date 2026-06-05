@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS test_batch_agent_step_status (
     error_message   TEXT NULL,
     CONSTRAINT uq_tbass_row UNIQUE (batch_id, server_id, agent_set_id, agent_id, step, attempt),
     CONSTRAINT ck_tbass_step CHECK (
-        step IN ('download_agent','extract_agent','download_script','extract_script','install','status_check')
+        step IN ('download_agent','extract_agent','download_script','extract_script','install','status_check','singletime_setup','live_action')
     ),
     CONSTRAINT ck_tbass_status CHECK (
         status IN ('pending','running','succeeded','failed','skipped')
@@ -188,7 +188,7 @@ CREATE INDEX IF NOT EXISTS ix_tbass_lookup ON test_batch_agent_step_status(batch
 --     error_message   NVARCHAR(MAX) NULL,
 --     CONSTRAINT uq_tbass_row UNIQUE (batch_id, server_id, agent_set_id, agent_id, step, attempt),
 --     CONSTRAINT ck_tbass_step CHECK (
---         step IN ('download_agent','extract_agent','download_script','extract_script','install','status_check')
+--         step IN ('download_agent','extract_agent','download_script','extract_script','install','status_check','singletime_setup','live_action')
 --     ),
 --     CONSTRAINT ck_tbass_status CHECK (
 --         status IN ('pending','running','succeeded','failed','skipped')

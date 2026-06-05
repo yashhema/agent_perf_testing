@@ -1076,7 +1076,10 @@ class TestBatchAgentStepStatusORM(Base):
     server_id = Column(Integer, ForeignKey("servers.id"), nullable=False)
     agent_set_id = Column(Integer, ForeignKey("subgroup_definitions.id"), nullable=False)
     agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False)
-    # step: download_agent, extract_agent, download_script, extract_script, install, status_check
+    # step: download_agent, extract_agent, download_script, extract_script,
+    #       install, status_check, singletime_setup (live_action reserved).
+    #       Mirrored by DB CHECK constraint ck_tbass_step — keep in sync; see
+    #       migrations/add_singletime_step_to_tbass.sql.
     step = Column(String(32), nullable=False)
     attempt = Column(Integer, nullable=False, default=1)
     # status: pending, running, succeeded, failed, skipped

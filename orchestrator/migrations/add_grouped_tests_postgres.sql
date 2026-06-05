@@ -177,7 +177,9 @@ CREATE TABLE IF NOT EXISTS test_batch_agent_step_status (
             'download_script',
             'extract_script',
             'install',
-            'status_check'
+            'status_check',
+            'singletime_setup',
+            'live_action'
         )
     ),
     CONSTRAINT ck_tbass_status CHECK (

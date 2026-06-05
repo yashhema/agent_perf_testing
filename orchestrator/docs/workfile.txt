@@ -1587,3 +1587,26 @@ Files changed:
   core run_step_list); the rich line-mapping is validator-only presentation.
   [orchestrator/src/orchestrator/core/agent_installer_runner.py,
    setup/verify_agent_installer.py]
+
+2026-06-04 — migrations/add_singletime_step_to_tbass.sql (NEW),
+             migrations/add_grouped_tests_postgres.sql,
+             migrations/add_grouped_tests.sql,
+             src/orchestrator/models/orm.py
+  Fix CheckViolation on ck_tbass_step when a test reaches the SingleTime
+  Setup stage. Root cause: the ck_tbass_step CHECK constraint on
+  test_batch_agent_step_status hard-coded a 6-value allow-list (download_agent,
+  extract_agent, download_script, extract_script, install, status_check). The
+  SingleTime Setup feature (add_singletime_live_action.sql, 2026-06-01) made
+  test_batch_worker.py write a 7th step value 'singletime_setup' but never
+  widened the constraint -> every run crashed in the Phase A server worker:
+  "new row ... violates check constraint ck_tbass_step".
+  - NEW migration add_singletime_step_to_tbass.sql: DROP + re-ADD ck_tbass_step
+    with 'singletime_setup' and 'live_action' added (Postgres in a txn;
+    commented SQL Server variant). Run on prod Postgres to clear the crash.
+  - Source migrations add_grouped_tests_postgres.sql + add_grouped_tests.sql
+    (live + commented SQL Server block) updated so fresh installs match.
+  - orm.py: updated the step column comment to list singletime_setup and point
+    at the new migration as the constraint's source of truth.
+  'live_action' added pre-emptively (not written to this table today) to avoid
+  a second constraint migration later. No Python runtime-path change -> no
+  orchestrator restart needed after the migration runs.
