@@ -82,6 +82,87 @@ def wait_for_ssh(host: str, os_family: str = "linux", timeout_sec: int = 120, po
 # out on a healthy VM. Matches setup/verify_winrm.py's do_revert sleep.
 POST_POWER_GRACE_SEC = 30
 
+# Stability gate: a box that boots, answers, then reboots again (a pending
+# reboot baked into a snapshot, or a reboot requested by an install step) must
+# be waited OUT, not raced. Require the listener reachable continuously for
+# STABLE_WINDOW_SEC; keep waiting (absorbing reboots) up to STABILIZE_TIMEOUT_SEC
+# before declaring a suspected reboot loop. (Tuned 2026-06-05: 45s / 300s.)
+STABLE_WINDOW_SEC = 45
+STABILIZE_TIMEOUT_SEC = 300
+
+
+def _port_reachable(host: str, port: int, timeout_sec: int = 5) -> bool:
+    import socket
+    try:
+        socket.create_connection((host, port), timeout=timeout_sec).close()
+        return True
+    except (socket.timeout, ConnectionRefusedError, OSError):
+        return False
+
+
+def wait_for_stable_transport(
+    host: str,
+    os_family: str = "linux",
+    *,
+    stable_window_sec: int = STABLE_WINDOW_SEC,
+    overall_timeout_sec: int = STABILIZE_TIMEOUT_SEC,
+    poll_sec: int = 5,
+    grace_sec: int = POST_POWER_GRACE_SEC,
+) -> None:
+    """Wait until SSH/WinRM is reachable AND STAYS reachable for
+    `stable_window_sec` continuously. A drop after earlier success resets the
+    window, so this absorbs a box that boots, answers, then reboots (a pending
+    or step-requested reboot). Bounded by `overall_timeout_sec`.
+
+    Pass grace_sec=0 when chaining after a wait that already slept the listener
+    grace (e.g. post_revert_wait_for_ssh).
+
+    Raises TimeoutError if the box never holds a stable window in time
+    (suspected reboot loop / never finished booting)."""
+    port = 5985 if os_family == "windows" else 22
+    if grace_sec:
+        logger.info(
+            "wait_for_stable_transport: grace %ds before probing %s:%d",
+            grace_sec, host, port,
+        )
+        time.sleep(grace_sec)
+    logger.info(
+        "wait_for_stable_transport: require %s:%d reachable continuously for "
+        "%ds (overall timeout %ds)",
+        host, port, stable_window_sec, overall_timeout_sec,
+    )
+    deadline = time.time() + overall_timeout_sec
+    stable_since = None
+    while time.time() < deadline:
+        now = time.time()
+        if _port_reachable(host, port):
+            if stable_since is None:
+                stable_since = now
+                logger.info(
+                    "wait_for_stable_transport: %s:%d up — starting %ds "
+                    "stability window", host, port, stable_window_sec,
+                )
+            elif now - stable_since >= stable_window_sec:
+                logger.info(
+                    "wait_for_stable_transport: %s:%d stable for %ds — "
+                    "proceeding", host, port, stable_window_sec,
+                )
+                return
+        else:
+            if stable_since is not None:
+                logger.warning(
+                    "wait_for_stable_transport: %s:%d dropped after %.0fs — box "
+                    "bounced (reboot?), resetting stability window",
+                    host, port, now - stable_since,
+                )
+            stable_since = None
+        time.sleep(poll_sec)
+    raise TimeoutError(
+        f"{host}:{port} never held a {stable_window_sec}s stable window within "
+        f"{overall_timeout_sec}s after revert — suspected reboot loop or the "
+        f"box never finished booting."
+    )
+
 
 def post_revert_wait_for_ssh(
     provider,

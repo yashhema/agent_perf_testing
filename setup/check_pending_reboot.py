@@ -87,15 +87,18 @@ def probe_server(server: ServerORM, credentials: CredentialsStore) -> None:
         username=cred.username, password=cred.password,
     )
     try:
-        blocking, info = probe_pending_reboot(executor, os_family)
-    except RuntimeError as e:
-        _check("probe", "fail", str(e))
-        return
+        reachable, blocking, info = probe_pending_reboot(executor, os_family)
     finally:
         try:
             executor.close()
         except Exception:
             pass
+
+    if not reachable:
+        _check("probe could not run -- target unreachable right now", "warn",
+               "Box may be mid-reboot or down. Re-run once it's up; in a real "
+               "run the orchestrator waits for stable transport before probing.")
+        return
 
     if info:
         _check(f"non-blocking signals (logged, do NOT fail a run): "

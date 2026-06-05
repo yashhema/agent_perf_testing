@@ -19,6 +19,13 @@ Design (confirmed 2026-06-04):
   Noisy signals (CBS RebootPending, PendingFileRenameOperations on Windows)
   are LOGGED for diagnostics but never block -- PendingFileRenameOperations in
   particular is extremely common and would cause false failures.
+- A probe that CANNOT RUN (the box is briefly unreachable right after a
+  revert/reboot) is NOT a failure -- it returns reachable=False and the caller
+  proceeds. Transient reboots are absorbed upstream by
+  baseline_execution.wait_for_stable_transport + the install reboot handler;
+  only a *persistent* signal on a reachable box blocks. (Revised 2026-06-05 --
+  the earlier "treat unprobeable as blocking" was too aggressive and hard-failed
+  healthy boxes doing one settle/step reboot.)
 
 Pure runtime check -- no DB, no migration. Shared by test_batch_worker (grouped
 test Phase A), BaselineOrchestrator (sanity-check + emulator-target prep), and
@@ -60,20 +67,24 @@ _LINUX_PROBE = (
 )
 
 
-def probe_pending_reboot(executor, os_family: str) -> Tuple[list, list]:
-    """Run the probe on the target. Returns (blocking_signals, info_signals).
+def probe_pending_reboot(executor, os_family: str) -> Tuple[bool, list, list]:
+    """Run the probe on the target. Returns (reachable, blocking, info).
 
-    Raises RuntimeError if the probe command itself cannot run -- a box that
-    refuses the connection moments after binding is itself evidence of an
-    in-progress reboot, so we surface it rather than silently passing.
+    reachable=False means the probe command could NOT run (the box was briefly
+    unreachable, e.g. mid settle/step reboot right after a revert). Callers
+    treat that as 'unknown -> proceed', NOT a failure -- transient reboots are
+    absorbed by wait_for_stable_transport + the install reboot handler. Only a
+    positive `blocking` signal on a reachable box is a genuine persistent
+    pending reboot.
     """
     cmd = _WIN_PROBE if str(os_family).lower() == "windows" else _LINUX_PROBE
     try:
         result = executor.execute(cmd)
-    except Exception as e:  # connection dropped right after bind == unstable box
-        raise RuntimeError(
-            f"could not probe pending-reboot state (target may be mid-reboot): {e}"
-        ) from e
+    except Exception as e:  # briefly unreachable -- not a verdict, just unknown
+        logger.warning(
+            "pending-reboot probe could not run (target briefly unreachable): %s", e,
+        )
+        return False, [], []
 
     blocking: list = []
     info: list = []
@@ -83,14 +94,22 @@ def probe_pending_reboot(executor, os_family: str) -> Tuple[list, list]:
             blocking = [s for s in line[len("BLOCK="):].split(",") if s]
         elif line.startswith("INFO="):
             info = [s for s in line[len("INFO="):].split(",") if s]
-    return blocking, info
+    return True, blocking, info
 
 
 def check_pending_reboot(executor, os_family: str, hostname: str,
                          snapshot_name: str) -> None:
-    """Fail-fast pending-reboot gate. Logs info-level signals; raises
-    RuntimeError on any high-confidence (blocking) signal."""
-    blocking, info = probe_pending_reboot(executor, os_family)
+    """Pending-reboot gate. Proceeds if the box is briefly unprobeable or only
+    has noisy signals; raises RuntimeError ONLY on a high-confidence
+    (persistent) pending-reboot signal on a reachable box."""
+    reachable, blocking, info = probe_pending_reboot(executor, os_family)
+    if not reachable:
+        logger.warning(
+            "Pending-reboot check %s: probe could not run after revert to '%s' "
+            "-- proceeding (transient reboots are absorbed by the stability "
+            "wait + install reboot handling).", hostname, snapshot_name,
+        )
+        return
     if info:
         logger.info(
             "Pending-reboot check %s: non-blocking signals present (%s) "

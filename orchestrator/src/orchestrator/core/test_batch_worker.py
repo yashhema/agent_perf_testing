@@ -48,6 +48,7 @@ from orchestrator.models.orm import (
     TestBatchORM,
     TestBatchServerSnapshotStatusORM,
 )
+from orchestrator.core.baseline_execution import wait_for_stable_transport
 from orchestrator.core.reboot_state import check_pending_reboot
 from orchestrator.services.agent_presence import (
     detect_agent, enumerate_processes,
@@ -263,16 +264,26 @@ def _process_server(
 
         session.refresh(server)  # picks up Vultr IP change if any
         cred = creds.get_server_credential(server.id, server.os_family.value)
+
+        # --- boot-stability gate -------------------------------------------
+        # After a revert the box often does ONE reboot (a pending reboot baked
+        # into the snapshot, or one requested by an install step). Wait for the
+        # transport to come up AND STAY up before we touch it, so we don't race
+        # a settling box and thrash the install through retries. Only then probe
+        # for a *persistent* pending reboot (a genuinely dirty snapshot that
+        # never settles); a box that is briefly unprobeable is NOT failed.
+        try:
+            wait_for_stable_transport(server.ip_address, server.os_family.value)
+        except TimeoutError as e:
+            return _row_fail(
+                session, row, f"target never stabilized after revert: {e}",
+            )
+
         # executor_box is mutable so step closures see the post-recovery
         # session if the install reboots the VM and we recreate the
         # underlying winrm.Session / paramiko.SSHClient mid-flight.
         executor_box = [_make_executor(server, cred)]
 
-        # --- boot-stability gate: reject a snapshot with a pending reboot ---
-        # A snapshot that reboots itself shortly after boot drops connectivity
-        # mid-install and thrashes the whole Phase A through endless retries.
-        # Catch it once here with an actionable failure instead. (fail-fast,
-        # high-confidence signals only -- see core/reboot_state.py.)
         try:
             check_pending_reboot(
                 executor_box[0], server.os_family.value,
@@ -502,6 +513,14 @@ def _install_agent_once(
         except Exception:
             pass
         _wait_for_transport_back(provider, server, timeout_sec=wait_sec)
+        # First-contact isn't enough: a box mid multi-reboot can answer once
+        # then go down again, which makes the NEXT command fail and forces a
+        # full install-list retry (re-firing this reboot command -> the loop we
+        # saw). Require the transport to STAY up before handing back a fresh
+        # executor. grace_sec=0: _wait_for_transport_back already slept the grace.
+        wait_for_stable_transport(
+            server.ip_address, server.os_family.value, grace_sec=0,
+        )
         executor_box[0] = _make_executor(server, cred)
         return executor_box[0]
 

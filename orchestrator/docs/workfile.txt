@@ -1643,3 +1643,41 @@ Files changed:
     first or use the dashboard Sanity Check (which reverts then runs this).
   No DB/migration (pure runtime check). All 4 files byte-compile clean
   (SyntaxWarning-as-error); reboot_state imports clean in isolation.
+
+2026-06-05 — core/baseline_execution.py, core/reboot_state.py,
+             core/test_batch_worker.py, setup/check_pending_reboot.py
+  Harden the post-revert/post-reboot flow so a box that does ONE reboot (a
+  pending reboot baked into a snapshot, OR a reboot requested by an install
+  step e.g. install command[2] expected_reboots=1) is WAITED OUT instead of
+  raced. Fixes two real defects surfaced on s4wl2tstapp0008:
+   (1) the grouped-test revert path proceeded on first-contact (only
+       wait_for_vm_ready power-ready, then connected immediately) -> raced the
+       settle reboot -> download_agent lost connectivity -> thrash;
+   (2) the prior pending-reboot check hard-failed on the first transient blip
+       ("could not probe pending reboot state"), killing healthy boxes.
+  User-approved design (AskUserQuestion 2026-06-05): wait for STABLE transport
+  (45s continuous reachability) up to 5 min, then fail as suspected reboot loop;
+  pending-reboot probe becomes tolerant (warn+proceed on unprobeable, fail only
+  on a persistent registry signal).
+  - baseline_execution.py: NEW wait_for_stable_transport(host, os_family, *,
+    stable_window_sec=45, overall_timeout_sec=300, poll_sec=5, grace_sec=30) +
+    _port_reachable helper + consts STABLE_WINDOW_SEC/STABILIZE_TIMEOUT_SEC.
+    Requires the SSH/WinRM port reachable CONTINUOUSLY for the window; a drop
+    after earlier success resets the window (absorbs a bounce); TimeoutError on
+    overall exhaustion. Additive — wait_for_ssh/post_revert_wait_for_ssh and all
+    existing (incl. live-compare) callers untouched.
+  - reboot_state.py: probe_pending_reboot now returns (reachable, blocking,
+    info) — on execute() failure returns reachable=False (NOT raise). Was the
+    too-aggressive "treat unprobeable as blocking". check_pending_reboot
+    warn+proceeds when unreachable; raises ONLY on a persistent blocking signal.
+  - test_batch_worker.py: (a) call wait_for_stable_transport after revert+refresh
+    BEFORE creating the executor / install loop (TimeoutError -> _row_fail
+    "target never stabilized after revert"); (b) _reboot_handler now chains
+    wait_for_stable_transport(grace_sec=0) after _wait_for_transport_back so a
+    declared install reboot returns only once the box STAYS up -> kills the
+    command[2] re-fire loop. New top-level import of wait_for_stable_transport
+    (baseline_execution is a leaf module — import verified, no cycle).
+  - setup/check_pending_reboot.py: updated for the 3-tuple; prints a WARN
+    "probe could not run -- target unreachable" instead of failing.
+  All 5 files byte-compile clean (SyntaxWarning-as-error); test_batch_worker +
+  baseline_execution import clean. No DB/migration. Live-compare paths untouched.
