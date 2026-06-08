@@ -1724,6 +1724,11 @@ class BaselineOrchestrator:
                         out_folders = [app_config.windows.emulator_output_dir]
                     else:
                         out_folders = ["/data/emulator/output"]
+                    logger.info(
+                        "Emulator set_config (calibration) host=%s: output_folders=%s "
+                        "(source=%s)", server_hostname, out_folders,
+                        "target.output_folders" if output_folders else "default",
+                    )
                     em_client.set_config(
                         output_folders=out_folders,
                         partner={"fqdn": partner_fqdn, "port": emulator_port},
@@ -2310,6 +2315,11 @@ class BaselineOrchestrator:
                 out_folders = [app_config.windows.emulator_output_dir]
             else:
                 out_folders = ["/data/emulator/output"]
+            logger.info(
+                "Emulator set_config (execution) host=%s: output_folders=%s "
+                "(source=%s)", server.hostname, out_folders,
+                "target.output_folders" if target_orm.output_folders else "default",
+            )
             em_client.set_config(
                 output_folders=out_folders,
                 partner={"fqdn": partner_fqdn, "port": emulator_port},
