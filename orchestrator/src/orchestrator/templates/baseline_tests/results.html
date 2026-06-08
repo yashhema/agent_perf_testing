@@ -7,10 +7,9 @@
   <a href="/baseline-tests/{{ run_id }}/dashboard" class="btn btn-sm btn-outline-secondary">
     <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
   </a>
-  <a href="/api/baseline-tests/{{ run_id }}/export.xlsx"
-     class="btn btn-sm btn-success ms-auto" download>
+  <button id="xlsx-download-btn" type="button" class="btn btn-sm btn-success ms-auto">
     <i class="bi bi-file-earmark-excel me-1"></i>Download Results (.xlsx)
-  </a>
+  </button>
 </div>
 
 <!-- Verdict Banner -->
@@ -219,10 +218,9 @@
       <button id="dc-email-btn" class="btn btn-sm btn-outline-primary" disabled>
         <i class="bi bi-envelope me-1"></i>Email Excel
       </button>
-      <a id="dc-download-btn" class="btn btn-sm btn-outline-success"
-         href="/api/baseline-tests/{{ run_id }}/default-charts/export.xlsx" download>
+      <button id="dc-download-btn" type="button" class="btn btn-sm btn-outline-success">
         <i class="bi bi-file-earmark-excel me-1"></i>Download Excel
-      </a>
+      </button>
     </div>
   </div>
   <div class="card-body">
@@ -903,6 +901,48 @@ document.addEventListener('DOMContentLoaded', () => {
     new bootstrap.Modal(document.getElementById('dc-email-modal')).show();
   });
   document.getElementById('dc-email-send').addEventListener('click', sendDefaultChartsEmail);
+});
+
+// Authenticated file download. The .xlsx export endpoints are auth-protected
+// (Depends(get_current_user)); a plain <a href>/window.open navigation does NOT
+// send the Bearer token, so it 401s ("needs authorization"). Fetch the file as
+// a blob WITH the token, then trigger a client-side save.
+async function downloadAuthed(url, filename) {
+  try {
+    const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + API.token } });
+    if (resp.status === 401) {
+      localStorage.removeItem('auth_token');
+      window.location.href = '/login';
+      return;
+    }
+    if (!resp.ok) {
+      let detail = resp.statusText;
+      try { const j = await resp.json(); detail = j.detail || detail; } catch (e) {}
+      alert('Download failed (' + resp.status + '): ' + detail);
+      return;
+    }
+    const blob = await resp.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } catch (e) {
+    alert('Download error: ' + e);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const resultsBtn = document.getElementById('xlsx-download-btn');
+  if (resultsBtn) resultsBtn.addEventListener('click', () =>
+    downloadAuthed('/api/baseline-tests/' + RUN_ID + '/export.xlsx',
+                   'baseline-' + RUN_ID + '-results.xlsx'));
+  const dcBtn = document.getElementById('dc-download-btn');
+  if (dcBtn) dcBtn.addEventListener('click', () =>
+    downloadAuthed('/api/baseline-tests/' + RUN_ID + '/default-charts/export.xlsx',
+                   'default-charts-' + RUN_ID + '.xlsx'));
 });
 
 async function loadDefaultChartsManifest() {

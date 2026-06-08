@@ -1681,3 +1681,32 @@ Files changed:
     "probe could not run -- target unreachable" instead of failing.
   All 5 files byte-compile clean (SyntaxWarning-as-error); test_batch_worker +
   baseline_execution import clean. No DB/migration. Live-compare paths untouched.
+
+2026-06-08 — setup/diagnose_no_files.py (NEW),
+             templates/baseline_tests/results.html
+  (1) NEW read-only diagnostic setup/diagnose_no_files.py: traces the full
+  "why are no files created in the monitored/output dirs" chain for a (grouped)
+  baseline run. Defaults --run-id 31 (cte_windows_test, batch 7) / --os-baseline-id 17.
+  Checks, in order, and prints a classified verdict:
+    §1 context (run/batch/OS-baseline states; flags the Phase C "completed vs
+       running" desync if present),
+    §2 did Phase C run (baseline_execution_results rows + JTL req/err counts),
+    §3 load profiles (duration; notes 'steady' mix),
+    §4 targets: BaselineTestRunTargetORM.output_folders (empty => emulator POST
+       /file 400 => no files), server.output_folders fallback, tested agent's
+       OS-matched monitored_directories, and mismatch between the two,
+    §5 on-disk: *ops_sequence*.csv (counts op_type=file + output_folder_idx
+       distribution) and *.jtl (counts 'file' samplers + all-failed detection).
+  Key teaching point baked into the output: CTE/encryption never CREATES files;
+  the emulator does, under JMeter file ops landing in output_folders. PATH note:
+  stats/jtl paths are relative to results_dir → run from orchestrator/ or pass
+  --results-dir. Read-only; no DB writes / no target contact.
+  (2) FIX Excel "needs authorization": the two .xlsx export buttons in
+  results.html were plain <a href ... download> — a browser navigation that does
+  NOT send the Authorization: Bearer token app.js adds to fetch, so the
+  auth-protected (Depends(get_current_user)) export endpoints 401'd. Replaced
+  both anchors with <button>s wired to a new downloadAuthed(url, filename)
+  helper that fetches the file as a blob WITH the Bearer token (API.token), then
+  triggers a client-side save; 401 -> redirect to /login like API.request.
+  Applies to BOTH /export.xlsx and /default-charts/export.xlsx. Frontend-only;
+  no backend/DB change. Script byte-compiles clean; ORM names resolve.
