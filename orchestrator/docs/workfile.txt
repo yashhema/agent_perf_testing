@@ -1739,3 +1739,13 @@ Files changed:
   (DB-live/not-on-hyp) and UNSYNCED (on-hyp/not-in-DB). Defaults
   --server-name s4wl2tstapp0008. Both files byte-compile clean; ORM cols +
   HypervisorSnapshot verified. No DB writes.
+
+2026-06-08 — setup/diagnose_no_files.py (enhance)
+  Run 31 diagnosis showed the run was HEALTHY (Phase C ran, 18k-44k req/cycle,
+  0 errors, output_folders correctly = the two CTE dirs) but §5 couldn't find
+  JTL/ops-CSV under results/<run_id>, so the file-op question stayed open.
+  Enhancement: §2 now prints each execution row's jtl_path + stats_path (from
+  baseline_execution_results); §5 follows those DB paths (tries results_root,
+  parent, cwd, absolute) before falling back to rglob, and if nothing is found
+  locally, points at the loadgen JTL (/opt/jmeter/runs/baseline_<id>/results_*.jtl,
+  grep ',file,') and the stats_path. Closes the "results/31 not found" dead-end.

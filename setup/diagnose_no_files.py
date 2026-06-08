@@ -167,6 +167,7 @@ def analyze_execution(session, run_id):
                f"status={r.status} reqs={r.jtl_total_requests} "
                f"errors={r.jtl_total_errors} success%={r.jtl_success_rate_pct}",
                "info")
+        _check(f"    jtl_path={r.jtl_path}  stats_path={r.stats_path}", "info")
         if r.jtl_total_requests in (0, None):
             FINDINGS.append(f"execution row (srv={r.server_id} lp={r.load_profile_id} "
                             f"cyc={r.cycle}) recorded 0 JMeter requests")
@@ -252,32 +253,56 @@ def analyze_targets(session, run_id):
 # ---------------------------------------------------------------------------
 # Section 5: on-disk workload + results evidence
 # ---------------------------------------------------------------------------
-def analyze_workload_files(results_root: Path, run_id):
+def _resolve_path(results_root: Path, raw: Optional[str]) -> Optional[Path]:
+    """Resolve a DB-stored jtl/stats path, trying the common bases."""
+    if not raw:
+        return None
+    raw = str(raw)
+    for cand in (Path(raw), results_root / raw, results_root.parent / raw,
+                 Path.cwd() / raw):
+        if cand.exists():
+            return cand
+    return None
+
+
+def analyze_workload_files(results_root: Path, run_id, exec_rows=None):
     _section(f"5. On-disk workload + results  (results_dir={results_root})")
+    found_any_jtl = False
+
+    # --- Preferred: follow the DB-stored jtl_path from each execution row ---
+    seen_jtl = set()
+    for r in (exec_rows or []):
+        jp = _resolve_path(results_root, getattr(r, "jtl_path", None))
+        if jp and jp not in seen_jtl:
+            seen_jtl.add(jp)
+            found_any_jtl = True
+            _analyze_jtl(jp)
+        elif getattr(r, "jtl_path", None):
+            _check(f"jtl_path {r.jtl_path!r} (from DB) not found on this host",
+                   "warn", "It may live on the loadgen (/opt/jmeter/runs/"
+                   f"baseline_{run_id}/) or under a different results_dir.")
+
+    # --- Fallback: scan the run dir for artifacts ---
     run_dir = results_root / str(run_id)
-    if not run_dir.exists():
-        _check(f"results dir {run_dir} does not exist", "warn",
-               "Either the run hasn't produced local artifacts, or you're not "
-               "running from the orchestrator dir (stats/jtl paths are relative "
-               "to results_dir). Re-run with the correct --results-dir.")
-        return
+    if run_dir.exists():
+        for ops in sorted(run_dir.rglob("*ops_sequence*.csv")):
+            _analyze_ops_csv(ops)
+        for jtl in sorted(run_dir.rglob("*.jtl")):
+            if jtl not in seen_jtl:
+                found_any_jtl = True
+                _analyze_jtl(jtl)
 
-    # --- ops-sequence CSV(s): the actual workload mix ---
-    ops_csvs = sorted(run_dir.rglob("*ops_sequence*.csv"))
-    if not ops_csvs:
-        _check("no *ops_sequence*.csv found under the run dir", "warn",
-               "Cannot confirm whether the workload included file operations "
-               "from disk; rely on the JTL check below.")
-    for ops in ops_csvs:
-        _analyze_ops_csv(ops)
-
-    # --- JTL(s): did file samplers actually run, and pass? ---
-    jtls = sorted(run_dir.rglob("*.jtl"))
-    if not jtls:
-        _check("no *.jtl results files found under the run dir", "warn",
-               "No JMeter result files → the load phase likely didn't run here.")
-    for jtl in jtls:
-        _analyze_jtl(jtl)
+    if not found_any_jtl:
+        _check("no JTL results located on this host", "warn",
+               "Could not confirm file-op execution from disk. Check the JTL on "
+               f"the loadgen: /opt/jmeter/runs/baseline_{run_id}/results_*.jtl "
+               "(grep ',file,' to count file samplers), or the emulator stats at "
+               "the stats_path printed in §2. If file samplers ran with success, "
+               "the files WERE written — then check the on-target path / CTE "
+               "encryption-in-place / post-run revert wiping them.")
+        FINDINGS.append("could not locate JTL/ops-CSV on this host to confirm "
+                        "whether the workload included file operations (check the "
+                        "loadgen JTL or the DB stats_path)")
 
 
 def _analyze_ops_csv(path: Path) -> None:
@@ -412,10 +437,10 @@ def main() -> int:
         run, _osb = analyze_context(session, args.run_id, args.os_baseline_id)
         if run is None:
             return 1
-        analyze_execution(session, args.run_id)
+        exec_rows = analyze_execution(session, args.run_id)
         analyze_load_profiles(session, args.run_id)
         analyze_targets(session, args.run_id)
-        analyze_workload_files(results_root, args.run_id)
+        analyze_workload_files(results_root, args.run_id, exec_rows)
         verdict()
     print("\nDone.")
     return 0
