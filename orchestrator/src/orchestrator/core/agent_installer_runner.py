@@ -656,6 +656,31 @@ RESERVED_ORCH_KEYS = ("target_host", "winrmuser", "winrmpassword",
 # (mirrors the AGENT_PARAMS_JSON convention). Also reserved as a datakey.
 MONITORED_DIRS_ENV = "MONITORED_DIRS_JSON"
 
+# Injected into BOTH target and orchestrator steps as the env var
+# `file_archive_url` — the URL a SingleTime/Live Action script can curl to fetch
+# the emulator source-file bundle (the normal/confidential text files the file
+# workload uses), served by the orchestrator at FILE_BUNDLE_PATH. Reserved as a
+# datakey so a user param can't shadow it.
+FILE_ARCHIVE_URL_ENV = "file_archive_url"
+FILE_BUNDLE_PATH = "/api/file-bundle.zip"
+
+
+def _local_orchestrator_url() -> str:
+    """Best-effort URL of THIS orchestrator (for callers without one)."""
+    import socket
+    host = socket.gethostname()
+    try:
+        ip = socket.gethostbyname(host)
+    except socket.gaierror:
+        ip = "127.0.0.1"
+    return f"http://{ip}:8000"
+
+
+def make_file_archive_url(orchestrator_url: Optional[str] = None) -> str:
+    """Build file_archive_url from an orchestrator base URL (or the local one)."""
+    base = (orchestrator_url or _local_orchestrator_url()).rstrip("/")
+    return base + FILE_BUNDLE_PATH
+
 
 def _orchestrator_credential_env(
     os_family: str,
@@ -698,6 +723,7 @@ def run_step_list(
     target_credential: Optional[Tuple[str, str]] = None,
     target_host: Optional[str] = None,
     monitored_directories: Optional[List[str]] = None,
+    file_archive_url: Optional[str] = None,
 ) -> StepListResult:
     """Execute a SingleTime Setup / Live Action step list.
 
@@ -726,6 +752,8 @@ def run_step_list(
     env = dict(env or {})
     if monitored_directories:
         env[MONITORED_DIRS_ENV] = json.dumps(list(monitored_directories))
+    if file_archive_url:
+        env[FILE_ARCHIVE_URL_ENV] = file_archive_url
     param_types = param_types or {}
     redact_values = redact_values or []
     if log_dir is not None:
@@ -932,6 +960,7 @@ def run_live_action(
     target_credential: Optional[Tuple[str, str]] = None,
     target_host: Optional[str] = None,
     monitored_directories: Optional[List[str]] = None,
+    file_archive_url: Optional[str] = None,
 ) -> List[StepListResult]:
     """Run a Live Action config: repeat its step list `number_of_cycles`
     times with `wait_time_sec` between cycles.
@@ -957,7 +986,8 @@ def run_live_action(
                           param_types=param_types, redact_values=redact_values,
                           log_dir=cycle_log, timeout_sec=timeout_sec,
                           target_credential=target_credential, target_host=target_host,
-                          monitored_directories=monitored_directories)
+                          monitored_directories=monitored_directories,
+                          file_archive_url=file_archive_url)
         results.append(r)
         if not r.success and any(
             (not e.success and e.on_failure == "abort") for e in r.executions

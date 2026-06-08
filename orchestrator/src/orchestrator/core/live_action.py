@@ -25,7 +25,9 @@ from typing import Any, Dict, List, Optional
 from orchestrator.config.agent_parameters import (
     AgentParameterStore, build_injection, default_store_path,
 )
-from orchestrator.core.agent_installer_runner import run_live_action
+from orchestrator.core.agent_installer_runner import (
+    run_live_action, make_file_archive_url,
+)
 from orchestrator.infra.remote_executor import create_executor
 from orchestrator.services.agent_set_config import derive_directories_for_agent
 from orchestrator.models.orm import (
@@ -152,6 +154,7 @@ def _run_worker(server, os_fam: str, cred, orchestrator_url: Optional[str],
             target_credential=(cred.username, cred.password),
             target_host=server.ip_address,
             monitored_directories=monitored_directories,
+            file_archive_url=make_file_archive_url(orchestrator_url),
         )
         holder["cycles"] = len(results)
         holder["ok"] = all(r.success for r in results)

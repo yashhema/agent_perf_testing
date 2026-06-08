@@ -836,7 +836,7 @@ def main():
     from orchestrator.config.settings import load_config
     from orchestrator.core.agent_installer_runner import (
         run_command_list, run_single, run_step_list, run_live_action,
-        validate_post_run_step, DEFAULT_TIMEOUT_SEC,
+        validate_post_run_step, make_file_archive_url, DEFAULT_TIMEOUT_SEC,
     )
     from orchestrator.infra.remote_executor import create_executor
     from orchestrator.models.database import SessionLocal, init_db
@@ -1181,6 +1181,7 @@ def main():
                     target_credential=(cred.username, cred.password),
                     target_host=server.ip_address,
                     monitored_directories=monitored_dirs,
+                    file_archive_url=make_file_archive_url(),
                 ),
             )
         else:
@@ -1198,6 +1199,7 @@ def main():
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
                 monitored_directories=monitored_dirs,
+                file_archive_url=make_file_archive_url(),
             )
             la_failed = False
             for ci, r in enumerate(la_results, 1):
@@ -1233,6 +1235,7 @@ def main():
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
                 monitored_directories=monitored_dirs,
+                file_archive_url=make_file_archive_url(),
             )
             _render_step_executions(pr_res.executions, "post_run_step")
             if not pr_res.success:

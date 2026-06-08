@@ -1760,3 +1760,31 @@ Files changed:
   PER-TEMPLATE ops-sequence CSV decides whether file ops actually run. So a
   server-normal scenario => no file ops => monitored/output dirs always empty,
   independent of output_folders/CTE. Script now flags this as a [FAIL] finding.
+
+2026-06-08 — api/file_bundle.py (NEW), app.py, core/agent_installer_runner.py,
+             config/agent_parameters.py, core/test_batch_worker.py,
+             core/live_action.py, setup/verify_agent_installer.py
+  Feature: download the emulator source-file bundle ("our file bundle" — the
+  normal/confidential text files file ops read from) via a URL, and auto-inject
+  that URL into SingleTime/Live Action operator scripts as `file_archive_url`.
+  User-approved shape: (1a) orchestrator-served zip, (2a) auto-injected env var.
+  - NEW api/file_bundle.py: GET /api/file-bundle.zip — UNAUTHENTICATED (targets/
+    operator scripts curl it like an agent package; content is synthetic test
+    text). Zips the bundle dir, resolved first-with-files among $FILE_BUNDLE_DIR
+    → emulator_java/target/emulator-java-linux/data → emulator/data →
+    packages/test-files (preserves normal/ + confidential/ structure). 404 if
+    none found. Registered in app.py (file_bundle_router).
+  - agent_installer_runner: new FILE_ARCHIVE_URL_ENV="file_archive_url" +
+    FILE_BUNDLE_PATH + make_file_archive_url(orchestrator_url=None) (builds
+    {base}/api/file-bundle.zip; computes local orchestrator URL if none).
+    run_step_list + run_live_action gained file_archive_url= param; injected on
+    the BASE env (BOTH target and orchestrator steps, like MONITORED_DIRS_JSON).
+  - agent_parameters.RESERVED_DATAKEYS += "file_archive_url" (can't be shadowed).
+  - Wired at all step call sites: test_batch_worker SingleTime
+    (make_file_archive_url()), live_action.py worker
+    (make_file_archive_url(orchestrator_url)), verify_agent_installer legs
+    (singletime + live_action + post_run_step).
+  All 7 files byte-compile clean; endpoint + helper + reserved key smoke-tested.
+  No DB/migration. PROD NOTE: if emulator_java/target isn't deployed there, set
+  FILE_BUNDLE_DIR (or ensure the bundle is at one of the candidate paths);
+  orchestrator restart required to register the new route + injection.

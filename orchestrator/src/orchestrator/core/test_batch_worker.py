@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 from orchestrator.core.agent_installer_runner import (
-    run_command_list, run_single, run_step_list,
+    run_command_list, run_single, run_step_list, make_file_archive_url,
 )
 from orchestrator.core.baseline_orchestrator import BaselineOrchestrator
 from orchestrator.infra.hypervisor import create_hypervisor_provider
@@ -575,6 +575,7 @@ def _install_agent_once(
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
                 monitored_directories=st_dirs,
+                file_archive_url=make_file_archive_url(),
             ),
         )
         if not r.success:

@@ -31,9 +31,12 @@ DATATYPES = ("string", "int", "float", "bool")
 #     target server's credentials (core/agent_installer_runner.RESERVED_ORCH_KEYS).
 #   - MONITORED_DIRS_JSON: the agent's watched directories, injected into BOTH
 #     target and orchestrator steps (core/agent_installer_runner.MONITORED_DIRS_ENV).
+#   - file_archive_url: URL of the emulator source-file bundle, injected into BOTH
+#     target and orchestrator steps (core/agent_installer_runner.FILE_ARCHIVE_URL_ENV).
 RESERVED_DATAKEYS = frozenset({
     "target_host", "winrmuser", "winrmpassword", "linuxuser", "linuxpassword",
     "MONITORED_DIRS_JSON",
+    "file_archive_url",
 })
 
 
