@@ -1710,3 +1710,32 @@ Files changed:
   triggers a client-side save; 401 -> redirect to /login like API.request.
   Applies to BOTH /export.xlsx and /default-charts/export.xlsx. Frontend-only;
   no backend/DB change. Script byte-compiles clean; ORM names resolve.
+
+2026-06-08 — setup/verify_agent_installer.py, setup/diagnose_snapshot_tree.py (NEW)
+  (1) PRIMARY FIX — verify_agent_installer.resolve_os_snapshot hardened. It used
+  to demand EXACTLY ONE root snapshot (parent_id IS NULL) and hard-fail otherwise
+  ("has N root snapshots; expected exactly 1"). That's stricter than the real run
+  path (_resolve_os_baseline fetches the OS baseline BY ID via
+  BaselineTestRunTargetORM.test_snapshot_id and tolerates extra roots), and it
+  also counted archived roots. The UI 'clean snapshot' precheck
+  (test_batch_precheck Rule 4) only removes NON-root snapshots, so extra ROOTS
+  accumulate and broke the verifier on s4wl2tstapp0008 (11 roots). New resolution
+  order: (1) server.root_snapshot_id (canonical OS-baseline pointer, set by
+  Prepare & Snapshot) when valid + not archived; (2) live roots EXCLUDING
+  archived — exactly one -> use; (3) if several, pick the one whose name starts
+  'root-' (OS baselines are 'root-{host}-{os}-{date}'; test snaps are
+  'batch{N}-...'); (4) else fail listing candidates + point at
+  diagnose_snapshot_tree.py. Now the verifier runs without manual cleanup, like
+  the orchestrator.
+  (2) FOLLOW-UP TOOL — setup/diagnose_snapshot_tree.py (read-only): the clean
+  picture of a server's snapshot tree. DB side: every snapshot (id/name/parent/
+  archived/provider id/created), reconstructed tree, each ROOT classified
+  OS-baseline vs leftover/orphan, and what REFERENCES each snapshot
+  (server.root/clean_snapshot_id, BaselineTestRunTargetORM test/compare/prev,
+  TestBatchServerSnapshotStatusORM.snapshot_id) so you know what deleting breaks.
+  --hypervisor cross-checks the live provider tree (provider.list_snapshots): the
+  key signal is a DB row that is ROOT but whose hypervisor snapshot HAS a parent
+  => sync_tree orphaned it (root cause of the accumulation); also flags STALE
+  (DB-live/not-on-hyp) and UNSYNCED (on-hyp/not-in-DB). Defaults
+  --server-name s4wl2tstapp0008. Both files byte-compile clean; ORM cols +
+  HypervisorSnapshot verified. No DB writes.

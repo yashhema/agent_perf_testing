@@ -380,32 +380,74 @@ def resolve_installer(session, agent, server):
 
 
 def resolve_os_snapshot(session, server):
-    """Return the single OS baseline snapshot for the server (parent_id
-    is NULL). Fails if 0 or >1 exist."""
+    """Return the OS baseline (root) snapshot for the server.
+
+    Robust resolution that matches how the orchestrator run path identifies the
+    OS baseline, so the verifier no longer chokes on leftover/orphaned root
+    snapshots a real run tolerates (see GROUPED_TEST: the UI 'clean snapshot'
+    precheck only removes NON-root snapshots, so extra roots can pile up):
+
+      1. server.root_snapshot_id — the canonical OS-baseline pointer set by
+         'Prepare & Snapshot'. Authoritative when present, on this server, and
+         not archived.
+      2. else roots (parent_id IS NULL), EXCLUDING archived. Exactly one -> use.
+      3. else disambiguate by the OS-baseline naming convention (name starts
+         with 'root-'; test snapshots are 'batch{N}-...'). Unique match -> use.
+      4. else fail, listing the candidates to clean up.
+    """
     from orchestrator.models.orm import SnapshotORM
 
-    rows = (
+    # 1. Canonical pointer wins.
+    rsid = getattr(server, "root_snapshot_id", None)
+    if rsid:
+        snap = session.get(SnapshotORM, rsid)
+        if (snap is not None and snap.server_id == server.id
+                and not getattr(snap, "is_archived", False)):
+            _ok(f"OS snapshot: #{snap.id} name={snap.name!r} "
+                f"(via server.root_snapshot_id)")
+            return snap
+        _info(f"server.root_snapshot_id={rsid} unusable "
+              f"(missing / wrong server / archived) — falling back to root scan")
+
+    # 2. Live (non-archived) roots.
+    roots = (
         session.query(SnapshotORM)
         .filter(
             SnapshotORM.server_id == server.id,
             SnapshotORM.parent_id.is_(None),
+            SnapshotORM.is_archived.isnot(True),
         )
         .all()
     )
-    if not rows:
+    if not roots:
         raise CheckFailed(
-            f"No OS baseline snapshot (parent_id IS NULL) for server "
-            f"'{server.hostname}'. Take one first."
+            f"No OS baseline snapshot (parent_id IS NULL, not archived) for "
+            f"server '{server.hostname}'. Run 'Prepare & Snapshot' first."
         )
-    if len(rows) > 1:
-        raise CheckFailed(
-            f"Server '{server.hostname}' has {len(rows)} root snapshots "
-            f"(ids={[r.id for r in rows]}); expected exactly 1. Clean "
-            f"up so only the OS baseline remains rooted."
-        )
-    snap = rows[0]
-    _ok(f"OS snapshot: #{snap.id} name={snap.name!r}")
-    return snap
+    if len(roots) == 1:
+        snap = roots[0]
+        _ok(f"OS snapshot: #{snap.id} name={snap.name!r}")
+        return snap
+
+    # 3. Multiple roots — pick the one matching the OS-baseline naming.
+    named = [r for r in roots if (r.name or "").startswith("root-")]
+    if len(named) == 1:
+        snap = named[0]
+        leftovers = [(r.id, r.name) for r in roots if r.id != snap.id]
+        _info(f"{len(roots)} live root snapshots present; picked the OS baseline "
+              f"by 'root-' naming. Leftover/orphaned roots to clean up "
+              f"(run setup/diagnose_snapshot_tree.py): {leftovers}")
+        _ok(f"OS snapshot: #{snap.id} name={snap.name!r} (by 'root-' name)")
+        return snap
+
+    # 4. Still ambiguous.
+    raise CheckFailed(
+        f"Server '{server.hostname}' has {len(roots)} live root snapshots "
+        f"(ids={[r.id for r in roots]}) and none/several match the OS-baseline "
+        f"'root-...' naming, and server.root_snapshot_id is not set. Run "
+        f"setup/diagnose_snapshot_tree.py to see the tree, then clean up so "
+        f"only the OS baseline remains rooted (or set root_snapshot_id)."
+    )
 
 
 # ---------------------------------------------------------------------------
