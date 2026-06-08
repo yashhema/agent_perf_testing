@@ -1749,3 +1749,14 @@ Files changed:
   parent, cwd, absolute) before falling back to rglob, and if nothing is found
   locally, points at the loadgen JTL (/opt/jmeter/runs/baseline_<id>/results_*.jtl,
   grep ',file,') and the stats_path. Closes the "results/31 not found" dead-end.
+
+2026-06-08 — setup/diagnose_no_files.py (template_type check)
+  Added the decisive check the diagnosis was missing: §1 now prints the
+  scenario's template_type and judges its op mix. Per the db-assets ops
+  generator (ops_sequence_generator.py): server-normal = 40/30/30 cpu/mem/disk
+  (ZERO file ops); server-steady = 68% work / 10% file / 20% networkclient;
+  server-file-heavy = 48% work / 30% file; db-load = DB ops (no file). All
+  server templates share server-steady.jmx (file sampler always present) — the
+  PER-TEMPLATE ops-sequence CSV decides whether file ops actually run. So a
+  server-normal scenario => no file ops => monitored/output dirs always empty,
+  independent of output_folders/CTE. Script now flags this as a [FAIL] finding.

@@ -124,6 +124,33 @@ def analyze_context(session, run_id, os_baseline_id):
     _check(f"scenario_id={run.scenario_id} parent_run_id={run.parent_run_id} "
            f"started={run.started_at} completed={run.completed_at}", "info")
 
+    # Scenario template_type decides the op mix — and whether file ops exist AT
+    # ALL. (All server templates share server-steady.jmx; the ops-sequence CSV,
+    # generated per template_type, is what actually contains/omits file ops.)
+    scen = session.get(ScenarioORM, run.scenario_id)
+    if scen is not None:
+        tt = str(getattr(scen.template_type, "value", scen.template_type))
+        # Mixes from db-assets/generator/.../ops_sequence_generator.py
+        FILE_MIX = {"server-steady": "10% file", "server-file-heavy": "30% file"}
+        NO_FILE_MIX = {"server-normal": "40% cpu / 30% mem / 30% disk — NO file ops",
+                       "db-load": "DB ops — NO file workload"}
+        if tt in NO_FILE_MIX:
+            _check(f"scenario #{scen.id} {scen.name!r} template_type={tt!r} "
+                   f"({NO_FILE_MIX[tt]})", "fail",
+                   "This template issues NO file operations, so the monitored / "
+                   "output dirs are ALWAYS empty for it — regardless of "
+                   "output_folders or CTE. To get file workload, use a "
+                   "'server-steady' or 'server-file-heavy' scenario.")
+            FINDINGS.append(f"scenario template_type={tt!r} emits NO file "
+                            "operations — no files can ever be written")
+        elif tt in FILE_MIX:
+            _check(f"scenario #{scen.id} {scen.name!r} template_type={tt!r} "
+                   f"({FILE_MIX[tt]}) — DOES issue file ops; expect files in "
+                   "output_folders (confirm in §2/§5 JTL).", "ok")
+        else:
+            _check(f"scenario #{scen.id} {scen.name!r} template_type={tt!r} — "
+                   "unknown file-op mix; inspect the ops generator.", "warn")
+
     # batch linkage
     child = (session.query(TestBatchChildRunORM)
              .filter(TestBatchChildRunORM.baseline_test_run_id == run_id).first())
