@@ -437,10 +437,14 @@ function renderSteps(list, arr) {
 }
 
 function stepCardHtml(list, idx, total, s) {
+  const kind = s.kind || (s.script != null ? 'script' : 'command');
   const where = s.where || 'target';
+  const onFail = s.on_failure || 'abort';
+  const lang = s.language || 'python';
   const cwdDisabled = where !== 'orchestrator' ? 'disabled' : '';
   const logDisabled = where === 'orchestrator' ? 'disabled' : '';
   const safeCmd = escHtml(s.cmd || '');
+  const safeScript = escHtml(s.script || '');
   const safeCwd = escHtml(s.cwd || '');
   const safeLog = escHtml(s.log_path || '');
   const safeRegex = escHtml(s.success_regex || '');
@@ -450,6 +454,30 @@ function stepCardHtml(list, idx, total, s) {
   const postWaitDisabled = (where === 'orchestrator' || expReboots === 0) ? 'disabled' : '';
   const upBtn = idx > 0 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},-1)" title="Move up"><i class="bi bi-arrow-up"></i></button>` : '';
   const downBtn = idx < total - 1 ? `<button class="btn btn-sm btn-outline-secondary" onclick="moveStep('${list}',${idx},1)" title="Move down"><i class="bi bi-arrow-down"></i></button>` : '';
+  const langCol = kind === 'script' ? `
+          <div class="col-md-3">
+            <label class="form-label small mb-1">Language</label>
+            <select class="form-select form-select-sm"
+                    data-list="${list}" data-idx="${idx}" data-field="language"
+                    onchange="updateStepField(this)">
+              <option value="python" ${lang === 'python' ? 'selected' : ''}>python</option>
+              <option value="bash" ${lang === 'bash' ? 'selected' : ''}>bash</option>
+              <option value="powershell" ${lang === 'powershell' ? 'selected' : ''}>powershell</option>
+            </select>
+          </div>` : '';
+  const bodyField = kind === 'script' ? `
+        <div class="mb-2">
+          <label class="form-label small mb-1">Script *</label>
+          <textarea class="form-control form-control-sm font-monospace" rows="5"
+                    data-list="${list}" data-idx="${idx}" data-field="script"
+                    onchange="updateStepField(this)">${safeScript}</textarea>
+        </div>` : `
+        <div class="mb-2">
+          <label class="form-label small mb-1">Command *</label>
+          <textarea class="form-control form-control-sm font-monospace step-cmd" rows="2"
+                    data-list="${list}" data-idx="${idx}" data-field="cmd"
+                    onchange="updateStepField(this)">${safeCmd}</textarea>
+        </div>`;
   return `
     <div class="card mb-2 border">
       <div class="card-header py-1 px-2 d-flex justify-content-between align-items-center bg-light">
@@ -460,12 +488,28 @@ function stepCardHtml(list, idx, total, s) {
         </div>
       </div>
       <div class="card-body py-2 px-2">
-        <div class="mb-2">
-          <label class="form-label small mb-1">Command *</label>
-          <textarea class="form-control form-control-sm font-monospace step-cmd" rows="2"
-                    data-list="${list}" data-idx="${idx}" data-field="cmd"
-                    onchange="updateStepField(this)">${safeCmd}</textarea>
+        <div class="row g-2 mb-2">
+          <div class="col-md-3">
+            <label class="form-label small mb-1">Kind</label>
+            <select class="form-select form-select-sm"
+                    data-list="${list}" data-idx="${idx}" data-field="kind"
+                    onchange="updateStepField(this); renderSteps('${list}', getSteps('${list}'))">
+              <option value="command" ${kind === 'command' ? 'selected' : ''}>command</option>
+              <option value="script" ${kind === 'script' ? 'selected' : ''}>script</option>
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small mb-1">On Failure</label>
+            <select class="form-select form-select-sm"
+                    data-list="${list}" data-idx="${idx}" data-field="on_failure"
+                    onchange="updateStepField(this)">
+              <option value="abort" ${onFail === 'abort' ? 'selected' : ''}>abort</option>
+              <option value="continue" ${onFail === 'continue' ? 'selected' : ''}>continue</option>
+            </select>
+          </div>
+          ${langCol}
         </div>
+        ${bodyField}
         <div class="row g-2">
           <div class="col-md-3">
             <label class="form-label small mb-1">Where</label>
@@ -531,7 +575,7 @@ function updateStepField(el) {
   const idx = parseInt(el.dataset.idx, 10);
   const field = el.dataset.field;
   const arr = getSteps(list);
-  if (!arr[idx]) arr[idx] = { cmd: '', where: 'target' };
+  if (!arr[idx]) arr[idx] = { kind: 'command', cmd: '', where: 'target' };
   let val = el.value;
   if (field === 'cwd' || field === 'log_path' || field === 'success_regex') {
     val = val.trim() === '' ? null : val;
@@ -545,7 +589,7 @@ function updateStepField(el) {
 
 function addStep(list) {
   const arr = getSteps(list);
-  arr.push({ cmd: '', where: 'target' });
+  arr.push({ kind: 'command', cmd: '', where: 'target', on_failure: 'abort' });
   renderSteps(list, arr);
 }
 
@@ -669,7 +713,11 @@ async function saveInstaller() {
 }
 
 function cleanStep(s) {
-  const out = { cmd: s.cmd, where: s.where || 'target' };
+  const kind = s.kind || (s.script != null ? 'script' : 'command');
+  const out = { where: s.where || 'target' };
+  if (kind === 'script') { out.language = s.language || 'python'; out.script = s.script || ''; }
+  else { out.cmd = s.cmd || ''; }
+  if ((s.on_failure || 'abort') === 'continue') out.on_failure = 'continue';
   if (s.cwd) out.cwd = s.cwd;
   if (s.log_path) out.log_path = s.log_path;
   if (s.success_regex) out.success_regex = s.success_regex;
@@ -685,7 +733,16 @@ function cleanStep(s) {
 function validateStepList(arr, label) {
   for (let i = 0; i < arr.length; i++) {
     const s = arr[i];
-    if (!s.cmd || !s.cmd.trim()) return `${label} step ${i + 1}: command is required`;
+    const kind = s.kind || (s.script != null ? 'script' : 'command');
+    if (kind === 'script') {
+      if (!s.script || !s.script.trim()) return `${label} step ${i + 1}: script is required`;
+      if (!['python', 'bash', 'powershell'].includes(s.language || 'python'))
+        return `${label} step ${i + 1}: invalid language`;
+    } else {
+      if (!s.cmd || !s.cmd.trim()) return `${label} step ${i + 1}: command is required`;
+      if (s.where === 'target' && s.cmd.indexOf('\n') !== -1)
+        return `${label} step ${i + 1}: multi-line command on a target step is unreliable — use a script step or join with '&&'`;
+    }
     if (s.where === 'orchestrator' && s.log_path) return `${label} step ${i + 1}: log_path not allowed when where=orchestrator`;
     if (s.where === 'orchestrator' && s.expected_reboots) return `${label} step ${i + 1}: expected_reboots not allowed when where=orchestrator`;
     if (s.expected_reboots != null && (!Number.isInteger(s.expected_reboots) || s.expected_reboots < 0)) {

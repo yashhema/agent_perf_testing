@@ -61,7 +61,7 @@ class CommandValidationError(ValueError):
 
 @dataclass
 class CommandExecution:
-    """Outcome of one command in a list."""
+    """Outcome of one command/script in an install/uninstall list."""
     index: int
     where: str
     cmd_pre_sub: str                 # as stored, with placeholders
@@ -74,6 +74,14 @@ class CommandExecution:
     regex_matched: Optional[bool]    # None if no success_regex set
     duration_sec: float
     failure_reason: Optional[str] = None
+    # Install/uninstall steps can now be a command OR a script, with the SAME
+    # env/param-dictionary injection as SingleTime/Live Action steps (the
+    # placeholder + multi-reboot + log_path machinery is unchanged on top).
+    kind: str = "command"                       # "command" | "script"
+    injected_env: Optional[Dict[str, str]] = None  # redacted env handed to step
+    executed_cmd: Optional[str] = None          # full executed cmd (command steps)
+    script_path: Optional[str] = None           # saved copy of the run script
+    preamble_lines: int = 0                      # injected-preamble line count
 
     @property
     def success(self) -> bool:
@@ -92,20 +100,49 @@ class CommandListResult:
 # Validation + substitution
 # ---------------------------------------------------------------------------
 
-_KNOWN_KEYS = {"cmd", "where", "cwd", "log_path", "success_regex",
-               "expected_reboots", "post_reboot_wait_sec"}
+_KNOWN_KEYS = {"cmd", "script", "language", "where", "cwd", "log_path",
+               "success_regex", "expected_reboots", "post_reboot_wait_sec",
+               "on_failure"}
 
 
 def _validate(obj: Any, index: int) -> dict:
     if not isinstance(obj, dict):
         raise CommandValidationError(f"command[{index}] is not an object: {obj!r}")
+    has_cmd = isinstance(obj.get("cmd"), str) and bool(obj.get("cmd").strip())
+    has_script = isinstance(obj.get("script"), str) and bool(obj.get("script").strip())
+    if has_cmd == has_script:
+        raise CommandValidationError(
+            f"command[{index}] must have exactly one of 'cmd' or 'script'"
+        )
+    kind = "script" if has_script else "command"
     cmd = obj.get("cmd")
-    if not isinstance(cmd, str) or not cmd.strip():
-        raise CommandValidationError(f"command[{index}].cmd must be a non-empty string")
     where = obj.get("where", "target")
     if where not in ("target", "orchestrator"):
         raise CommandValidationError(
             f"command[{index}].where must be 'target' or 'orchestrator', got {where!r}"
+        )
+    language = obj.get("language")
+    if kind == "script":
+        if language not in _LANGS:
+            raise CommandValidationError(
+                f"command[{index}].language must be one of {sorted(_LANGS)} for a script step"
+            )
+    else:
+        language = None
+        # Same trap as step lists: a multi-line 'cmd' on a where='target' step
+        # only runs its first line over WinRM (can exit 0 doing nothing). Force
+        # a 'script' step for multi-line logic, or join with '&&'.
+        if where == "target" and "\n" in (cmd or "").strip():
+            raise CommandValidationError(
+                f"command[{index}]: multi-line 'cmd' on a where='target' step is "
+                f"unreliable (over WinRM only the first line runs; the step can exit "
+                f"0 without doing anything). Use a 'script' step for multi-line logic, "
+                f"or collapse it to a single line joined with '&&'."
+            )
+    on_failure = obj.get("on_failure", "abort")
+    if on_failure not in _ON_FAILURE:
+        raise CommandValidationError(
+            f"command[{index}].on_failure must be 'abort' or 'continue', got {on_failure!r}"
         )
     cwd = obj.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
@@ -149,10 +186,12 @@ def _validate(obj: Any, index: int) -> dict:
         raise CommandValidationError(
             f"command[{index}] has unknown keys: {sorted(unknown)}"
         )
-    return {"cmd": cmd, "where": where, "cwd": cwd, "log_path": log_path,
+    return {"kind": kind, "cmd": cmd, "script": obj.get("script"),
+            "language": language, "where": where, "cwd": cwd, "log_path": log_path,
             "success_regex": success_regex,
             "expected_reboots": expected_reboots,
-            "post_reboot_wait_sec": post_reboot_wait_sec}
+            "post_reboot_wait_sec": post_reboot_wait_sec,
+            "on_failure": on_failure}
 
 
 def _substitute(
@@ -190,19 +229,27 @@ def _substitute(
 # Dispatch
 # ---------------------------------------------------------------------------
 
+def _prior_outputs_json(prior: list[CommandExecution]) -> str:
+    return json.dumps([
+        {"index": e.index, "cmd": e.cmd_redacted, "exit_code": e.exit_code,
+         "stdout": e.stdout, "stderr": e.stderr, "log_content": e.log_content}
+        for e in prior
+    ])
+
+
 def _run_orchestrator(
     cmd: str,
     cwd: Optional[str],
     prior: list[CommandExecution],
     timeout_sec: int,
+    extra_env: Optional[dict] = None,
 ) -> CommandResult:
-    """Run on orchestrator host via subprocess. cwd honored here."""
+    """Run on orchestrator host via subprocess. cwd honored here. extra_env
+    carries the injected parameter dictionary (per-key params, AGENT_PARAMS_JSON,
+    MONITORED_DIRS_JSON, file_archive_url, target creds for orchestrator steps)."""
     env = os.environ.copy()
-    env["PRIOR_OUTPUTS"] = json.dumps([
-        {"index": e.index, "cmd": e.cmd_redacted, "exit_code": e.exit_code,
-         "stdout": e.stdout, "stderr": e.stderr, "log_content": e.log_content}
-        for e in prior
-    ])
+    env.update(extra_env or {})
+    env["PRIOR_OUTPUTS"] = _prior_outputs_json(prior)
     try:
         proc = subprocess.run(
             cmd, shell=True, cwd=cwd, env=env,
@@ -244,42 +291,99 @@ def run_command_list(
     log_dir: Optional[Path] = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     reboot_handler: Optional[Callable[[int], RemoteExecutor]] = None,
+    os_family: str = "linux",
+    env: Optional[Dict[str, str]] = None,
+    param_types: Optional[Dict[str, str]] = None,
+    redact_values: Optional[List[str]] = None,
+    target_credential: Optional[Tuple[str, str]] = None,
+    target_host: Optional[str] = None,
+    monitored_directories: Optional[List[str]] = None,
+    file_archive_url: Optional[str] = None,
 ) -> CommandListResult:
-    """Execute a JSON list of command objects. Stops on first failure.
+    """Execute an install/uninstall list. Each entry is a command OR a script
+    (cmd XOR script + language), on target or orchestrator. Stops on the first
+    on_failure='abort' failure; on_failure='continue' records and proceeds.
 
-    - `where=target` commands go to `executor.execute(cmd)` unchanged.
-      `cwd` is ignored on target (admin can `cd` inside `cmd` if needed).
-    - `where=orchestrator` commands run as subprocess on this host, with
-      `cwd` honored and `PRIOR_OUTPUTS` env var carrying earlier outputs.
-    - `log_path` (target-only) is downloaded after each command.
-    - `success_regex` applied to stdout+stderr+log_content; non-match = fail.
-    - `expected_reboots` (when N > 0): after the command finishes,
-      calls `reboot_handler(post_reboot_wait_sec)` N times. Each call
-      should wait for SSH/WinRM to return, recreate the executor, and
-      return the new RemoteExecutor. Subsequent commands in the list
-      use the returned executor. If `reboot_handler` is None, raises.
+    Two parameter systems apply together:
+    - {placeholder}/{secret:*} substitution into the cmd/script body (package
+      paths, secrets) — unchanged from before.
+    - the SAME env/param dictionary as SingleTime/Live Action: per-key params +
+      AGENT_PARAMS_JSON (via `env`), MONITORED_DIRS_JSON (`monitored_directories`),
+      `file_archive_url`, and — for where=orchestrator steps only — target_host
+      + winrm/linux creds (so an orchestrator script can reach the target).
+      Script steps additionally get a typed language preamble built from
+      `param_types`; secrets in `redact_values` are masked from output.
+
+    Install-specific behaviour is retained:
+    - `where=orchestrator` commands run as subprocess with `cwd` honored and
+      `PRIOR_OUTPUTS` carrying earlier outputs.
+    - `log_path` (target-only) is downloaded after each step.
+    - `success_regex` applied to stdout+stderr+log_content.
+    - `expected_reboots` (N>0): calls `reboot_handler(post_reboot_wait_sec)` N
+      times, recreating the executor; subsequent steps use the new one.
     """
     result = CommandListResult()
     if not commands:
         return result
 
     placeholders = placeholders or {}
+    env = dict(env or {})
+    if monitored_directories:
+        env[MONITORED_DIRS_ENV] = json.dumps(list(monitored_directories))
+    if file_archive_url:
+        env[FILE_ARCHIVE_URL_ENV] = file_archive_url
+    param_types = param_types or {}
+    redact_values = list(redact_values or [])
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
+
+    # Target-connection vars for orchestrator-side steps (password redacted).
+    cred_env, cred_types, cred_redact = _orchestrator_credential_env(
+        os_family, target_credential, target_host)
+    if cred_redact:
+        redact_values = redact_values + cred_redact
 
     normalized = [_validate(obj, i) for i, obj in enumerate(commands)]
 
     for index, obj in enumerate(normalized):
         start = time.monotonic()
+        kind = obj["kind"]
+        where = obj["where"]
+        is_orch = (where == "orchestrator")
+        # Only orchestrator steps see the target creds/host.
+        step_env = {**env, **cred_env} if (is_orch and cred_env) else env
+        step_types = ({**param_types, **cred_types}
+                      if (is_orch and cred_types) else param_types)
+
+        body = obj["cmd"] if kind == "command" else obj["script"]
         try:
-            substituted, redacted = _substitute(obj["cmd"], placeholders, secrets)
+            substituted, redacted = _substitute(body, placeholders, secrets)
         except CommandValidationError as e:
             result.success = False
             result.failed_index = index
             result.failure_reason = str(e)
             return result
 
-        if obj["where"] == "target":
+        # Visibility (redacted): the injected env + the actual executed command.
+        redacted_env = {k: _redact(str(v), redact_values)
+                        for k, v in step_env.items()}
+        executed_cmd: Optional[str] = None
+        if kind == "command":
+            if is_orch:
+                executed_cmd = _redact(substituted, redact_values)
+            else:
+                _pfx = _target_env_prefix(os_family, step_env)
+                executed_cmd = _redact(f"{_pfx}{substituted}", redact_values)
+        logger.info("command[%d] where=%s kind=%s injected_env=%s",
+                    index, where, kind, redacted_env)
+        if executed_cmd is not None:
+            logger.info("command[%d] executed_cmd: %s", index, executed_cmd)
+
+        script_path: Optional[str] = None
+        preamble_lines = 0
+        full: Optional[str] = None
+
+        if where == "target":
             if executor is None:
                 result.success = False
                 result.failed_index = index
@@ -288,12 +392,21 @@ def run_command_list(
                 )
                 return result
             try:
-                cmd_result = executor.execute(substituted, timeout_sec=timeout_sec)
-            except Exception as e:
-                # If the command is expected to reboot the box, the connection
-                # may drop mid-call (e.g., Restart-Computer -Force on Windows).
-                # Treat that as a successful reboot trigger — we'll absorb the
-                # disconnect via the reboot_handler loop below.
+                if kind == "command":
+                    prefix = _target_env_prefix(os_family, step_env)
+                    cmd_result = executor.execute(f"{prefix}{substituted}",
+                                                  timeout_sec=timeout_sec)
+                else:
+                    preamble = _build_preamble(obj["language"], step_types)
+                    preamble_lines = preamble.count("\n")
+                    full = preamble + substituted
+                    cmd_result = _run_target_script(
+                        executor, full, obj["language"], os_family,
+                        step_env, index, timeout_sec)
+            except Exception:
+                # A reboot-triggering step may drop the connection mid-call
+                # (e.g. Restart-Computer -Force). Treat as the first expected
+                # reboot; the reboot_handler loop below absorbs the disconnect.
                 if obj["expected_reboots"] > 0 and reboot_handler is not None:
                     logger.info(
                         "command[%d] connection lost mid-call; treating as "
@@ -308,20 +421,49 @@ def run_command_list(
                 else:
                     raise
         else:
-            cmd_result = _run_orchestrator(substituted, obj["cwd"], result.executions, timeout_sec)
+            if kind == "command":
+                cmd_result = _run_orchestrator(
+                    substituted, obj["cwd"], result.executions, timeout_sec,
+                    extra_env=step_env)
+            else:
+                preamble = _build_preamble(obj["language"], step_types)
+                preamble_lines = preamble.count("\n")
+                full = preamble + substituted
+                orch_env = {**step_env,
+                            "PRIOR_OUTPUTS": _prior_outputs_json(result.executions)}
+                cmd_result = _run_orchestrator_script(
+                    full, obj["language"], orch_env, timeout_sec)
 
         log_content: Optional[str] = None
         log_local_path: Optional[str] = None
-        if obj["log_path"] and obj["where"] == "target" and executor is not None and log_dir is not None:
+        if obj["log_path"] and where == "target" and executor is not None and log_dir is not None:
             log_content, log_local_path = _download_log(executor, obj["log_path"], log_dir, index)
+
+        stdout = _redact(cmd_result.stdout or "", redact_values)
+        stderr = _redact(cmd_result.stderr or "", redact_values)
 
         if log_dir is not None:
             try:
-                (log_dir / f"{index}.stdout").write_text(cmd_result.stdout or "", encoding="utf-8")
-                (log_dir / f"{index}.stderr").write_text(cmd_result.stderr or "", encoding="utf-8")
+                (log_dir / f"{index}.stdout").write_text(stdout, encoding="utf-8")
+                (log_dir / f"{index}.stderr").write_text(stderr, encoding="utf-8")
             except Exception as e:
                 logger.debug("per-command log persistence failed: %s", e)
+            # Save a copy of the exact script that ran (preamble + body) so
+            # traceback line numbers are inspectable.
+            if kind == "script" and full is not None:
+                try:
+                    effective_os = _orchestrator_os() if is_orch else os_family
+                    _, ext = _interp_and_ext(obj["language"], effective_os)
+                except Exception:  # noqa: BLE001
+                    ext = ".txt"
+                try:
+                    sp = log_dir / f"{index}.script{ext}"
+                    sp.write_text(full, encoding="utf-8")
+                    script_path = str(sp)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("step script persistence failed: %s", e)
 
+        # success_regex runs against RAW output (redaction could remove a match).
         regex_matched: Optional[bool] = None
         failure_reason: Optional[str] = None
         if not cmd_result.success:
@@ -335,21 +477,29 @@ def run_command_list(
                 failure_reason = f"success_regex {obj['success_regex']!r} did not match output"
 
         result.executions.append(CommandExecution(
-            index=index, where=obj["where"],
-            cmd_pre_sub=obj["cmd"], cmd_redacted=redacted,
+            index=index, where=where, kind=kind,
+            cmd_pre_sub=body,
+            cmd_redacted=(redacted if kind == "command"
+                          else f"<{obj['language']} script>"),
             exit_code=cmd_result.exit_code,
-            stdout=cmd_result.stdout or "", stderr=cmd_result.stderr or "",
+            stdout=stdout, stderr=stderr,
             log_content=log_content, log_local_path=log_local_path,
             regex_matched=regex_matched,
             duration_sec=time.monotonic() - start,
             failure_reason=failure_reason,
+            injected_env=redacted_env, executed_cmd=executed_cmd,
+            script_path=script_path, preamble_lines=preamble_lines,
         ))
 
         if failure_reason:
-            result.success = False
-            result.failed_index = index
-            result.failure_reason = failure_reason
-            return result
+            if obj["on_failure"] == "abort":
+                result.success = False
+                result.failed_index = index
+                result.failure_reason = failure_reason
+                return result
+            logger.warning("command[%d] failed (%s) but on_failure=continue; proceeding",
+                           index, failure_reason)
+            continue  # do not run reboot handling for a failed step
 
         # Multi-reboot: wait through the expected number of reboots before
         # running the next command. Each iteration recreates the executor.
@@ -379,7 +529,26 @@ def run_command_list(
                     )
                     return result
 
+    # Any on_failure='continue' failures still mark the run failed, but we ran
+    # every step. Report the first failure for diagnostics.
+    failed = [e for e in result.executions if not e.success]
+    if failed:
+        result.success = False
+        result.failed_index = failed[0].index
+        result.failure_reason = failed[0].failure_reason
     return result
+
+
+def validate_command_list(commands: Any) -> None:
+    """Validate an install_command / uninstall_command list shape without
+    executing. Raises CommandValidationError on a bad shape. None/empty is OK
+    (uninstall_command is optional)."""
+    if commands is None:
+        return
+    if not isinstance(commands, list):
+        raise CommandValidationError("command list must be a list")
+    for i, obj in enumerate(commands):
+        _validate(obj, i)
 
 
 def run_single(
@@ -441,6 +610,14 @@ class StepExecution:
     # occupies, so a file line L maps to operator-script line (L - preamble_lines).
     script_path: Optional[str] = None
     preamble_lines: int = 0
+    # Visibility into what was injected/run for this step (both redacted).
+    # injected_env = the env map handed to the step (per-key params,
+    # AGENT_PARAMS_JSON, MONITORED_DIRS_JSON, file_archive_url, and — for
+    # orchestrator steps — target_host/creds). executed_cmd = the actual command
+    # line that ran for a command step, INCLUDING the `set "K=V"&&`/`export`
+    # env prefix for target steps (None for script steps; see script_path).
+    injected_env: Optional[Dict[str, str]] = None
+    executed_cmd: Optional[str] = None
 
     @property
     def success(self) -> bool:
@@ -472,6 +649,18 @@ def _validate_step(obj: Any, index: int) -> dict:
     if where not in ("target", "orchestrator"):
         raise CommandValidationError(
             f"step[{index}].where must be 'target' or 'orchestrator', got {where!r}"
+        )
+    # A multi-line 'cmd' on a where='target' step is a silent trap: over WinRM
+    # (run_cmd -> WinRS cmd.exe) only the FIRST physical line runs, so the step
+    # can exit 0 having done nothing (curl/extract/etc. on later lines never
+    # execute). Force operators to use a 'script' step (whole body is uploaded
+    # and run by an interpreter) or collapse the logic onto one line with '&&'.
+    if has_cmd and where == "target" and "\n" in (obj.get("cmd") or "").strip():
+        raise CommandValidationError(
+            f"step[{index}]: multi-line 'cmd' on a where='target' step is unreliable "
+            f"(over WinRM only the first line runs; the step can exit 0 without "
+            f"doing anything). Use a 'script' step for multi-line logic, or collapse "
+            f"it to a single line joined with '&&'."
         )
     language = obj.get("language")
     if has_script:
@@ -780,6 +969,24 @@ def run_step_list(
         label = (f"<{st['language']} script>" if st["kind"] == "script"
                  else _redact(st["cmd"], redact_values))
 
+        # Visibility: the injected env (redacted) and, for command steps, the
+        # exact command line that will run (with the env prefix for target
+        # steps). Logged for prod orchestrator runs and carried on the
+        # StepExecution so the verifier can render it too.
+        redacted_env = {k: _redact(str(v), redact_values)
+                        for k, v in step_env.items()}
+        executed_cmd: Optional[str] = None
+        if st["kind"] == "command":
+            if is_orch:
+                executed_cmd = _redact(st["cmd"], redact_values)
+            else:
+                _pfx = _target_env_prefix(os_family, step_env)
+                executed_cmd = _redact(f"{_pfx}{st['cmd']}", redact_values)
+        logger.info("step[%d] where=%s kind=%s injected_env=%s",
+                    index, where, st["kind"], redacted_env)
+        if executed_cmd is not None:
+            logger.info("step[%d] executed_cmd: %s", index, executed_cmd)
+
         # Script-step diagnostics (set in the script branch below). Execution is
         # unchanged — these only feed the renderer so a traceback line maps to
         # the operator's own script line.
@@ -853,6 +1060,7 @@ def run_step_list(
             regex_matched=regex_matched, on_failure=st["on_failure"],
             duration_sec=time.monotonic() - start, failure_reason=failure_reason,
             script_path=script_path, preamble_lines=preamble_lines,
+            injected_env=redacted_env, executed_cmd=executed_cmd,
         ))
 
         if failure_reason:

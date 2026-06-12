@@ -675,8 +675,23 @@ def _render_executions(executions, step_label: str):
     for ex in executions:
         _emit("")
         _emit(f"  --- {step_label} [step {ex.index}] ---")
-        _emit(f"    [CMD]     {ex.cmd_redacted}")
+        kind = getattr(ex, "kind", "command")
+        _emit(f"    [CMD]     {ex.cmd_redacted}  (kind={kind})")
         _emit(f"    [WHERE]   {ex.where}")
+        env = getattr(ex, "injected_env", None)
+        if env:
+            for k, v in env.items():
+                _emit(f"    [ENV]     {k}={v}")
+        xc = getattr(ex, "executed_cmd", None)
+        if xc and xc != ex.cmd_redacted:
+            _emit(f"    [EXEC]    {xc}")
+        sp = getattr(ex, "script_path", None)
+        if sp:
+            pre = getattr(ex, "preamble_lines", 0) or 0
+            _emit(f"    [SCRIPT]  executed copy: {sp}")
+            if pre:
+                _emit(f"    [SCRIPT]  your code starts at file line {pre + 1} "
+                      f"(file line L -> your line L-{pre})")
         _emit(f"    [EXIT]    {ex.exit_code}")
         _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
         if ex.regex_matched is not None:
@@ -707,6 +722,29 @@ def run_step(label: str, log_dir: Path, fn):
             f"(failed_index={result.failed_index})"
         )
     _ok(f"Stage '{label}' passed ({len(result.executions)} command(s))")
+
+
+def _param_injection_kwargs(session, server, agent, cred, cred_path):
+    """Build the parameter-dictionary kwargs shared by install/uninstall
+    (run_command_list) and SingleTime/Live Action (run_step_list): per-agent
+    params + AGENT_PARAMS_JSON, MONITORED_DIRS_JSON, file_archive_url, and the
+    target host + creds (the creds are exposed only to where=orchestrator
+    steps inside the runner)."""
+    from orchestrator.config.agent_parameters import (
+        AgentParameterStore, build_injection, default_store_path,
+    )
+    from orchestrator.services.agent_set_config import derive_directories_for_agent
+    os_family = server.os_family.value if server.os_family else "linux"
+    store = AgentParameterStore(default_store_path(cred_path))
+    env, ptypes, redact = build_injection(store, agent.id)
+    dirs = derive_directories_for_agent(session, server, agent.id)
+    return dict(
+        os_family=os_family, env=env, param_types=ptypes, redact_values=redact,
+        target_credential=(cred.username, cred.password),
+        target_host=server.ip_address,
+        monitored_directories=dirs,
+        file_archive_url=make_file_archive_url(),
+    )
 
 
 def _explain_script_error(ex):
@@ -759,6 +797,13 @@ def _render_step_executions(executions, step_label: str):
         _emit(f"  --- {step_label} [step {ex.index}] ---")
         _emit(f"    [STEP]    {ex.label}  (kind={ex.kind}, where={ex.where}, "
               f"on_failure={ex.on_failure})")
+        env = getattr(ex, "injected_env", None)
+        if env:
+            for k, v in env.items():
+                _emit(f"    [ENV]     {k}={v}")
+        xc = getattr(ex, "executed_cmd", None)
+        if xc and xc != ex.label:
+            _emit(f"    [EXEC]    {xc}")
         _emit(f"    [EXIT]    {ex.exit_code}")
         _emit(f"    [DURATION] {ex.duration_sec:.2f}s")
         if ex.regex_matched is not None:
@@ -966,6 +1011,7 @@ def main():
                     executor=executor_box[0], placeholders=placeholders,
                     log_dir=d, timeout_sec=timeout,
                     reboot_handler=_uninstall_reboot_handler,
+                    **_param_injection_kwargs(session, server, agent, cred, cred_path),
                 ),
             )
             executor = executor_box[0]  # may have been rebuilt
@@ -1118,6 +1164,7 @@ def main():
                 executor=executor_box[0], placeholders=placeholders,
                 log_dir=d, timeout_sec=timeout,
                 reboot_handler=_install_reboot_handler,
+                **_param_injection_kwargs(session, server, agent, cred, cred_path),
             ),
         )
         executor = executor_box[0]  # may have been rebuilt by reboot handler
@@ -1277,6 +1324,7 @@ def main():
                     executor=executor_box[0], placeholders=placeholders,
                     log_dir=d, timeout_sec=timeout,
                     reboot_handler=_uninstall_reboot_handler,
+                    **_param_injection_kwargs(session, server, agent, cred, cred_path),
                 ),
             )
             executor = executor_box[0]  # may have been rebuilt

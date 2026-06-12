@@ -502,6 +502,17 @@ def _install_agent_once(
         _record_skipped(session, ctx, "download_script")
         _record_skipped(session, ctx, "extract_script")
 
+    # Parameter dictionary injected into the install list AND SingleTime steps
+    # (the same env as SingleTime/Live Action): per-agent params +
+    # AGENT_PARAMS_JSON, MONITORED_DIRS_JSON, file_archive_url, and — for
+    # where=orchestrator steps — the target host + creds. Built once here so the
+    # install_command list and singletime_setup share it.
+    inst_os = (server.os_family.value
+               if hasattr(server.os_family, "value") else server.os_family)
+    inst_env, inst_ptypes, inst_redact = _agent_param_env(agent_id)
+    from orchestrator.services.agent_set_config import derive_directories_for_agent
+    inst_dirs = derive_directories_for_agent(session, server, agent_id)
+
     def _reboot_handler(wait_sec: int):
         """Multi-reboot support: caller-supplied callback for run_command_list.
         Closes the dead executor, runs the canonical post-revert ladder to
@@ -532,6 +543,12 @@ def _install_agent_once(
             log_dir=_log_dir(*ctx[:-1], "install", attempt),
             timeout_sec=timeout,
             reboot_handler=_reboot_handler,
+            os_family=inst_os, env=inst_env, param_types=inst_ptypes,
+            redact_values=inst_redact,
+            target_credential=(cred.username, cred.password),
+            target_host=server.ip_address,
+            monitored_directories=inst_dirs,
+            file_archive_url=make_file_archive_url(),
         ),
     )
     if not r.success:
@@ -555,26 +572,19 @@ def _install_agent_once(
     st_cfg = installer.singletime_setup or {}
     st_steps = st_cfg.get("steps") if isinstance(st_cfg, dict) else None
     if st_steps:
-        st_os = server.os_family.value if hasattr(server.os_family, "value") else server.os_family
-        st_env, st_ptypes, st_redact = _agent_param_env(agent_id)
-        # The agent's watched directories (OS-matched) — injected into every
-        # SingleTime step as MONITORED_DIRS_JSON (same dirs the emulator writes
-        # file workload into).
-        from orchestrator.services.agent_set_config import (
-            derive_directories_for_agent,
-        )
-        st_dirs = derive_directories_for_agent(session, server, agent_id)
+        # Reuse the install-time parameter bundle (inst_os/inst_env/inst_ptypes/
+        # inst_redact/inst_dirs) — identical injection for SingleTime steps.
         r = _do_step_recoverable(
             session, ctx, "singletime_setup", rec,
             lambda: run_step_list(
                 st_steps,
-                executor=executor_box[0], os_family=st_os,
-                env=st_env, param_types=st_ptypes, redact_values=st_redact,
+                executor=executor_box[0], os_family=inst_os,
+                env=inst_env, param_types=inst_ptypes, redact_values=inst_redact,
                 log_dir=_log_dir(*ctx[:-1], "singletime_setup", attempt),
                 timeout_sec=timeout,
                 target_credential=(cred.username, cred.password),
                 target_host=server.ip_address,
-                monitored_directories=st_dirs,
+                monitored_directories=inst_dirs,
                 file_archive_url=make_file_archive_url(),
             ),
         )

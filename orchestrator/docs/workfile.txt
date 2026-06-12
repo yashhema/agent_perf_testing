@@ -1834,3 +1834,80 @@ Files changed:
   moved up so it applies on every path. Approach validated by the in-tree
   prototype test_upload_chunk.py (CHUNK 2000). py_compile OK. Orchestrator
   restart required to load the change.
+
+2026-06-12 — agent_installer_runner.py + verify_agent_installer.py (multi-line target-command guard + injected-param visibility)
+  Diagnosed a Live Action (where=target, Windows) command step that exited 0 in
+  0.14s with empty output but "nothing worked" (no curl/extract/dir). Root
+  cause: a MULTI-LINE 'command' step run over WinRM (run_cmd -> WinRS cmd.exe)
+  executes only the FIRST physical line; the env-prefix `set "K=V"&&` chain on
+  line 1 ran (exit 0) and curl/tar/dir on later lines never executed. Proof: the
+  line-2 guard `if "%ARCHIVE_URL%"=="" ... exit /b 1` never fired. (Secondary:
+  `set "ARCHIVE_URL=%file_archive_url%"` chained on the same parsed line as the
+  injected `set "file_archive_url=..."` would expand empty due to cmd parse-time
+  %-expansion.) The params ARE injected (file_archive_url at runner :755-756,
+  MONITORED_DIRS_JSON :753-754, via _target_env_prefix) — they were just
+  invisible and the body never ran.
+  Changes:
+  1. GUARD (_validate_step): reject a multi-line 'cmd' on a where='target' step
+     (raises CommandValidationError). Runs at save-time AND on every run (
+     run_step_list validates each step), so the silent no-op now fails loudly.
+     Operators must use a 'script' step for multi-line logic or join with '&&'.
+     Orchestrator command steps (run via /bin/sh) and script steps are
+     unaffected; a lone trailing newline is not flagged.
+  2. RUNNER LOGGING (run_step_list): per step, logger.info the redacted
+     injected_env and, for command steps, the actual executed_cmd (incl. the
+     target env prefix). New StepExecution fields injected_env/executed_cmd
+     carry them to callers. Secrets masked via existing redact_values (
+     winrmpassword -> <redacted>); file_archive_url/MONITORED_DIRS_JSON shown.
+  3. VERIFIER (_render_step_executions): print [ENV] k=v lines + an [EXEC] line
+     (the real command incl. prefix) when it differs from the label.
+  Verified: guard accept/reject matrix + redaction via a standalone harness;
+  py_compile OK for both files. Orchestrator restart required.
+
+2026-06-12 — install/uninstall steps gain script+parameter-dictionary support (multi-layer)
+  Feature: install_command / uninstall_command (already List[Dict] multi-step)
+  now allow each step to be a COMMAND or a SCRIPT (cmd XOR script + language)
+  and receive the SAME parameter dictionary as SingleTime/Live Action, while
+  keeping the install-specific placeholders + multi-reboot + log_path + cwd.
+  Decisions (user): both placeholders AND env dict; everything together;
+  uninstall too + on_failure(abort/continue).
+  1. RUNNER (core/agent_installer_runner.py):
+     - CommandExecution += kind/injected_env/executed_cmd/script_path/preamble_lines.
+     - _KNOWN_KEYS += script/language/on_failure; _validate() now accepts cmd XOR
+       script (+language for scripts), on_failure, AND rejects multi-line
+       where=target commands (same WinRM first-line-only trap as step lists).
+     - _run_orchestrator() += extra_env (injected dict merged into subprocess env);
+       new _prior_outputs_json() shared by command + script orchestrator steps.
+     - run_command_list() += os_family/env/param_types/redact_values/
+       target_credential/target_host/monitored_directories/file_archive_url.
+       Builds env exactly like run_step_list (MONITORED_DIRS_JSON, file_archive_url,
+       creds for where=orchestrator only), reuses _build_preamble/_target_env_prefix/
+       _run_target_script/_run_orchestrator_script. Per step: placeholder-substitute
+       the cmd/script body, inject env, log redacted injected_env + executed_cmd,
+       run, redact output, save a script copy. on_failure=continue records+proceeds
+       (final aggregation marks the run failed); abort returns immediately. Multi-
+       reboot/log_path/success_regex unchanged. New validate_command_list().
+  2. PROD call site (core/test_batch_worker.py): build the param bundle
+     (inst_os/inst_env/inst_ptypes/inst_redact/inst_dirs) once before install;
+     pass it to the install run_command_list; SingleTime reuses the same bundle.
+  3. VERIFIER (setup/verify_agent_installer.py): new _param_injection_kwargs()
+     helper; install + both uninstall run_command_list calls now pass it;
+     _render_executions prints [ENV]/[EXEC]/[SCRIPT] + kind (failed install script
+     steps now get the operator-line traceback mapping via _explain_script_error).
+  4. API (api/admin.py): _validate_installer_sections() now also validates
+     install_command (required) + uninstall_command (optional) via
+     validate_command_list; create + update pass them (update merges with stored).
+  5. UI (templates/admin/agent_installers.html): the install/uninstall step
+     builder (stepCardHtml/updateStepField/addStep/cleanStep/validateStepList)
+     gained Kind(command|script)+Language+On Failure, swapping Command<->Script
+     body, keeping Where/CWD/Log Path/Success Regex/Expected Reboots/Post-Reboot
+     Wait. Backward compatible: legacy cmd-only steps load (kind derived). Client
+     also rejects multi-line target commands. node --check: JS syntax OK.
+  Verified: run_command_list executes command+script orchestrator steps with
+  placeholder + injected env + typed preamble; validate accept/reject matrix;
+  Windows `set "K=V"&&` prefix correctly passes env (incl. quoted JSON
+  AGENT_PARAMS_JSON / MONITORED_DIRS_JSON) to child processes + script
+  interpreters. py_compile OK for all 4 modules. KNOWN EDGE: a single-line
+  where=target COMMAND that references %VAR% of an injected param on the SAME
+  line won't see it (cmd parse-time expansion) — consume params via a script
+  step (preamble) or a child process instead. Orchestrator restart required.

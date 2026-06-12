@@ -2744,14 +2744,19 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
 # Agent Installers CRUD (GROUPED_TEST_DESIGN.md section 2.1)
 # ---------------------------------------------------------------------------
 
-def _validate_installer_sections(singletime_setup, live_action, post_run_step=None) -> None:
-    """Validate SingleTime Setup / Live Action / Post-Test Report configs;
-    400 on bad shape."""
+def _validate_installer_sections(singletime_setup, live_action, post_run_step=None,
+                                 install_command=None, uninstall_command=None) -> None:
+    """Validate install/uninstall command lists + SingleTime Setup / Live Action
+    / Post-Test Report configs; 400 on bad shape. install_command/uninstall_command
+    are validated only when supplied (None = leave existing unchanged on update)."""
     from orchestrator.core.agent_installer_runner import (
         CommandValidationError, validate_live_action, validate_singletime_setup,
-        validate_post_run_step,
+        validate_post_run_step, validate_command_list,
     )
     try:
+        if install_command is not None:
+            validate_command_list(install_command)
+        validate_command_list(uninstall_command)
         validate_singletime_setup(singletime_setup)
         validate_live_action(live_action)
         validate_post_run_step(post_run_step)
@@ -2811,7 +2816,9 @@ def put_agent_parameters(
 def create_agent_installer(
     data: AgentInstallerCreate, session: Session = Depends(get_session),
 ):
-    _validate_installer_sections(data.singletime_setup, data.live_action, data.post_run_step)
+    _validate_installer_sections(data.singletime_setup, data.live_action, data.post_run_step,
+                                 install_command=data.install_command,
+                                 uninstall_command=data.uninstall_command)
     obj = AgentInstallerORM(**data.model_dump())
     session.add(obj)
     session.commit()
@@ -2851,7 +2858,9 @@ def update_agent_installer(
     st = data.singletime_setup if data.singletime_setup is not None else obj.singletime_setup
     la = data.live_action if data.live_action is not None else obj.live_action
     pr = data.post_run_step if data.post_run_step is not None else obj.post_run_step
-    _validate_installer_sections(st, la, pr)
+    ic = data.install_command if data.install_command is not None else obj.install_command
+    uc = data.uninstall_command if data.uninstall_command is not None else obj.uninstall_command
+    _validate_installer_sections(st, la, pr, install_command=ic, uninstall_command=uc)
     _apply_update(obj, data)
     session.commit()
     session.refresh(obj)
