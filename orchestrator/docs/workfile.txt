@@ -1811,3 +1811,26 @@ Files changed:
   ~2319) printing the resolved out_folders + host + source
   ("target.output_folders" vs "default"). Next run's orchestrator log states
   exactly where writes were directed per target. No behavior change.
+
+2026-06-12 — infra/remote_executor.py (WinRMExecutor.upload: chunked inline fix)
+  Fixed "WinRM inline upload failed: The command line is too long" hit during a
+  Mode-1 verifier round-trip (CTE / s4wl2tstapp0008) on the uninstall-leg target
+  script. Root cause: the inline path used a single run_ps, which pywinrm wraps
+  as `powershell -encodedcommand <base64(utf16le(script))>` run through the
+  WinRM command shell (~8KB cmdline cap). The base64->script->utf16->base64
+  stack inflates ~3.5x, so the old _INLINE_LIMIT=4096 produced a ~14KB command
+  line for a 2-4KB file -> shell rejected it. Temp script-step files can't use
+  the >4KB HTTP-pull branch either (NamedTemporaryFile isn't under the
+  FastAPI-served orchestrator tree). Fix (scope: chunked-inline only, blast
+  radius = one method): (1) _INLINE_LIMIT 4096 -> 1800 (raw bytes for the safe
+  one-shot path); (2) new _CHUNK_B64=2000 + _upload_chunked_inline() that writes
+  the base64 to a .b64 staging file via Set-Content/Add-Content in <=2000-char
+  pieces (each well under the cmdline cap), then decodes server-side with
+  FromBase64String+WriteAllBytes, deletes the staging file, and size-verifies;
+  (3) extracted _served_rel_path() to gate HTTP pull strictly to files under the
+  orchestrator tree (returns None for temp files -> they chunk instead, removing
+  the old "requires orchestrator_url for files > 4KB" failure). HTTP-pull branch
+  otherwise unchanged (still used for package deploys). BOM-for-.ps1 handling
+  moved up so it applies on every path. Approach validated by the in-tree
+  prototype test_upload_chunk.py (CHUNK 2000). py_compile OK. Orchestrator
+  restart required to load the change.

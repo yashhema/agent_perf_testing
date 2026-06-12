@@ -166,13 +166,25 @@ class SSHExecutor(RemoteExecutor):
 class WinRMExecutor(RemoteExecutor):
     """WinRM-based remote executor using pywinrm.
 
-    File transfers use HTTP pull: the orchestrator serves files via a built-in
-    HTTP server, and the target downloads them with Invoke-WebRequest.  This
-    avoids WinRM's command-length limits and base64 encoding overhead.
-    For small files (< 4KB, e.g. scripts), inline base64 via run_ps is used.
+    File transfers pick a path by size and availability:
+      * tiny files (<= _INLINE_LIMIT) -> one-shot inline base64 via run_ps;
+      * larger files served under the orchestrator tree -> HTTP pull
+        (Invoke-WebRequest), when orchestrator_url is set;
+      * everything else (e.g. temp script-step files, or no orchestrator_url)
+        -> chunked inline base64 (Set-Content/Add-Content in <= _CHUNK_B64
+        pieces, decoded on the target).
+
+    Why so small a one-shot limit: pywinrm's run_ps wraps the script as
+    `powershell -encodedcommand <base64(utf16le(script))>` and runs THAT through
+    the WinRM command shell, which caps the command line at ~8KB.  The encoding
+    stack (inner base64 -> UTF-16LE -> outer base64) inflates the payload ~3.5x,
+    so a ~4KB file produces a ~14KB command line and the shell rejects it with
+    "The command line is too long".  Keeping the one-shot path under ~1.8KB of
+    raw content stays safely below that ceiling; larger files chunk instead.
     """
 
-    _INLINE_LIMIT = 4096  # files smaller than this use inline base64
+    _INLINE_LIMIT = 1800   # raw bytes uploadable in a single run_ps (see above)
+    _CHUNK_B64 = 2000      # base64 chars per Set-/Add-Content call when chunking
 
     def __init__(self, host: str, username: str, password: str, port: int = 5985,
                  use_ssl: bool = False, orchestrator_url: str | None = None):
@@ -213,15 +225,15 @@ class WinRMExecutor(RemoteExecutor):
         # Ensure parent directory exists
         self._session.run_ps(f"New-Item -ItemType Directory -Force -Path '{parent}' | Out-Null")
 
-        file_size = os.path.getsize(local_path)
+        with open(local_path, "rb") as f:
+            content = f.read()
+        # Add UTF-8 BOM for .ps1 files so PowerShell 5.1 parses them correctly
+        if local_path.endswith(".ps1") and not content.startswith(b"\xef\xbb\xbf"):
+            content = b"\xef\xbb\xbf" + content
 
-        if file_size <= self._INLINE_LIMIT:
-            # Small file: inline base64 via run_ps
-            with open(local_path, "rb") as f:
-                content = f.read()
-            # Add UTF-8 BOM for .ps1 files so PowerShell 5.1 parses them correctly
-            if local_path.endswith(".ps1") and not content.startswith(b"\xef\xbb\xbf"):
-                content = b"\xef\xbb\xbf" + content
+        if len(content) <= self._INLINE_LIMIT:
+            # Tiny file: one-shot inline base64 via run_ps (stays under the
+            # ~8KB WinRM command-line limit; see class docstring).
             encoded = base64.b64encode(content).decode("ascii")
             result = self._session.run_ps(
                 f"[IO.File]::WriteAllBytes('{rp}', [Convert]::FromBase64String('{encoded}'))"
@@ -229,30 +241,15 @@ class WinRMExecutor(RemoteExecutor):
             if result.status_code != 0:
                 raise IOError(f"WinRM inline upload failed: {result.std_err.decode()}")
             logger.debug("WinRM inline upload complete: %d bytes", len(content))
-        else:
-            # Large file: target pulls from orchestrator HTTP server
-            if not self._orchestrator_url:
-                raise IOError(
-                    "WinRM upload requires orchestrator_url for files > 4KB. "
-                    "Set orchestrator_url when creating WinRMExecutor."
-                )
-            # Build URL from local_path relative to orchestrator root.
-            # FastAPI mounts:
-            #   artifacts/packages/*  -> /packages/*
-            #   prerequisites/*       -> /prerequisites/*
-            # So we map the local path to the correct URL mount.
-            from pathlib import Path
-            local_p = Path(local_path).resolve()
-            parts = local_p.parts
-            try:
-                orch_idx = parts.index("orchestrator")
-                rel_path = "/".join(parts[orch_idx + 1:])
-            except ValueError:
-                rel_path = local_p.name
-            # Map artifacts/packages/X -> /packages/X (FastAPI mount)
-            if rel_path.startswith("artifacts/packages/"):
-                rel_path = rel_path.replace("artifacts/packages/", "packages/", 1)
-            url = f"{self._orchestrator_url}/{rel_path}"
+            return
+
+        # Larger file. Prefer HTTP pull when the file lives under the
+        # orchestrator's served tree (package deploys) and orchestrator_url is
+        # set; otherwise fall back to chunked inline base64, which needs no HTTP
+        # server and never exceeds the command-line limit (temp script steps).
+        served_rel = self._served_rel_path(local_path) if self._orchestrator_url else None
+        if served_rel is not None:
+            url = f"{self._orchestrator_url}/{served_rel}"
             logger.info("WinRM HTTP pull: %s -> %s", url, rp)
             result = self._session.run_ps(
                 f"Invoke-WebRequest -Uri '{url}' -OutFile '{rp}' -UseBasicParsing"
@@ -262,11 +259,80 @@ class WinRMExecutor(RemoteExecutor):
             # Verify file size
             result = self._session.run_ps(f"(Get-Item '{rp}').Length")
             remote_size = int(result.std_out.decode().strip())
-            if remote_size != file_size:
+            if remote_size != len(content):
                 raise IOError(
-                    f"WinRM upload size mismatch: local={file_size}, remote={remote_size}"
+                    f"WinRM upload size mismatch: local={len(content)}, remote={remote_size}"
                 )
-            logger.debug("WinRM HTTP upload complete: %d bytes", file_size)
+            logger.debug("WinRM HTTP upload complete: %d bytes", len(content))
+            return
+
+        # Chunked inline base64: write the base64 string to a .b64 file on the
+        # target in <= _CHUNK_B64 pieces, then decode it server-side. base64's
+        # alphabet contains no characters that are special inside a single-quoted
+        # PowerShell string, so no escaping is required.
+        self._upload_chunked_inline(content, rp)
+
+    @staticmethod
+    def _served_rel_path(local_path: str) -> str | None:
+        """Map a local path under the orchestrator tree to its HTTP-served
+        relative path, or None if the file is not under that tree (e.g. a temp
+        script-step file), in which case the caller must not use HTTP pull.
+
+        FastAPI mounts: artifacts/packages/* -> /packages/* ; prerequisites/* ->
+        /prerequisites/*.
+        """
+        from pathlib import Path
+        parts = Path(local_path).resolve().parts
+        try:
+            orch_idx = parts.index("orchestrator")
+        except ValueError:
+            return None
+        rel_path = "/".join(parts[orch_idx + 1:])
+        if rel_path.startswith("artifacts/packages/"):
+            rel_path = rel_path.replace("artifacts/packages/", "packages/", 1)
+        return rel_path
+
+    def _upload_chunked_inline(self, content: bytes, rp: str) -> None:
+        """Upload `content` to remote path `rp` via chunked inline base64."""
+        import base64
+        encoded = base64.b64encode(content).decode("ascii")
+        b64_remote = rp + ".b64"
+        chunks = [encoded[i:i + self._CHUNK_B64]
+                  for i in range(0, len(encoded), self._CHUNK_B64)] or [""]
+        # First chunk creates/overwrites the staging file; rest append.
+        result = self._session.run_ps(
+            f"Set-Content -Path '{b64_remote}' -Value '{chunks[0]}' -NoNewline"
+        )
+        if result.status_code != 0:
+            raise IOError(f"WinRM chunked upload failed (chunk 0): {result.std_err.decode()}")
+        for i, chunk in enumerate(chunks[1:], 1):
+            result = self._session.run_ps(
+                f"Add-Content -Path '{b64_remote}' -Value '{chunk}' -NoNewline"
+            )
+            if result.status_code != 0:
+                raise IOError(
+                    f"WinRM chunked upload failed (chunk {i}): {result.std_err.decode()}"
+                )
+        # Decode the staging file into the real target and remove it.
+        result = self._session.run_ps(
+            f"$b64 = Get-Content -Path '{b64_remote}' -Raw; "
+            f"[IO.File]::WriteAllBytes('{rp}', [Convert]::FromBase64String($b64)); "
+            f"Remove-Item '{b64_remote}' -Force"
+        )
+        if result.status_code != 0:
+            raise IOError(f"WinRM chunked decode failed: {result.std_err.decode()}")
+        # Verify size.
+        result = self._session.run_ps(f"(Get-Item '{rp}').Length")
+        try:
+            remote_size = int(result.std_out.decode().strip())
+        except (ValueError, AttributeError):
+            remote_size = -1
+        if remote_size != len(content):
+            raise IOError(
+                f"WinRM chunked upload size mismatch: local={len(content)}, remote={remote_size}"
+            )
+        logger.debug("WinRM chunked inline upload complete: %d bytes in %d chunk(s)",
+                     len(content), len(chunks))
 
     def download(self, remote_path: str, local_path: str) -> None:
         logger.debug("WinRM download %s:%s -> %s", self._host, remote_path, local_path)
