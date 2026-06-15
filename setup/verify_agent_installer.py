@@ -59,7 +59,6 @@ from __future__ import annotations
 import os
 import re
 import sys
-import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -1084,7 +1083,7 @@ def main():
             )
             return executor_box[0]
 
-        def _uninstall_reboot_handler(wait_sec, _server=server):
+        def _uninstall_reboot_handler_rt(wait_sec, _server=server):
             from orchestrator.core.baseline_execution import (
                 POST_POWER_GRACE_SEC, wait_for_ssh,
             )
@@ -1324,7 +1323,7 @@ def main():
                     installer.uninstall_command,
                     executor=executor_box[0], placeholders=placeholders,
                     log_dir=d, timeout_sec=timeout,
-                    reboot_handler=_uninstall_reboot_handler,
+                    reboot_handler=_uninstall_reboot_handler_rt,
                     **_param_injection_kwargs(session, server, agent, cred, cred_path),
                 ),
             )

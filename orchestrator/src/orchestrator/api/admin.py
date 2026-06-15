@@ -42,7 +42,7 @@ from orchestrator.api.schemas import (
     AgentParametersWrite,
     TestBatchSubmitRequest, TestBatchResponse,
     TestBatchSnapshotStatusResponse, TestBatchChildRunResponse,
-    TestBatchDetailResponse, TestBatchPrecheckError, TestBatchLogEntry,
+    TestBatchDetailResponse, TestBatchLogEntry,
     TestBatchAgentStepResponse,
 )
 from orchestrator.models.database import SessionLocal, get_session
@@ -275,7 +275,6 @@ def lookup_infra_ref(data: LookupInfraRefRequest, session: Session = Depends(get
     Returns 404 if no match, 409 if multiple match.
     """
     import os
-    from orchestrator.config.settings import load_config
     from orchestrator.config.credentials import CredentialsStore
     from orchestrator.infra.hypervisor import create_hypervisor_provider
 
@@ -402,7 +401,6 @@ def _revert_to_os_bg(server_id: int):
     TOTAL = 5
     session = SessionLocal()
     try:
-        from orchestrator.config.settings import load_config
         from orchestrator.config.credentials import CredentialsStore
         from orchestrator.core.baseline_execution import post_revert_wait_for_ssh
         from orchestrator.infra.hypervisor import create_hypervisor_provider
@@ -446,7 +444,6 @@ def _revert_to_os_bg(server_id: int):
                 _os.path.abspath(__file__))))),
             "config", "orchestrator.yaml",
         )
-        config = load_config(config_path)
         cred_path = _os.path.join(_os.path.dirname(config_path), "credentials.json")
         credentials = CredentialsStore(cred_path)
         hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
@@ -654,7 +651,7 @@ def probe_server_hardware(
 
     from orchestrator.config.credentials import CredentialsStore
     from orchestrator.infra.remote_executor import create_executor
-    import os, re
+    import os
 
     config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))))), "config", "orchestrator.yaml")
@@ -857,7 +854,7 @@ def verify_server(
         # Firewall 8080
         fw_ok, fw_detail = _check_firewall_8080()
         if not fw_ok and auto_fix:
-            fix_r = _open_firewall_inline(executor, os_family, port=8080)
+            _open_firewall_inline(executor, os_family, port=8080)
             fixes_applied.append("firewall_8080")
             fw_ok, fw_detail = _check_firewall_8080()
         suffix = ""
@@ -916,7 +913,6 @@ def verify_server(
             for path in subdirs:
                 ok, raw = _test_path(path)
                 fix_msg = ""
-                fixed_here = False
                 if not ok and auto_fix and root_ok:
                     mk = executor.execute(
                         f'powershell -Command "New-Item -ItemType Directory -Force -Path \'{path}\' '
@@ -925,7 +921,6 @@ def verify_server(
                     mk_out = (mk.stdout or "").strip()
                     mk_err = (mk.stderr or "").strip()
                     fixes_applied.append(f"mkdir:{path}")
-                    fixed_here = True
                     ok, raw = _test_path(path)
                     if not ok:
                         fix_msg = f" (fix tried: out='{mk_out[:60]}' err='{mk_err[:60]}')"
@@ -1017,31 +1012,11 @@ def verify_server(
             "fixes_applied": fixes_applied}
 
 
-@router.post("/servers/{server_id}/delete-all")
-def delete_all_snapshots_and_tests(
-    server_id: int,
-    session: Session = Depends(get_session),
-):
-    """Delete all snapshots (hypervisor + DB) and test cases for a server."""
-    server = session.get(ServerORM, server_id)
-    if not server:
-        raise HTTPException(status_code=404, detail="Server not found")
-
-    current = _prepare_status.get(server_id, {})
-    if current.get("state") == "preparing":
-        raise HTTPException(status_code=409, detail="Operation already in progress for this server")
-
-    _prepare_status[server_id] = {
-        "state": "preparing", "step": "0/2", "step_name": "Starting delete all...", "error": None,
-    }
-
-    thread = threading.Thread(
-        target=_delete_all_bg,
-        args=(server_id,),
-        daemon=True,
-    )
-    thread.start()
-    return {"status": "started", "server_id": server_id}
+# NOTE: the old POST /servers/{server_id}/delete-all endpoint was removed — it
+# referenced a deleted _delete_all_bg background fn (dangling since the Prepare
+# UI redesign, commit 1be6517) and had no frontend caller. Its "delete all
+# snapshots + tests" behaviour now lives in the unified prepare endpoint via the
+# delete_all_snapshots toggle (-> _prepare_snapshot_bg(delete_all=True)).
 
 
 @router.get("/servers/{server_id}/prepare-status")
@@ -1060,12 +1035,10 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
     session = SessionLocal()
 
     try:
-        from orchestrator.config.settings import load_config
         from orchestrator.config.credentials import CredentialsStore
         from orchestrator.infra.hypervisor import create_hypervisor_provider
         from orchestrator.infra.remote_executor import create_executor
-        from orchestrator.core.baseline_execution import wait_for_ssh
-        import os, re, time
+        import os, time
 
         server = session.get(ServerORM, server_id)
         lab = session.get(LabORM, server.lab_id)
@@ -1074,7 +1047,6 @@ def _prepare_snapshot_bg(server_id: int, delete_all: bool, take_snapshot: bool =
         # Load config and credentials
         config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))))), "config", "orchestrator.yaml")
-        config = load_config(config_path)
         cred_path = os.path.join(os.path.dirname(config_path), "credentials.json")
         credentials = CredentialsStore(cred_path)
 
@@ -1407,7 +1379,6 @@ def _prepare_only_bg(server_id: int):
     TOTAL = 6
     session = SessionLocal()
     try:
-        from orchestrator.config.settings import load_config
         from orchestrator.config.credentials import CredentialsStore
         from orchestrator.core.baseline_execution import wait_for_ssh
         from orchestrator.infra.remote_executor import create_executor
@@ -1431,7 +1402,6 @@ def _prepare_only_bg(server_id: int):
                                    username=cred.username, password=cred.password)
         try:
             _update_status(server_id, f"2/{TOTAL}", "Detecting OS info...")
-            import re
             if os_family == "linux":
                 result = executor.execute("cat /etc/os-release 2>/dev/null | grep -E '^(ID|VERSION_ID)='")
                 os_info = {}

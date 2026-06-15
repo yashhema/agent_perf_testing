@@ -6,7 +6,6 @@ RemoteExecutor interface with factory based on os_family:
 """
 
 import abc
-import io
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -79,7 +78,6 @@ class SSHExecutor(RemoteExecutor):
         logger.info("SSH connected to %s@%s:%d", username, host, port)
 
     def _get_sftp(self):
-        import paramiko
         if self._sftp is None:
             self._sftp = self._client.open_sftp()
         return self._sftp
@@ -219,7 +217,7 @@ class WinRMExecutor(RemoteExecutor):
 
     def upload(self, local_path: str, remote_path: str) -> None:
         logger.debug("WinRM upload %s -> %s:%s", local_path, self._host, remote_path)
-        import os, base64
+        import base64
         rp = remote_path.replace("\\", "/")
         parent = rp.rsplit("/", 1)[0]
         # Ensure parent directory exists

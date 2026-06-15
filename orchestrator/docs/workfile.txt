@@ -1923,3 +1923,24 @@ Files changed:
   resolution; verified with pyflakes (no undefined names in changed code) + an
   end-to-end stubbed call of the helper (returns all 8 kwargs, file_archive_url
   resolves).
+
+2026-06-12 — lint cleanup: zero pyflakes findings across all touched files
+  After the make_file_archive_url NameError, swept all files I've touched with
+  pyflakes (py_compile misses name-resolution issues). Fixed:
+  - admin.py: removed DEAD endpoint POST /servers/{id}/delete-all
+    (delete_all_snapshots_and_tests) — it referenced a deleted _delete_all_bg
+    background fn (dangling since the Prepare-UI redesign 1be6517) and had NO
+    frontend caller; its behaviour lives in the unified prepare endpoint
+    (delete_all_snapshots toggle -> _prepare_snapshot_bg(delete_all=True)). This
+    was a latent NameError. Also removed unused imports (TestBatchPrecheckError,
+    load_config x3, re x3, wait_for_ssh) and unused locals (config x2, fix_r ->
+    bare call, fixed_here).
+  - remote_executor.py: removed unused `io` (module), redundant local
+    `import paramiko` in _get_sftp (SSH __init__/reconnect still import+use it),
+    and `os` from WinRMExecutor.upload (no longer needed after the chunked-upload
+    refactor read content directly).
+  - verify_agent_installer.py: removed unused `time`; renamed the round-trip
+    uninstall reboot handler to _uninstall_reboot_handler_rt (it shadowed the
+    uninstall-only one in main() scope — pyflakes "redefinition").
+  - test_batch_worker.py: removed unused `json`.
+  Verified: `python -m pyflakes` = CLEAN and `py_compile` = OK on all 5 files.

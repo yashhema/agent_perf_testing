@@ -19,7 +19,6 @@ Any failure -> batch fails -> cancel pending work. Cancellation check
 runs between agent_sets.
 """
 
-import json
 import logging
 import os
 import re
