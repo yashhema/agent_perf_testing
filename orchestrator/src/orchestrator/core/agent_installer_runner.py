@@ -356,8 +356,18 @@ def run_command_list(
                       if (is_orch and cred_types) else param_types)
 
         body = obj["cmd"] if kind == "command" else obj["script"]
+        # Injected runtime values are usable BOTH as env vars (script preamble /
+        # $VAR / %VAR%) AND as {placeholders} in the body. step_env is
+        # context-aware: target steps don't include creds/host, so {target_host}
+        # / {winrmuser} / {winrmpassword} only resolve in where=orchestrator
+        # steps (matching the env behaviour). file_archive_url, MONITORED_DIRS_JSON,
+        # AGENT_PARAMS_JSON and per-key params resolve in both. Operator-defined
+        # {placeholders} (e.g. {agent_package}) still win on name clash is avoided
+        # since reserved env keys can't be user datakeys. Any secret pulled in via
+        # a placeholder is masked from all logs/saved copies via redact_values.
+        eff_placeholders = {**placeholders, **step_env}
         try:
-            substituted, redacted = _substitute(body, placeholders, secrets)
+            substituted, redacted = _substitute(body, eff_placeholders, secrets)
         except CommandValidationError as e:
             result.success = False
             result.failed_index = index
@@ -458,7 +468,10 @@ def run_command_list(
                     ext = ".txt"
                 try:
                     sp = log_dir / f"{index}.script{ext}"
-                    sp.write_text(full, encoding="utf-8")
+                    # Redact secrets that a {placeholder} may have inlined into
+                    # the body, so they don't land on disk. _redact preserves
+                    # line count, so traceback line mapping still holds.
+                    sp.write_text(_redact(full, redact_values), encoding="utf-8")
                     script_path = str(sp)
                 except Exception as e:  # noqa: BLE001
                     logger.debug("step script persistence failed: %s", e)
@@ -479,7 +492,7 @@ def run_command_list(
         result.executions.append(CommandExecution(
             index=index, where=where, kind=kind,
             cmd_pre_sub=body,
-            cmd_redacted=(redacted if kind == "command"
+            cmd_redacted=(_redact(redacted, redact_values) if kind == "command"
                           else f"<{obj['language']} script>"),
             exit_code=cmd_result.exit_code,
             stdout=stdout, stderr=stderr,

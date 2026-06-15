@@ -1944,3 +1944,27 @@ Files changed:
     uninstall-only one in main() scope — pyflakes "redefinition").
   - test_batch_worker.py: removed unused `json`.
   Verified: `python -m pyflakes` = CLEAN and `py_compile` = OK on all 5 files.
+
+2026-06-12 — install/uninstall: injected runtime values usable as {placeholders} too
+  Operator error: "command references {target_host} but no such placeholder /
+  built-in exists" — the install runner had TWO disjoint namespaces: {placeholders}
+  (_substitute: agent_package/agent_extract_dir/script_package/{secret:*}) vs
+  injected ENV values (target_host, winrm/linux creds, file_archive_url,
+  MONITORED_DIRS_JSON, AGENT_PARAMS_JSON, per-key params). {target_host} is env-only,
+  so it failed substitution. Fix (run_command_list, per user "do both"): merge the
+  per-step injected env into the placeholder map (eff_placeholders =
+  {**placeholders, **step_env}) so every injected value works as {name} AND as an
+  env var/preamble var. Context-aware: target steps don't include creds/host, so
+  {target_host}/{winrmuser}/{winrmpassword} only resolve in where=orchestrator
+  steps (matches env behaviour); file_archive_url/MONITORED_DIRS/params resolve in
+  both. Secret-safety hardened: cmd_redacted now _redact()s the substituted form,
+  and the saved {index}.script copy is _redact()ed before write, so a secret pulled
+  in via a placeholder is masked in all logs/disk while the REAL command/script
+  still gets the real value. Verified: {target_host}/{file_archive_url}/{winrmpassword}
+  resolve on an orchestrator step (pw masked in cmd_redacted/executed_cmd/stdout,
+  real value used at run); {target_host} on a target step correctly errors.
+  Scope: install/uninstall only (run_command_list). SingleTime/Live Action
+  (run_step_list) still use env/preamble vars only — adding {} substitution to
+  those existing script bodies risks breaking scripts that contain literal braces
+  (dicts/f-strings). UI placeholder-help text updated to list all the new names.
+  pyflakes CLEAN + py_compile OK.

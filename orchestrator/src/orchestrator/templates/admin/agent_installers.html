@@ -153,12 +153,23 @@
 
         <!-- Placeholder help -->
         <div class="alert alert-light py-2 mb-3" style="font-size:.82rem">
-          <strong>Step placeholders:</strong>
+          <strong>Step placeholders</strong> (install/uninstall) — resolved at execution time, and also available as environment variables:
           <code>{agent_package}</code>,
           <code>{agent_extract_dir}</code>,
           <code>{script_package}</code>,
-          <code>{script_extract_dir}</code>
-          — resolved at execution time. Each step's <code>cmd</code> is substituted verbatim.
+          <code>{script_extract_dir}</code>,
+          <code>{file_archive_url}</code>,
+          <code>{MONITORED_DIRS_JSON}</code>,
+          <code>{AGENT_PARAMS_JSON}</code> + your per-agent params, and <code>{secret:NAME}</code>.
+          <br>
+          <strong>where=orchestrator steps</strong> additionally get
+          <code>{target_host}</code>,
+          <code>{winrmuser}</code>/<code>{winrmpassword}</code> (Windows) or
+          <code>{linuxuser}</code>/<code>{linuxpassword}</code> (Linux), so an
+          orchestrator-side step can reach the target. These are <em>not</em>
+          available to <code>where=target</code> steps. Secrets are masked in logs.
+          You may also reference any of these as env vars (<code>$name</code> /
+          <code>%name%</code>, or the typed preamble variable in a script step).
         </div>
 
         <!-- Section 4: Install Steps -->
