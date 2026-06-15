@@ -734,6 +734,7 @@ def _param_injection_kwargs(session, server, agent, cred, cred_path):
         AgentParameterStore, build_injection, default_store_path,
     )
     from orchestrator.services.agent_set_config import derive_directories_for_agent
+    from orchestrator.core.agent_installer_runner import make_file_archive_url
     os_family = server.os_family.value if server.os_family else "linux"
     store = AgentParameterStore(default_store_path(cred_path))
     env, ptypes, redact = build_injection(store, agent.id)

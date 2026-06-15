@@ -1911,3 +1911,15 @@ Files changed:
   where=target COMMAND that references %VAR% of an injected param on the SAME
   line won't see it (cmd parse-time expansion) — consume params via a script
   step (preamble) or a child process instead. Orchestrator restart required.
+
+2026-06-12 — verify_agent_installer.py (_param_injection_kwargs NameError fix)
+  Runtime NameError on the install stage: 'make_file_archive_url' is not defined.
+  My new module-level helper _param_injection_kwargs referenced it as a global,
+  but in this script make_file_archive_url is imported LOCALLY inside main()
+  (the script sets sys.path before importing orchestrator). Fix: add
+  `from orchestrator.core.agent_installer_runner import make_file_archive_url`
+  to the helper's local imports (alongside AgentParameterStore/build_injection/
+  derive_directories_for_agent). py_compile passes syntax but not name
+  resolution; verified with pyflakes (no undefined names in changed code) + an
+  end-to-end stubbed call of the helper (returns all 8 kwargs, file_archive_url
+  resolves).
