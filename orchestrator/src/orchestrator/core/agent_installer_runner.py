@@ -363,23 +363,30 @@ def run_command_list(
                       if (is_orch and cred_types) else param_types)
 
         body = obj["cmd"] if kind == "command" else obj["script"]
-        # Injected runtime values are usable BOTH as env vars (script preamble /
-        # $VAR / %VAR%) AND as {placeholders} in the body. step_env is
-        # context-aware: target steps don't include creds/host, so {target_host}
-        # / {winrmuser} / {winrmpassword} only resolve in where=orchestrator
-        # steps (matching the env behaviour). file_archive_url, MONITORED_DIRS_JSON,
-        # AGENT_PARAMS_JSON and per-key params resolve in both. Operator-defined
-        # {placeholders} (e.g. {agent_package}) still win on name clash is avoided
-        # since reserved env keys can't be user datakeys. Any secret pulled in via
-        # a placeholder is masked from all logs/saved copies via redact_values.
-        eff_placeholders = {**placeholders, **step_env}
-        try:
-            substituted, redacted = _substitute(body, eff_placeholders, secrets)
-        except CommandValidationError as e:
-            result.success = False
-            result.failed_index = index
-            result.failure_reason = str(e)
-            return result
+        if kind == "command":
+            # {placeholder} substitution applies to COMMAND bodies only. Injected
+            # runtime values resolve as {name} too (step_env merged in), so both
+            # {target_host} and {agent_package} work. step_env is context-aware
+            # (target steps omit creds/host). Secrets pulled in via a placeholder
+            # are masked from all logs/saved copies via redact_values.
+            try:
+                substituted, redacted = _substitute(
+                    body, {**placeholders, **step_env}, secrets)
+            except CommandValidationError as e:
+                result.success = False
+                result.failed_index = index
+                result.failure_reason = str(e)
+                return result
+        else:
+            # SCRIPT bodies are NEVER placeholder-substituted — script source
+            # legitimately contains { } (f-strings, dicts, format specs, e.g.
+            # `{exc}`), which would otherwise be misread as placeholders. Scripts
+            # receive EVERY value via the environment + the typed preamble. Make
+            # the install placeholders (agent_package etc.) available to scripts
+            # as env vars too, alongside the injected runtime dictionary.
+            substituted = body
+            redacted = body
+            step_env = {**placeholders, **step_env}
 
         # Visibility (redacted): the injected env + the actual executed command.
         redacted_env = {k: _redact(str(v), redact_values)

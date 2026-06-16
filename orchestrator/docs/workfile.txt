@@ -1984,3 +1984,18 @@ Files changed:
   correctly errors on a target step. UI placeholder-help updated (target_host
   moved to the both-contexts list; creds called out as orchestrator-only).
   pyflakes CLEAN + py_compile OK.
+
+2026-06-12 — FIX (regression): never run {placeholder} substitution on SCRIPT bodies
+  Operator hit "command references {exc} but no such placeholder exists" from a
+  python install/uninstall SCRIPT step containing `except Exception as exc:
+  ...{exc}`. Root cause: run_command_list ran _substitute on BOTH command AND
+  script bodies (introduced with the install-steps feature), and script source
+  legitimately contains { } (f-strings, dicts, format specs) → _substitute
+  misreads them as placeholders and fails. Fix: substitution applies to COMMAND
+  bodies ONLY. SCRIPT bodies are passed through verbatim; scripts receive every
+  value (injected runtime dict + install placeholders like agent_package) via the
+  ENVIRONMENT + typed preamble instead (brace-safe). This matches run_step_list
+  (SingleTime/Live Action), which never substituted scripts. Verified: a python
+  script body with {exc}, an f-string, and a dict runs clean and reads
+  target_host/file_archive_url from env; a command step still substitutes
+  {target_host}. pyflakes CLEAN + py_compile OK.
