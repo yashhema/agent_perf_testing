@@ -742,11 +742,19 @@ def _validate_step(obj: Any, index: int) -> dict:
 def _build_preamble(language: str, param_types: Dict[str, str]) -> str:
     """Generate a language preamble that reads each parameter from the
     environment into a native, typed variable. bash needs none (env is
-    already present)."""
-    if not param_types:
-        return ""
+    already present).
+
+    For python the preamble ALWAYS begins with `from __future__ import
+    annotations` (even when there are no params) so operator scripts may use
+    modern annotation syntax (`list[str]`, `dict[...]`, `X | Y`) even when the
+    orchestrator/target runs an older python (<3.9): annotations become lazy
+    strings and are never evaluated at runtime. It must be the file's first
+    statement, which is exactly why it has to live in the generated preamble —
+    an operator can't place it above the preamble themselves."""
+    param_types = param_types or {}
     if language == "python":
-        lines = ["import os as _os, json as _json"]
+        lines = ["from __future__ import annotations",
+                 "import os as _os, json as _json"]
         for key, dt in param_types.items():
             if dt == "int":
                 lines.append(f'{key} = int(_os.environ["{key}"]) if _os.environ.get("{key}", "") != "" else None')
@@ -758,6 +766,8 @@ def _build_preamble(language: str, param_types: Dict[str, str]) -> str:
                 lines.append(f'{key} = _os.environ.get("{key}")')
         return "\n".join(lines) + "\n# ---- operator script below ----\n"
     if language == "powershell":
+        if not param_types:
+            return ""
         lines = []
         for key, dt in param_types.items():
             if dt == "int":

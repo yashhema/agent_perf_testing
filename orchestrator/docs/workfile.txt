@@ -2013,3 +2013,26 @@ Files changed:
   traceback) now appears directly in orchestrator.log. Verified: a raising
   orchestrator python script logs its full Traceback at ERROR. pyflakes CLEAN +
   py_compile OK.
+
+2026-06-16 — fix CTE install failure: emit `from __future__ import annotations` in python preamble
+  Inline failure logging (dbef768) surfaced the real cause of the looping test
+  run: install_command[0] (where=orchestrator python script, the CTE registration)
+  crashed instantly with:
+    File "/tmp/...py", line 36: def _extract_items(body: Any, keys: list[str]) -> list[dict]:
+    TypeError: 'type' object is not subscriptable
+  i.e. PEP 585 builtin generics (list[str], dict[...]) evaluated at runtime require
+  python 3.9+, but the orchestrator runs where=orchestrator python steps via a
+  subprocess python3 that's older (3.7/3.8). The verifier "works" because the
+  operator runs it with a newer python. The operator can't self-fix with
+  `from __future__ import annotations` because the generated preamble is prepended
+  (the future import would no longer be the file's first statement). Fix:
+  _build_preamble now ALWAYS begins the python preamble with
+  `from __future__ import annotations` (even with no params), making all
+  annotations lazy strings → modern annotation syntax works on python 3.7+ without
+  changing the interpreter or the script's available deps (script already ran to
+  line 36, so deps are present). preamble_lines auto-accounts for the extra line,
+  so traceback->operator-line mapping stays correct. Verified: future import is the
+  first line (with/without params); a script using list[str]/list[dict] runs clean.
+  CAVEAT: if the orchestrator python3 were 3.6 the future import itself would fail,
+  but modern FastAPI/uvicorn (the running service) needs >=3.8, so this is safe.
+  pyflakes CLEAN + py_compile OK.
