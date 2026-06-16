@@ -2036,3 +2036,20 @@ Files changed:
   CAVEAT: if the orchestrator python3 were 3.6 the future import itself would fail,
   but modern FastAPI/uvicorn (the running service) needs >=3.8, so this is safe.
   pyflakes CLEAN + py_compile OK.
+
+2026-06-16 — run where=orchestrator python steps under sys.executable (not bare python3)
+  After the future-import preamble fix, the operator still failed — now on
+  `from __future__ import annotations` itself. Cause confirmed by operator: host
+  has `python` = 3.11 (what the orchestrator service runs under) but `python3` =
+  3.6.8, and _run_orchestrator_script invoked bare `python3` (via _interp_and_ext)
+  → 3.6.8, which lacks `from __future__ import annotations` (3.7+) and PEP 585
+  generics. Fix: _run_orchestrator_script now runs python steps under
+  `sys.executable` (the SAME interpreter as the orchestrator service, e.g. 3.11),
+  so where=orchestrator scripts match the service's python version + packages.
+  Other languages keep their PATH interpreter; where=target python is unchanged
+  (uses the target's python). Added `import sys`. The future-import preamble
+  (be228d2) stays — harmless on 3.9+, helpful on 3.8. Verified: an orchestrator
+  python step now reports running under sys.executable. NOTE: the operator script's
+  deps must exist in the service's python env (they ran under system py3.6 before;
+  if missing under 3.11 the inline log will show ImportError → pip install into the
+  service venv). pyflakes CLEAN + py_compile OK.

@@ -41,6 +41,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -837,13 +838,22 @@ def _run_orchestrator_with_env(cmd: str, env: Dict[str, str],
 def _run_orchestrator_script(full_script: str, language: str, env: Dict[str, str],
                              timeout_sec: int) -> CommandResult:
     interp, ext = _interp_and_ext(language, _orchestrator_os())
+    # where=orchestrator python steps must run under the SAME interpreter as the
+    # orchestrator service (sys.executable), NOT a bare `python3` on PATH. On the
+    # host `python3` is often an old system python (e.g. 3.6.8) that lacks
+    # `from __future__ import annotations` / PEP 585 generics, while the service
+    # runs a modern python (e.g. 3.11). Other languages keep their PATH interp.
+    if language == "python":
+        argv0 = [sys.executable]
+    else:
+        argv0 = interp.split()
     full_env = os.environ.copy()
     full_env.update(env or {})
     tmp = tempfile.NamedTemporaryFile("w", suffix=ext, delete=False, encoding="utf-8")
     try:
         tmp.write(full_script)
         tmp.close()
-        argv = interp.split() + [tmp.name]
+        argv = argv0 + [tmp.name]
         proc = subprocess.run(argv, env=full_env, capture_output=True,
                               text=True, timeout=timeout_sec)
         return CommandResult(exit_code=proc.returncode,
