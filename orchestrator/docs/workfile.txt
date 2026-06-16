@@ -1999,3 +1999,17 @@ Files changed:
   script body with {exc}, an f-string, and a dict runs clean and reads
   target_host/file_archive_url from env; a command step still substitutes
   {target_host}. pyflakes CLEAN + py_compile OK.
+
+2026-06-16 — diagnosability: log step failure reason + stdout/stderr inline
+  Operator: test fails on "install command" but the orchestrator log "doesn't
+  tell anything". Cause: on a step failure with on_failure=abort (the default),
+  run_command_list / run_step_list returned immediately and logged NOTHING about
+  why — stdout/stderr only went to the saved step files (artifacts/batch_logs/.../
+  {index}.stderr), which are easy to miss. Fix (additive logging, no behaviour
+  change): on any step failure both runners now logger.error the failure_reason +
+  where/kind/exit + the (redacted) stdout and stderr (and script path for script
+  steps); on success, a brief "command[N] exit=E ok" INFO line. So a failed
+  install/uninstall/SingleTime/Live-Action step's real error (e.g. a python
+  traceback) now appears directly in orchestrator.log. Verified: a raising
+  orchestrator python script logs its full Traceback at ERROR. pyflakes CLEAN +
+  py_compile OK.

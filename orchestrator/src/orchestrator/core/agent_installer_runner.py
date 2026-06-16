@@ -519,14 +519,25 @@ def run_command_list(
         ))
 
         if failure_reason:
+            # Surface WHY inline in the orchestrator log (not just the saved
+            # step files), so a failed install/uninstall step is diagnosable
+            # without digging. stdout/stderr are already redacted.
+            logger.error(
+                "command[%d] FAILED (%s) where=%s kind=%s exit=%d%s\n"
+                "--- stdout ---\n%s\n--- stderr ---\n%s",
+                index, failure_reason, where, kind, cmd_result.exit_code,
+                (f" script={script_path}" if script_path else ""),
+                stdout or "(empty)", stderr or "(empty)",
+            )
             if obj["on_failure"] == "abort":
                 result.success = False
                 result.failed_index = index
                 result.failure_reason = failure_reason
                 return result
-            logger.warning("command[%d] failed (%s) but on_failure=continue; proceeding",
-                           index, failure_reason)
+            logger.warning("command[%d] on_failure=continue; proceeding past failure", index)
             continue  # do not run reboot handling for a failed step
+        logger.info("command[%d] exit=%d ok (%.2fs)", index, cmd_result.exit_code,
+                    result.executions[-1].duration_sec)
 
         # Multi-reboot: wait through the expected number of reboots before
         # running the next command. Each iteration recreates the executor.
@@ -1095,13 +1106,21 @@ def run_step_list(
         ))
 
         if failure_reason:
+            # Surface WHY inline (stdout/stderr already redacted) so a failed
+            # SingleTime/Live Action step is diagnosable from the log directly.
+            logger.error(
+                "step[%d] FAILED (%s) where=%s kind=%s exit=%d%s\n"
+                "--- stdout ---\n%s\n--- stderr ---\n%s",
+                index, failure_reason, where, st["kind"], res.exit_code,
+                (f" script={script_path}" if script_path else ""),
+                stdout or "(empty)", stderr or "(empty)",
+            )
             if st["on_failure"] == "abort":
                 result.success = False
                 result.failed_index = index
                 result.failure_reason = failure_reason
                 return result
-            logger.warning("step[%d] failed (%s) but on_failure=continue; proceeding",
-                           index, failure_reason)
+            logger.warning("step[%d] on_failure=continue; proceeding past failure", index)
 
     # Any continue-mode failures still mark the overall run as failed, but we
     # ran every step. Report the first failed index for diagnostics.
