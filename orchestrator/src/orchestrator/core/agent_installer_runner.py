@@ -332,12 +332,19 @@ def run_command_list(
         env[MONITORED_DIRS_ENV] = json.dumps(list(monitored_directories))
     if file_archive_url:
         env[FILE_ARCHIVE_URL_ENV] = file_archive_url
+    # target_host (the host address) is NOT a secret and is useful to BOTH
+    # target and orchestrator steps, so it goes in the base env (available
+    # everywhere as env var + {placeholder}). Only the CREDENTIALS stay
+    # orchestrator-only (via cred_env below) — we never ship the connection
+    # user/password to the target itself.
+    if target_host:
+        env["target_host"] = str(target_host)
     param_types = param_types or {}
     redact_values = list(redact_values or [])
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Target-connection vars for orchestrator-side steps (password redacted).
+    # Credentials for orchestrator-side steps only (password redacted).
     cred_env, cred_types, cred_redact = _orchestrator_credential_env(
         os_family, target_credential, target_host)
     if cred_redact:
@@ -956,6 +963,10 @@ def run_step_list(
         env[MONITORED_DIRS_ENV] = json.dumps(list(monitored_directories))
     if file_archive_url:
         env[FILE_ARCHIVE_URL_ENV] = file_archive_url
+    # target_host (host address, non-secret) available to BOTH target and
+    # orchestrator steps; only the credentials stay orchestrator-only.
+    if target_host:
+        env["target_host"] = str(target_host)
     param_types = param_types or {}
     redact_values = redact_values or []
     if log_dir is not None:

@@ -1968,3 +1968,19 @@ Files changed:
   those existing script bodies risks breaking scripts that contain literal braces
   (dicts/f-strings). UI placeholder-help text updated to list all the new names.
   pyflakes CLEAN + py_compile OK.
+
+2026-06-12 — fix: {target_host} still failed on where=target steps; make it available everywhere
+  After exposing injected values as placeholders, the operator still hit
+  "command references {target_host} but no such placeholder exists" — because
+  target_host was injected ONLY for where=orchestrator steps (it rode in the
+  credentials block, cred_env). A step defaults to where=target, so {target_host}
+  was unresolved there. Reproduced via run_command_list (target/None -> fail,
+  orchestrator -> ok). Fix: target_host (the host address, NOT a secret) now goes
+  in the BASE env of both run_command_list AND run_step_list, so it's available
+  to BOTH target and orchestrator steps as {placeholder} + env/preamble var. Only
+  the CREDENTIALS (winrm/linux user+password) remain orchestrator-only — never
+  shipped to the target. Verified: {target_host} resolves for where in
+  {None,target,orchestrator}; {winrmpassword} resolves+masked on orchestrator and
+  correctly errors on a target step. UI placeholder-help updated (target_host
+  moved to the both-contexts list; creds called out as orchestrator-only).
+  pyflakes CLEAN + py_compile OK.
