@@ -2120,3 +2120,27 @@ Net: a green verifier post-install stage now predicts a green run; the clean
 stages already matched clean_os_check. Standalone status_command stage (f) still
 runs separately so that health signal is still visible.
 pyflakes CLEAN + ast.parse OK.
+
+================================================================================
+2026-06-26  verify_running: process_enumeration.txt now states the command + what
+            it's searching for
+--------------------------------------------------------------------------------
+PROBLEM: process_enumeration.txt dumped the raw process table with no header — it
+  never said WHAT command produced it or WHICH service patterns the per-agent
+  probes were about to search for. Operator could not tell what to look for.
+
+CHANGE (2 files):
+  - orchestrator/src/orchestrator/services/agent_presence.py
+      Extracted build_enumerate_command(os_family) (the exact ps/Get-Process cmd
+      enumerate_processes runs) so callers can record it; enumerate_processes now
+      calls it (no drift).
+  - orchestrator/src/orchestrator/core/test_batch_worker.py
+      _verify_agents_running(): process_enumeration.txt now starts with a header:
+      the enumeration command run, the purpose, the detection os_str, and per
+      agent in the set its detection-rule service_regex(es) with os_regex
+      MATCH/SKIP verdict ("the per-agent probes will search for these patterns").
+      Then the raw table under a "===== raw process table =====" divider.
+      Imported build_enumerate_command; moved the AgentORM import above the loop
+      (and dropped the now-redundant in-loop import -> pyflakes shadow fix).
+pyflakes CLEAN + py_compile OK. (service-check side already got its full trace in
+the prior commit d216e76.)

@@ -213,19 +213,24 @@ def detect_all_agents(session, executor, server) -> List[AgentPresence]:
             for a in session.query(AgentORM).all()]
 
 
-def enumerate_processes(executor, os_family: str) -> str:
-    """Dump the full process table as plain text, for log/debug purposes.
-    Never raises — returns the exception string on failure.
-    """
+def build_enumerate_command(os_family: str) -> str:
+    """The exact process-listing command enumerate_processes() runs. Exposed so
+    callers can record it in the dump header ('what command produced this')."""
     if os_family == "windows":
-        cmd = (
+        return (
             'powershell -Command "'
             "Get-Process | Sort-Object -Property CPU -Descending | "
             "Select-Object -First 200 Id, ProcessName, CPU, WorkingSet64 | "
             'Format-Table -AutoSize | Out-String"'
         )
-    else:
-        cmd = "ps -eo pid,user,pcpu,pmem,rss,comm --sort=-pcpu | head -200"
+    return "ps -eo pid,user,pcpu,pmem,rss,comm --sort=-pcpu | head -200"
+
+
+def enumerate_processes(executor, os_family: str) -> str:
+    """Dump the full process table as plain text, for log/debug purposes.
+    Never raises — returns the exception string on failure.
+    """
+    cmd = build_enumerate_command(os_family)
     try:
         result = executor.execute(cmd, timeout_sec=30)
         return result.stdout or ""

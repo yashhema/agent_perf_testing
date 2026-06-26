@@ -50,7 +50,7 @@ from orchestrator.models.orm import (
 from orchestrator.core.baseline_execution import wait_for_stable_transport
 from orchestrator.core.reboot_state import check_pending_reboot
 from orchestrator.services.agent_presence import (
-    detect_agent, enumerate_processes,
+    detect_agent, enumerate_processes, build_enumerate_command,
 )
 from orchestrator.services.snapshot_manager import SnapshotManager
 
@@ -759,15 +759,56 @@ def _verify_agents_running(
         )
     except Exception as e:
         proc_dump = f"<process enumeration failed even after recovery: {e}>"
+
+    # Prepend a header that states the command we ran AND exactly which service
+    # patterns the per-agent probes will search for, so the dump explains itself
+    # (no source-reading needed to know "what are we even looking for here").
+    from orchestrator.models.orm import AgentORM, AgentDetectionRuleORM
+    det_os_str = (
+        f"{(server.os_vendor_family or '').strip()} {os_family}"
+    ).strip().lower()
+    hdr = [
+        "===== process enumeration =====",
+        f"command run: {build_enumerate_command(os_family)}",
+        "purpose: full process/service table, captured BEFORE the per-agent",
+        "         running-probes, so you can see whether each agent's process",
+        "         is present at all even when the service probe prints NONE.",
+        f"os_str (detection rules matched against): {det_os_str!r}",
+        "the per-agent probes will search for these service patterns:",
+    ]
+    for sa in agent_set.agents:
+        a = session.get(AgentORM, sa.agent_id)
+        if a is None:
+            hdr.append(f"  - agent_id={sa.agent_id}: NOT found in DB")
+            continue
+        a_rules = (
+            session.query(AgentDetectionRuleORM)
+            .filter(AgentDetectionRuleORM.agent_id == a.id)
+            .all()
+        )
+        if not a_rules:
+            hdr.append(f"  - {a.name} (id={a.id}): NO detection rules configured "
+                       "-> will report running=false with no probe")
+            continue
+        for rr in a_rules:
+            try:
+                will = re.search(rr.os_regex, det_os_str, re.IGNORECASE) is not None
+            except re.error:
+                will = False
+            hdr.append(
+                f"  - {a.name} (id={a.id}): service_regex={rr.service_regex!r} "
+                f"(rule #{rr.id} os_regex={rr.os_regex!r} -> "
+                f"{'WILL probe' if will else 'SKIP: os_regex no match'})"
+            )
+    header = "\n".join(hdr) + "\n\n===== raw process table =====\n"
     (log_dir / "process_enumeration.txt").write_text(
-        proc_dump or "<empty>", encoding="utf-8", errors="replace",
+        header + (proc_dump or "<empty>"), encoding="utf-8", errors="replace",
     )
 
     not_running: list[str] = []
     summary_lines: list[str] = []
     for sa in agent_set.agents:
-        from orchestrator.models.orm import AgentORM
-        agent = session.get(AgentORM, sa.agent_id)
+        agent = session.get(AgentORM, sa.agent_id)  # imported above for the header
         if agent is None:
             not_running.append(f"agent_id={sa.agent_id} (not found in DB)")
             continue
