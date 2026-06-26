@@ -23,7 +23,9 @@ Three modes:
          d) download_script / extract_script (if installer has script package)
          e) install_command
          f) status_command          -- expect success
-         g) post-install detection  -- expect DETECTED
+         g) post-install detection  -- verify_running-equivalent: expect the
+                                       agent's service in the RUNNING state
+                                       (same gate the real run uses)
          h) uninstall_command       -- if installer defines one
          i) post-uninstall detection -- expect CLEAN
 
@@ -636,34 +638,68 @@ def _run_status_command(executor, installer):
 
 
 def detection_stage(session, executor, server, agent, installer, *, expect_clean: bool, label: str):
-    """Run both detection signals and assert the expected state."""
+    """Assert the expected agent state, mirroring the EXACT production gate
+    for each case so a green verifier predicts a green real run:
+
+      * expect_clean=False (post-install): identical to orchestration's
+        verify_running — services.agent_presence.detect_agent, which requires a
+        service in the RUNNING state matching service_regex. status_command is
+        shown for info only; prod's verify_running does NOT use it as the gate.
+
+      * expect_clean=True (pre-install / post-uninstall): mirrors the prod clean
+        gate (services.clean_os_check) — 'detected' if EITHER a detection rule
+        OR the installer status_command fires. Prefer false positives so we
+        never proceed on a dirty box.
+    """
     _section(f"Detection - {label}")
+
+    if not expect_clean:
+        # ---- post-install: byte-for-byte the same check the real run uses ----
+        from orchestrator.services.agent_presence import detect_agent
+        _emit("  [post-install check == orchestration verify_running "
+              "(agent_presence.detect_agent, --state=running)]")
+        presence = detect_agent(session, executor, server, agent)
+        for line in (presence.diagnostics or "").splitlines():
+            _emit(f"    {line}")
+        # status_command is shown as an extra signal but is NOT the gate here,
+        # exactly as prod verify_running ignores it.
+        status_ok, status_ev = _run_status_command(executor, installer)
+        _emit(f"  (info only) status_command exit {'OK' if status_ok else 'FAIL'} "
+              f"— NOT used by verify_running:")
+        for line in status_ev.splitlines():
+            _emit(f"    {line}")
+        if not presence.running:
+            raise CheckFailed(
+                f"{label}: agent NOT running per the verify_running probe — this "
+                f"is the SAME gate the real run uses, so the run would fail here "
+                f"too. matched_rule_ids={presence.matched_rule_ids}, "
+                f"running_rule_id={presence.rule_id}, "
+                f"os_str={presence.os_str_used!r}. Per the trace above: the "
+                f"service is not running, OR service_regex does not match the "
+                f"running unit's name, OR no detection rule matched the OS "
+                f"string. (status_command was "
+                f"{'OK' if status_ok else 'FAIL'} but verify_running ignores it.)"
+            )
+        _ok(f"{label}: agent RUNNING via rule #{presence.rule_id} "
+            f"({presence.evidence}) — matches orchestration's verify_running.")
+        return
+
+    # ---- pre-install / post-uninstall: mirror services.clean_os_check ----
     rule_present, rule_ev = _run_detection_rules(session, executor, server, agent)
     _emit(f"  detection rules: {rule_ev}")
     status_ok, status_ev = _run_status_command(executor, installer)
     _emit(f"  status_command exit {'OK' if status_ok else 'FAIL'}:")
     for line in status_ev.splitlines():
         _emit(f"    {line}")
-
-    # Combined verdict:
-    #   detected  = (rule_present is True) OR (status_command success)
-    #   rule_present None means 'no rule configured' -- fall back to status only
+    # detected = (rule fired) OR (status_command success); None rule -> status only
     detected = bool(rule_present) or status_ok
-
-    if expect_clean and detected:
+    if detected:
         raise CheckFailed(
             f"{label}: agent is present on server (detection rule or "
             f"status_command returned positive). Clean the server before "
             f"running the script."
         )
-    if not expect_clean and not detected:
-        raise CheckFailed(
-            f"{label}: agent NOT detected after install. Either the "
-            f"install command list did not actually install it, the "
-            f"detection rule's service_regex is wrong, or status_command "
-            f"is broken."
-        )
-    _ok(f"{label}: state matches expectation (detected={detected}, expected_clean={expect_clean})")
+    _ok(f"{label}: clean — no agent detected (detected={detected}).")
 
 
 # ---------------------------------------------------------------------------

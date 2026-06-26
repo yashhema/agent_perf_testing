@@ -783,12 +783,21 @@ def _verify_agents_running(
                 encoding="utf-8", errors="replace",
             )
             continue
-        # Per-agent probe transcript
+        # Per-agent probe transcript — complete, self-explanatory: what we
+        # matched the os_regex against, which detection rules matched, the
+        # exact probe command(s) fired, and what each returned.
         (log_dir / f"agent_{agent.id}_{agent.name}.txt").write_text(
+            f"agent={agent.name} (id={agent.id})\n"
             f"running={presence.running}\n"
-            f"rule_id={presence.rule_id}\n"
+            f"os_str (os_regex matched against)={presence.os_str_used!r}\n"
+            f"matched_rule_ids={presence.matched_rule_ids}\n"
+            f"running_rule_id={presence.rule_id}\n"
             f"evidence={presence.evidence}\n"
-            f"---raw probe stdout---\n{presence.raw_probe_output}\n",
+            f"probe_commands_fired={presence.probe_commands}\n"
+            "\n===== detection trace (matched-against / rules / commands / output) =====\n"
+            f"{presence.diagnostics}\n"
+            "\n===== raw probe stdout (last probe) =====\n"
+            f"{presence.raw_probe_output}\n",
             encoding="utf-8", errors="replace",
         )
         line = (

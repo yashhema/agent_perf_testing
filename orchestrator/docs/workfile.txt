@@ -2053,3 +2053,70 @@ Files changed:
   deps must exist in the service's python env (they ran under system py3.6 before;
   if missing under 3.11 the inline log will show ImportError → pip install into the
   service venv). pyflakes CLEAN + py_compile OK.
+
+================================================================================
+2026-06-26  verify_running (post-install "verifying" step): complete, self-
+            explanatory per-agent detection logs
+--------------------------------------------------------------------------------
+PROBLEM: the per-agent verify_running log (artifacts/batch_logs/<batch>/<server>/
+  <agent_set>/verify_running/agent_<id>_<name>.txt) only printed
+  running=/rule_id=/evidence=/raw probe stdout. When running=false (esp. with
+  rule_id=null or stdout "NONE") nobody could tell WHAT it matched against, WHICH
+  rules were considered, or WHAT command was fired — required reading source.
+
+CHANGE (2 files, no behavior change to pass/fail logic):
+  - orchestrator/src/orchestrator/services/agent_presence.py
+      AgentPresence: added 4 diagnostic fields (defaulted, backward-compatible):
+        os_str_used, matched_rule_ids, probe_commands, diagnostics.
+      detect_agent(): now records a full human-readable `diagnostics` trace:
+        * the detection string it matches os_regex against ("{vendor} {os_family}"
+          lower-cased) + how it was built + explicit note it is NOT the installer
+          string ("{vendor}/{major_ver}").
+        * every detection rule for the agent with per-rule os_regex MATCH/no-match
+          verdict + service_regex.
+        * explicit RESULT/FIX lines for: no rules at all; no rule matched (rule_id
+          stays null, no probe run); rule matched but no RUNNING service.
+        * for each matched rule: the exact probe command fired, exit_code, full
+          stdout, and whether a RUNNING service matched service_regex.
+        os_family computed once up front (was recomputed in-loop); logic identical.
+  - orchestrator/src/orchestrator/core/test_batch_worker.py
+      _verify_agents_running(): per-agent transcript now writes os_str,
+        matched_rule_ids, running_rule_id, evidence, probe_commands_fired, the full
+        detection trace, and the raw probe stdout.
+
+Only detect_agent constructs AgentPresence (2 keyword call sites) -> adding
+defaulted fields is safe for other callers (admin server-prep, snapshot_tester).
+pyflakes CLEAN + ast.parse OK on both files.
+
+================================================================================
+2026-06-26  verify_agent_installer.py: post-install detection now == prod
+            verify_running (no more verifier-vs-run divergence)
+--------------------------------------------------------------------------------
+PROBLEM: the standalone verifier passed but real grouped/baseline runs failed at
+  the "verifying" step with "agent(s) not running". Cause: the verifier's
+  post-install detection_stage used a LOOSER check than the orchestrator:
+    verifier post-install : `systemctl --all` (any state) OR installer.status_command
+    orchestrator verify_running : agent_presence.detect_agent, `--state=running` only
+  So an installed-but-not-running agent (e.g. Pkware/CTE service stopped, or
+  service_regex not matching the running unit) read GREEN in the verifier and RED
+  in the run.
+
+CHANGE (setup/verify_agent_installer.py, one function + docstring):
+  detection_stage():
+    * expect_clean=False (post-install) now calls the SAME production function the
+      run uses — orchestrator.services.agent_presence.detect_agent — and requires
+      presence.running. Prints presence.diagnostics (the full matched-against /
+      rules / command / output trace). status_command is still shown but labelled
+      "(info only) — NOT used by verify_running", matching prod (verify_running
+      ignores status_command). Failure message echoes matched_rule_ids /
+      running_rule_id / os_str so the operator sees exactly why.
+    * expect_clean=True (pre-install / post-uninstall) unchanged in spirit: rule
+      OR status_command, which already mirrors services.clean_os_check (the prod
+      clean gate). Kept as-is.
+  Module docstring stage (g) updated to "verify_running-equivalent: expect the
+  agent's service in the RUNNING state".
+
+Net: a green verifier post-install stage now predicts a green run; the clean
+stages already matched clean_os_check. Standalone status_command stage (f) still
+runs separately so that health signal is still visible.
+pyflakes CLEAN + ast.parse OK.

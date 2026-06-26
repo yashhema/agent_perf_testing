@@ -19,7 +19,7 @@ aggregation will under-count.
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
@@ -31,9 +31,14 @@ class AgentPresence:
     agent_id: int
     agent_name: str
     running: bool
-    rule_id: Optional[int] = None      # which detection rule matched
+    rule_id: Optional[int] = None      # which detection rule matched (first RUNNING)
     evidence: str = ""                  # service names that matched
     raw_probe_output: str = ""          # full stdout from probe command
+    # --- diagnostics: make the verify_running log self-explanatory ---
+    os_str_used: str = ""               # the "{vendor} {os_family}" string os_regex was matched against
+    matched_rule_ids: List[int] = field(default_factory=list)  # all rules whose os_regex matched
+    probe_commands: List[str] = field(default_factory=list)    # every probe command actually fired
+    diagnostics: str = ""               # full human-readable trace: matched-against, rules, commands, output
 
 
 def _build_probe_command(os_family: str, service_regex: str) -> str:
@@ -74,9 +79,12 @@ def detect_agent(session, executor, server, agent) -> AgentPresence:
     """
     from orchestrator.models.orm import AgentDetectionRuleORM
 
+    os_family = (
+        server.os_family.value
+        if hasattr(server.os_family, "value") else server.os_family
+    )
     os_str = (
-        f"{(server.os_vendor_family or '').strip()} "
-        f"{server.os_family.value if hasattr(server.os_family, 'value') else server.os_family}"
+        f"{(server.os_vendor_family or '').strip()} {os_family}"
     ).strip().lower()
 
     rules = (
@@ -84,41 +92,115 @@ def detect_agent(session, executor, server, agent) -> AgentPresence:
         .filter(AgentDetectionRuleORM.agent_id == agent.id)
         .all()
     )
+
+    # Build a complete, human-readable trace of exactly what we did, so the
+    # verify_running per-agent log explains itself (no source-reading needed).
+    trace: List[str] = []
+    trace.append(
+        f"detection string (what os_regex is matched against): {os_str!r}"
+    )
+    trace.append(
+        f"  built as \"{{os_vendor_family}} {{os_family}}\".lower() from "
+        f"os_vendor_family={server.os_vendor_family!r}, os_family={os_family!r}"
+    )
+    trace.append(
+        "  NOTE: this is NOT the installer string "
+        "('{vendor}/{major_ver}', e.g. 'windows/2022'). A regex written for "
+        "the installer will not match here."
+    )
+    trace.append(
+        f"agent '{agent.name}' (id={agent.id}) has "
+        f"{len(rules)} detection rule(s) in agent_detection_rules:"
+    )
+
     matched_rules = []
     for r in rules:
         try:
-            if re.search(r.os_regex, os_str, re.IGNORECASE):
-                matched_rules.append(r)
-        except re.error:
+            hit = re.search(r.os_regex, os_str, re.IGNORECASE)
+        except re.error as e:
+            trace.append(
+                f"  - rule #{r.id}: INVALID os_regex {r.os_regex!r}: {e}"
+            )
             continue
+        trace.append(
+            f"  - rule #{r.id}: os_regex={r.os_regex!r} -> "
+            f"{'MATCH' if hit else 'no match'}  "
+            f"(service_regex={r.service_regex!r})"
+        )
+        if hit:
+            matched_rules.append(r)
 
+    if not rules:
+        trace.append(
+            "RESULT: agent has NO detection rules at all -> running=false, "
+            "no probe was run. Add an AgentDetectionRule for this agent."
+        )
+    elif not matched_rules:
+        trace.append(
+            f"RESULT: no detection rule's os_regex matched {os_str!r} -> "
+            "running=false, NO probe command was run (rule_id stays null)."
+        )
+        trace.append(
+            "FIX: edit a rule's os_regex so it matches the detection string "
+            f"{os_str!r} — e.g. just the vendor word ('windows', 'rhel'), not "
+            "the installer's '{vendor}/{version}' form."
+        )
+
+    matched_ids = [r.id for r in matched_rules]
+    probe_commands: List[str] = []
     last_raw = ""
     for rule in matched_rules:
-        os_family = (
-            server.os_family.value
-            if hasattr(server.os_family, "value") else server.os_family
-        )
         cmd = _build_probe_command(os_family, rule.service_regex)
+        probe_commands.append(cmd)
+        trace.append("")
+        trace.append(
+            f"probe for rule #{rule.id} (service_regex={rule.service_regex!r}):"
+        )
+        trace.append(f"  command fired: {cmd}")
         try:
             result = executor.execute(cmd, timeout_sec=30)
             last_raw = (result.stdout or "")
+            trace.append(f"  exit_code={getattr(result, 'exit_code', '?')}")
         except Exception as e:
             logger.warning(
                 "Agent probe raised for %s rule#%d: %s", agent.name, rule.id, e,
             )
             last_raw = f"<exception: {e}>"
+            trace.append(f"  EXCEPTION running probe: {e}")
             continue
+        for line in (last_raw or "").splitlines() or ["(no stdout)"]:
+            trace.append(f"  stdout| {line}")
         running, evidence = _parse_probe_output(os_family, last_raw)
         if running:
+            trace.append(
+                f"  -> matched RUNNING service(s) vs service_regex "
+                f"{rule.service_regex!r}: {evidence}"
+            )
+            trace.append(f"RESULT: running=true (via rule #{rule.id}).")
             return AgentPresence(
                 agent_id=agent.id, agent_name=agent.name,
                 running=True, rule_id=rule.id, evidence=evidence,
                 raw_probe_output=last_raw,
+                os_str_used=os_str, matched_rule_ids=matched_ids,
+                probe_commands=probe_commands, diagnostics="\n".join(trace),
             )
+        trace.append(
+            f"  -> no RUNNING service matched service_regex "
+            f"{rule.service_regex!r} (probe printed NONE / empty)."
+        )
+
+    if matched_rules:
+        trace.append(
+            "RESULT: rule(s) matched the OS but no probe found a RUNNING "
+            "service -> running=false (agent installed but not running, or "
+            "service_regex does not match the running unit's name)."
+        )
 
     return AgentPresence(
         agent_id=agent.id, agent_name=agent.name,
         running=False, raw_probe_output=last_raw,
+        os_str_used=os_str, matched_rule_ids=matched_ids,
+        probe_commands=probe_commands, diagnostics="\n".join(trace),
     )
 
 
