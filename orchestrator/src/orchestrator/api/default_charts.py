@@ -30,7 +30,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -416,6 +416,115 @@ def get_default_chart_data(
               .filter(AgentORM.id.in_(agent_ids))
               .order_by(AgentORM.name).all()) if agent_ids else []
     return _build_chart(session, run_id, server, lp, metric, agents)
+
+
+# ---------------------------------------------------------------------------
+# Captured-processes view — "what processes did we actually monitor, per agent?"
+# ---------------------------------------------------------------------------
+# Answers the recurring "are we even capturing this agent?" question at a
+# glance: for each (server, load-profile, agent) it lists the DISTINCT process
+# names that the agent's patterns matched in the captured stats, with their
+# CPU/memory contribution. An agent with an empty list is exactly why its
+# report column reads 0 — the pattern matched no process. (Disk/network are
+# host-level counters, not per-process, so this view is CPU/memory only.)
+def _aggregate_captured(stats_list: List[Dict[str, Any]],
+                        patterns: List[str]) -> List[Dict[str, Any]]:
+    compiled = []
+    for p in patterns:
+        try:
+            compiled.append(re.compile(p))
+        except re.error:
+            continue
+    agg: Dict[str, Dict[str, List[float]]] = {}
+    for stats in stats_list:
+        for s in stats.get("samples") or []:
+            for ps in s.get("process_stats") or []:
+                name = ps.get("name") or ""
+                if not name or not compiled or not any(c.search(name) for c in compiled):
+                    continue
+                a = agg.setdefault(name, {"cpu": [], "mem_pct": [], "mem_mb": []})
+                a["cpu"].append(ps.get("cpu_percent", 0.0) or 0.0)
+                a["mem_pct"].append(ps.get("memory_percent", 0.0) or 0.0)
+                a["mem_mb"].append(ps.get("memory_rss_mb", 0.0) or 0.0)
+    out: List[Dict[str, Any]] = []
+    for name, a in sorted(agg.items()):
+        cpu, mp, mm = a["cpu"], a["mem_pct"], a["mem_mb"]
+        out.append({
+            "process": name,
+            "samples": len(cpu),
+            "cpu_avg": round(sum(cpu) / len(cpu), 3) if cpu else 0.0,
+            "cpu_max": round(max(cpu), 3) if cpu else 0.0,
+            "mem_pct_avg": round(sum(mp) / len(mp), 3) if mp else 0.0,
+            "mem_pct_max": round(max(mp), 3) if mp else 0.0,
+            "mem_mb_max": round(max(mm), 3) if mm else 0.0,
+        })
+    return out
+
+
+@router.get("/{run_id}/default-charts/captured-processes")
+def get_captured_processes(run_id: int, session: Session = Depends(get_session)):
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    targets = list(run.targets)
+    server_ids = sorted({t.target_id for t in targets})
+    servers = (session.query(ServerORM)
+               .filter(ServerORM.id.in_(server_ids))
+               .order_by(ServerORM.hostname).all()) if server_ids else []
+
+    exec_rows = (session.query(BaselineExecutionResultORM)
+                 .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id)
+                 .all())
+    lp_ids = sorted({e.load_profile_id for e in exec_rows})
+    lps = (session.query(LoadProfileORM)
+           .filter(LoadProfileORM.id.in_(lp_ids))
+           .order_by(LoadProfileORM.name).all()) if lp_ids else []
+
+    agent_ids = _scoped_agent_ids(session, run_id, targets)
+    agents = (session.query(AgentORM)
+              .filter(AgentORM.id.in_(agent_ids))
+              .order_by(AgentORM.name).all()) if agent_ids else []
+
+    rows: List[Dict[str, Any]] = []
+    for server in servers:
+        for lp in lps:
+            initial_paths = _resolve_initial_stats_paths(session, run_id, server.id, lp.id)
+            stats_list = [st for st in
+                          (_load_stats_file(p) for p in initial_paths.values() if p)
+                          if st]
+            process_stats_present = any(
+                "process_stats" in s
+                for st in stats_list for s in (st.get("samples") or [])
+            )
+            for a in agents:
+                patterns, source = _resolve_agent_patterns(session, a, server)
+                captured = _aggregate_captured(stats_list, patterns)
+                rows.append({
+                    "server_id": server.id,
+                    "server_name": server.hostname,
+                    "load_profile_id": lp.id,
+                    "load_profile_name": lp.name,
+                    "agent_id": a.id,
+                    "agent_name": a.name,
+                    "patterns": patterns,
+                    "pattern_source": source,
+                    "has_stats": bool(stats_list),
+                    "process_stats_present": process_stats_present,
+                    "captured": captured,
+                    "captured_any": bool(captured),
+                })
+
+    return {
+        "run_id": run_id,
+        "run_name": run.name,
+        "note": ("Per-process CPU/memory only. Disk and network are host-level "
+                 "counters (not per-process), so there is no per-agent disk/net. "
+                 "An agent with no captured processes will read 0 in every "
+                 "CPU/memory report — fix its detection-rule service_regex or "
+                 "process_patterns so a pattern matches a running process."),
+        "rows": rows,
+    }
 
 
 # ---------------------------------------------------------------------------

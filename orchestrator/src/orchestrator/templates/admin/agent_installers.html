@@ -87,11 +87,38 @@
           </div>
         </div>
 
-        <!-- Section 2: Agent Package -->
+        <!-- Section 2: Agent Package (version-list driven) -->
         <div class="card mb-3">
-          <div class="card-header py-2"><strong>Agent Package</strong></div>
+          <div class="card-header py-2"><strong>Agent Package</strong>
+            <span class="text-muted small ms-2">— pick a version to load its
+            values, or "Add new version" (pre-filled from the current values),
+            edit, and Save.</span>
+          </div>
           <div class="card-body">
+            <div class="row g-2 align-items-end mb-3 p-2 bg-light rounded">
+              <div class="col-md-5">
+                <label class="form-label mb-1">Version <span class="text-muted">(history)</span></label>
+                <select class="form-select" id="installer-version-select"
+                        onchange="onVersionSelect()"></select>
+              </div>
+              <div class="col-md-3">
+                <button type="button" class="btn btn-outline-primary w-100"
+                        onclick="addNewVersion()">
+                  <i class="bi bi-plus-lg"></i> Add new version
+                </button>
+              </div>
+              <div class="col-md-4">
+                <span id="installer-version-moved" class="text-muted small"></span>
+              </div>
+            </div>
             <div class="row g-3">
+              <div class="col-md-12">
+                <label class="form-label">Version label *</label>
+                <input type="text" class="form-control" id="installer-agent-version"
+                       placeholder="e.g. 7.10.0"
+                       oninput="onVersionLabelEdit(this.value)">
+                <small class="text-muted">The label for this package version. date_of_move is set automatically.</small>
+              </div>
               <div class="col-md-12">
                 <label class="form-label">Package URL *</label>
                 <input type="text" class="form-control" id="installer-agent-url"
@@ -340,10 +367,14 @@ async function loadInstallers() {
       const uninstallN = Array.isArray(r.uninstall_command) ? r.uninstall_command.length : 0;
       const url = r.agent_package_url || '';
       const urlShort = url.length > 50 ? url.slice(0, 47) + '...' : url;
+      const verCount = Array.isArray(r.package_version_history) ? r.package_version_history.length : 0;
+      const verBadge = r.package_version
+        ? `<span class="badge bg-dark" title="${verCount} version(s) in history">v: ${escHtml(r.package_version)}</span>`
+        : '';
       return `<tr>
         <td>${r.id}</td>
         <td><code>${escHtml(r.os_match_regex)}</code></td>
-        <td><small title="${escHtml(url)}">${escHtml(urlShort)}</small></td>
+        <td><small title="${escHtml(url)}">${escHtml(urlShort)}</small> ${verBadge}</td>
         <td>${scriptBadge}</td>
         <td><span class="badge bg-primary">${installN}</span></td>
         <td>${uninstallN > 0 ? `<span class="badge bg-primary">${uninstallN}</span>` : '<span class="text-muted">-</span>'}</td>
@@ -366,6 +397,7 @@ function showCreateInstaller() {
   document.getElementById('installer-agent-id').value = selectedAgentId;
   document.getElementById('installer-agent-badge').textContent = agent ? agent.name : '';
   resetForm();
+  initVersions([], null);  // one empty version entry to start
   new bootstrap.Modal(document.getElementById('installer-modal')).show();
 }
 
@@ -384,6 +416,9 @@ async function showEditInstaller(id) {
     document.getElementById('installer-agent-dl').value = r.agent_package_download_command || '';
     document.getElementById('installer-agent-extract-path').value = r.agent_package_extraction_path || '';
     document.getElementById('installer-agent-extract-cmd').value = r.agent_package_extraction_command || '';
+    document.getElementById('installer-agent-version').value = r.package_version || '';
+    // Load version history (seeds one entry from the fields above if empty/legacy).
+    initVersions(r.package_version_history, r.package_version);
     const hasScript = !!(r.script_package_url || r.script_package_download_command
       || r.script_package_extraction_path || r.script_package_extraction_command);
     document.getElementById('installer-script-toggle').checked = hasScript;
@@ -408,10 +443,15 @@ async function showEditInstaller(id) {
 function resetForm() {
   document.getElementById('installer-os-regex').value = '';
   document.getElementById('installer-timeout').value = '';
+  document.getElementById('installer-agent-version').value = '';
   document.getElementById('installer-agent-url').value = '';
   document.getElementById('installer-agent-dl').value = '';
   document.getElementById('installer-agent-extract-path').value = '';
   document.getElementById('installer-agent-extract-cmd').value = '';
+  installerVersions = [];
+  activeVersionIndex = 0;
+  document.getElementById('installer-version-select').innerHTML = '';
+  document.getElementById('installer-version-moved').textContent = '';
   document.getElementById('installer-script-toggle').checked = false;
   toggleScriptPackage();
   document.getElementById('installer-script-url').value = '';
@@ -431,6 +471,91 @@ function resetForm() {
 function toggleScriptPackage() {
   const on = document.getElementById('installer-script-toggle').checked;
   document.getElementById('installer-script-body').style.display = on ? '' : 'none';
+}
+
+// ---------- Package version history (list-driven Agent Package form) ----------
+// installerVersions is the editable history; activeVersionIndex points at the
+// entry currently mapped into the main package fields. Selecting a version
+// loads it; "Add new version" clones the current values into a new entry.
+let installerVersions = [];
+let activeVersionIndex = 0;
+
+function _entryFromFields() {
+  const prev = installerVersions[activeVersionIndex] || {};
+  return {
+    version: document.getElementById('installer-agent-version').value.trim(),
+    agent_package_url: document.getElementById('installer-agent-url').value.trim(),
+    agent_package_download_command: document.getElementById('installer-agent-dl').value,
+    agent_package_extraction_path: document.getElementById('installer-agent-extract-path').value.trim(),
+    agent_package_extraction_command: document.getElementById('installer-agent-extract-cmd').value.trim() || null,
+    date_of_move: prev.date_of_move || null,  // server stamps null on save
+  };
+}
+
+function _fieldsFromEntry(e) {
+  e = e || {};
+  document.getElementById('installer-agent-version').value = e.version || '';
+  document.getElementById('installer-agent-url').value = e.agent_package_url || '';
+  document.getElementById('installer-agent-dl').value = e.agent_package_download_command || '';
+  document.getElementById('installer-agent-extract-path').value = e.agent_package_extraction_path || '';
+  document.getElementById('installer-agent-extract-cmd').value = e.agent_package_extraction_command || '';
+  document.getElementById('installer-version-moved').textContent =
+    e.date_of_move ? ('date_of_move: ' + String(e.date_of_move)) : 'date_of_move: (set automatically on save)';
+}
+
+function _persistCurrentEntry() {
+  if (installerVersions[activeVersionIndex]) {
+    installerVersions[activeVersionIndex] = _entryFromFields();
+  }
+}
+
+function renderVersionSelect() {
+  const sel = document.getElementById('installer-version-select');
+  sel.innerHTML = installerVersions.map((e, i) => {
+    const label = (e.version || '(unnamed)') +
+      (e.date_of_move ? ' — ' + String(e.date_of_move).slice(0, 10) : ' — new');
+    return `<option value="${i}">${escHtml(label)}</option>`;
+  }).join('');
+  sel.value = String(activeVersionIndex);
+}
+
+function onVersionSelect() {
+  _persistCurrentEntry();
+  activeVersionIndex = parseInt(document.getElementById('installer-version-select').value, 10) || 0;
+  _fieldsFromEntry(installerVersions[activeVersionIndex]);
+}
+
+function addNewVersion() {
+  _persistCurrentEntry();
+  const cur = installerVersions[activeVersionIndex] || _entryFromFields();
+  const clone = Object.assign({}, cur, { version: '', date_of_move: null });
+  installerVersions.push(clone);
+  activeVersionIndex = installerVersions.length - 1;
+  renderVersionSelect();
+  _fieldsFromEntry(clone);
+  document.getElementById('installer-agent-version').focus();
+}
+
+function onVersionLabelEdit(val) {
+  if (installerVersions[activeVersionIndex]) {
+    installerVersions[activeVersionIndex].version = val;
+    renderVersionSelect();
+  }
+}
+
+// history: list from the API (may be empty); activeLabel: r.package_version.
+// When empty, seed one entry from whatever is currently in the fields.
+function initVersions(history, activeLabel) {
+  if (Array.isArray(history) && history.length) {
+    installerVersions = history.map(e => Object.assign({}, e));
+    const idx = installerVersions.findIndex(e => e.version === activeLabel);
+    activeVersionIndex = idx >= 0 ? idx : 0;
+  } else {
+    installerVersions = [_entryFromFields()];
+    activeVersionIndex = 0;
+  }
+  renderVersionSelect();
+  _fieldsFromEntry(installerVersions[activeVersionIndex]);
 }
 
 // ---------- Step cards ----------
@@ -684,6 +809,30 @@ async function saveInstaller() {
   const scriptOn = document.getElementById('installer-script-toggle').checked;
   const tmo = document.getElementById('installer-timeout').value;
 
+  // Capture the current field edits into the selected version, then validate
+  // every version entry has the required fields.
+  _persistCurrentEntry();
+  for (let i = 0; i < installerVersions.length; i++) {
+    const e = installerVersions[i];
+    if (!e.version || !e.version.trim()) {
+      showToast(`Version #${i + 1}: a version label is required`, 'warning'); return;
+    }
+    if (!e.agent_package_url || !e.agent_package_url.trim()) {
+      showToast(`Version "${e.version}": Package URL is required`, 'warning'); return;
+    }
+    if (!e.agent_package_download_command || !e.agent_package_download_command.trim()) {
+      showToast(`Version "${e.version}": Download Command is required`, 'warning'); return;
+    }
+    if (!e.agent_package_extraction_path || !e.agent_package_extraction_path.trim()) {
+      showToast(`Version "${e.version}": Extraction Path is required`, 'warning'); return;
+    }
+  }
+  const versionLabels = installerVersions.map(e => e.version.trim());
+  if (new Set(versionLabels).size !== versionLabels.length) {
+    showToast('Version labels must be unique', 'warning'); return;
+  }
+  const activeEntry = installerVersions[activeVersionIndex] || {};
+
   const body = {
     agent_id: agentId,
     os_match_regex: osRegex,
@@ -691,6 +840,8 @@ async function saveInstaller() {
     agent_package_download_command: document.getElementById('installer-agent-dl').value,
     agent_package_extraction_path: document.getElementById('installer-agent-extract-path').value.trim(),
     agent_package_extraction_command: document.getElementById('installer-agent-extract-cmd').value.trim() || null,
+    package_version: activeEntry.version || null,
+    package_version_history: installerVersions,
     script_package_url: scriptOn ? (document.getElementById('installer-script-url').value.trim() || null) : null,
     script_package_download_command: scriptOn ? (document.getElementById('installer-script-dl').value || null) : null,
     script_package_extraction_path: scriptOn ? (document.getElementById('installer-script-extract-path').value.trim() || null) : null,

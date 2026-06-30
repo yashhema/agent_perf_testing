@@ -98,6 +98,12 @@ def run_phase_b(session: Session, batch_id: int) -> None:
         # parent OS baseline. test_type is fixed to 'compare' regardless
         # of the parent's type (the parent is always a 'new_baseline'
         # OS test). scenario_id (and thus template_type) inherits.
+        # Propagate the grouped test's primary agent so children plug into the
+        # cross-test comparison feature. Fall back to any agent in this child's
+        # set if the batch predates main_agent_id (legacy, not backfilled yet).
+        child_main_agent_id = batch.main_agent_id
+        if child_main_agent_id is None and agent_set.agents:
+            child_main_agent_id = sorted(a.agent_id for a in agent_set.agents)[0]
         child = BaselineTestRunORM(
             name=f"{batch_label}/{agent_set.name}",
             description=parent.description,
@@ -106,6 +112,7 @@ def run_phase_b(session: Session, batch_id: int) -> None:
             test_type=BaselineTestType.compare,
             parent_run_id=parent.id,
             cycle_count=parent.cycle_count,
+            main_agent_id=child_main_agent_id,
         )
         session.add(child)
         session.flush()  # populate child.id for FKs below

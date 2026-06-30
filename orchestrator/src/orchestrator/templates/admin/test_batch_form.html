@@ -68,6 +68,21 @@
   </div>
 </div>
 
+<!-- Primary agent -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2">
+    <strong>Primary Agent</strong>
+    <small class="text-muted ms-2">the agent this grouped test is run FOR — the
+    join key for version-to-version comparison.</small>
+  </div>
+  <div class="card-body">
+    <select class="form-select" id="inp-main-agent" style="max-width:420px">
+      <option value="">— pick agent set(s) first —</option>
+    </select>
+    <small class="text-muted">Options are the agents in the selected sets.</small>
+  </div>
+</div>
+
 <!-- Installer summary -->
 <div class="card shadow-sm mb-3">
   <div class="card-header py-2"><strong>Installer Coverage</strong></div>
@@ -229,9 +244,35 @@ function getSelectedAgentSetIds() {
   return Array.from(document.querySelectorAll('.aset-cb:checked')).map(c => parseInt(c.value, 10));
 }
 
+function refreshMainAgentOptions(agentIdSet) {
+  const sel = document.getElementById('inp-main-agent');
+  if (!sel) return;
+  const prev = sel.value;
+  const ids = Array.from(agentIdSet);
+  if (ids.length === 0) {
+    sel.innerHTML = '<option value="">— pick agent set(s) first —</option>';
+    return;
+  }
+  sel.innerHTML = ids.map(id => {
+    const ag = _agents.find(x => x.id === id);
+    return `<option value="${id}">${escHtml(ag ? ag.name : ('#' + id))}</option>`;
+  }).join('');
+  // keep prior choice if still valid, else default to the first agent
+  if (prev && ids.includes(parseInt(prev, 10))) sel.value = prev;
+}
+
 function updateInstallerSummary() {
   const serverIds = getSelectedServerIds();
   const setIds = getSelectedAgentSetIds();
+  // Refresh the primary-agent options from the selected sets (independent of
+  // server selection, so the dropdown fills as soon as a set is checked).
+  const setAgentIds = new Set();
+  for (const sid of setIds) {
+    const g = _subgroups.find(x => x.id === sid);
+    if (g) for (const a of (g.agents || [])) setAgentIds.add(a.agent_id || a.id);
+  }
+  refreshMainAgentOptions(setAgentIds);
+
   const body = document.getElementById('installer-summary-body');
   if (serverIds.length === 0 || setIds.length === 0) {
     body.innerHTML = '<div class="text-muted small">Pick servers and agent sets above to see installer coverage.</div>';
@@ -300,6 +341,11 @@ async function submitBatch() {
   if (serverIds.length === 0) { showToast('Pick at least one server', 'warning'); return; }
   if (agentSetIds.length === 0) { showToast('Pick at least one agent set', 'warning'); return; }
 
+  const mainAgentRaw = document.getElementById('inp-main-agent').value;
+  if (!mainAgentRaw) {
+    showToast('Pick the Primary Agent this grouped test is for', 'warning'); return;
+  }
+
   const body = {
     name, description: desc,
     lab_id: _parent.lab_id,
@@ -307,6 +353,7 @@ async function submitBatch() {
     os_baseline_snapshot_name: snap,
     server_ids: serverIds,
     agent_set_ids: agentSetIds,
+    main_agent_id: parseInt(mainAgentRaw, 10),
     confirm_cleanup_non_os_snapshots: cleanup,
   };
 

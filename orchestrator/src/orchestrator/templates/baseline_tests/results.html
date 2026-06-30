@@ -35,6 +35,12 @@
       <i class="bi bi-bar-chart-line me-1"></i>Default Charts
     </button>
   </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="tab-captured-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-captured" type="button" role="tab">
+      <i class="bi bi-cpu me-1"></i>Captured Processes
+    </button>
+  </li>
 </ul>
 
 <div class="tab-content">
@@ -277,6 +283,28 @@
 </div>
 
 </div><!-- /tab-defaults -->
+
+<!-- ====================================================================== -->
+<!-- TAB 4 — Captured Processes                                              -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade" id="tab-captured" role="tabpanel">
+  <div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+      <h6 class="mb-0"><i class="bi bi-cpu me-1"></i>Processes captured per agent (CPU / memory)</h6>
+      <button type="button" id="cp-reload" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-clockwise"></i> Reload
+      </button>
+    </div>
+    <div class="card-body">
+      <p class="text-muted small mb-2" id="cp-note">
+        Shows exactly which OS processes each agent's monitoring patterns matched
+        in the captured stats. An agent listed as <span class="badge bg-danger">NOT captured</span>
+        is why its CPU/memory reads 0 — no process matched its pattern.
+      </p>
+      <div id="cp-content"><div class="text-muted">Loading…</div></div>
+    </div>
+  </div>
+</div><!-- /tab-captured -->
 
 </div><!-- /tab-content -->
 
@@ -1118,6 +1146,92 @@ async function sendDefaultChartsEmail() {
   } finally {
     btn.disabled = false;
   }
+}
+
+// ===========================================================================
+// Captured Processes tab — what processes each agent actually monitored
+// ===========================================================================
+let _cpLoaded = false;
+
+document.addEventListener('DOMContentLoaded', () => {
+  const tabBtn = document.getElementById('tab-captured-btn');
+  if (!tabBtn) return;
+  tabBtn.addEventListener('shown.bs.tab', () => {
+    if (!_cpLoaded) loadCapturedProcesses();
+  });
+  document.getElementById('cp-reload').addEventListener('click', () => {
+    _cpLoaded = false;
+    loadCapturedProcesses();
+  });
+});
+
+async function loadCapturedProcesses() {
+  const box = document.getElementById('cp-content');
+  box.innerHTML = '<div class="text-muted">Loading…</div>';
+  try {
+    const data = await API.get(
+      '/api/baseline-tests/' + RUN_ID + '/default-charts/captured-processes');
+    _cpLoaded = true;
+    renderCapturedProcesses(data);
+  } catch (e) {
+    box.innerHTML = `<div class="text-danger">${escHtml(e.message)}</div>`;
+  }
+}
+
+function renderCapturedProcesses(data) {
+  const box = document.getElementById('cp-content');
+  document.getElementById('cp-note').textContent = data.note || '';
+  const rows = data.rows || [];
+  if (!rows.length) {
+    box.innerHTML = '<div class="text-muted">No execution data for this run yet.</div>';
+    return;
+  }
+  // group by server
+  const byServer = {};
+  rows.forEach(r => { (byServer[r.server_name] ||= []).push(r); });
+
+  let html = '';
+  for (const server of Object.keys(byServer).sort()) {
+    html += `<h6 class="mt-3">${escHtml(server)}</h6>`;
+    html += `<div class="table-responsive"><table class="table table-sm table-bordered align-middle">
+      <thead class="table-light"><tr>
+        <th>Load profile</th><th>Agent</th><th>Captured?</th>
+        <th>Matched processes (CPU% avg/max · mem MB max)</th>
+        <th>Patterns (source)</th>
+      </tr></thead><tbody>`;
+    for (const r of byServer[server]) {
+      let cap;
+      if (r.captured_any) {
+        cap = '<span class="badge bg-success">captured</span>';
+      } else if (!r.has_stats) {
+        cap = '<span class="badge bg-secondary">no stats file</span>';
+      } else if (!r.process_stats_present) {
+        cap = '<span class="badge bg-warning text-dark">no per-process data</span>';
+      } else {
+        cap = '<span class="badge bg-danger">NOT captured</span>';
+      }
+      let procs;
+      if (r.captured && r.captured.length) {
+        procs = r.captured.map(p =>
+          `<div><code>${escHtml(p.process)}</code> — CPU ${p.cpu_avg}/${p.cpu_max}% · `
+          + `mem ${p.mem_mb_max} MB (${p.samples} samples)</div>`).join('');
+      } else {
+        procs = '<span class="text-danger">— none — will report 0 in every CPU/memory chart</span>';
+      }
+      const pats = (r.patterns && r.patterns.length)
+        ? r.patterns.map(p => `<code>${escHtml(p)}</code>`).join(', ')
+        : '<span class="text-danger">none configured</span>';
+      html += `<tr>
+        <td>${escHtml(r.load_profile_name)}</td>
+        <td>${escHtml(r.agent_name)}</td>
+        <td>${cap}</td>
+        <td>${procs}</td>
+        <td>${pats}<br><span class="text-muted small">${escHtml(r.pattern_source || '')}</span></td>
+      </tr>`;
+    }
+    html += '</tbody></table></div>';
+  }
+  box.innerHTML = html;
 }
 </script>
 {% endblock %}

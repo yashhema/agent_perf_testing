@@ -39,6 +39,7 @@ from orchestrator.api.schemas import (
     TestDraftCreate, TestDraftResponse, TestDraftUpdate,
     UserCreate, UserResponse, UserUpdate,
     AgentInstallerCreate, AgentInstallerUpdate, AgentInstallerResponse,
+    AgentInstallerActivateVersion,
     AgentParametersWrite,
     TestBatchSubmitRequest, TestBatchResponse,
     TestBatchSnapshotStatusResponse, TestBatchChildRunResponse,
@@ -2778,6 +2779,71 @@ def put_agent_parameters(
     return {"agent_id": agent_id, "parameters": masked}
 
 
+def _iso(dt) -> Optional[str]:
+    """Normalize a date_of_move (datetime or ISO string) to an ISO string for
+    JSON storage. None stays None."""
+    if dt is None:
+        return None
+    if isinstance(dt, datetime):
+        return dt.isoformat()
+    return str(dt)
+
+
+def _parse_dt(val) -> Optional[datetime]:
+    if val is None or isinstance(val, datetime):
+        return val
+    try:
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _set_active_from_entry(obj, entry: Dict[str, Any]) -> None:
+    """Mirror a version-history entry's package fields into the installer's
+    ACTIVE top-level columns (which the install flow reads)."""
+    obj.package_version = entry.get("version")
+    obj.agent_package_url = entry.get("agent_package_url")
+    obj.agent_package_download_command = entry.get("agent_package_download_command")
+    obj.agent_package_extraction_path = entry.get("agent_package_extraction_path")
+    obj.agent_package_extraction_command = entry.get("agent_package_extraction_command")
+    obj.package_version_moved_at = _parse_dt(entry.get("date_of_move"))
+
+
+def _apply_version_history(obj, history, active_label) -> None:
+    """Store the version history (auto-stamping date_of_move on new entries)
+    and set the active columns from the entry whose version == active_label
+    (falling back to the last entry). When no history is supplied, lazily seed
+    a single entry from the installer's current package fields so nothing is
+    lost for legacy installers."""
+    now = datetime.utcnow()
+    if history:
+        norm: List[Dict[str, Any]] = []
+        for raw in history:
+            e = dict(raw)
+            e["date_of_move"] = _iso(e.get("date_of_move")) or now.isoformat()
+            norm.append(e)
+        obj.package_version_history = norm
+        active = None
+        if active_label:
+            active = next((e for e in norm if e.get("version") == active_label), None)
+        if active is None:
+            active = norm[-1]
+        _set_active_from_entry(obj, active)
+    else:
+        label = active_label or obj.package_version or "v1"
+        entry = {
+            "version": label,
+            "agent_package_url": obj.agent_package_url,
+            "agent_package_download_command": obj.agent_package_download_command,
+            "agent_package_extraction_path": obj.agent_package_extraction_path,
+            "agent_package_extraction_command": obj.agent_package_extraction_command,
+            "date_of_move": now.isoformat(),
+        }
+        obj.package_version_history = [entry]
+        obj.package_version = label
+        obj.package_version_moved_at = now
+
+
 @router.post(
     "/agent-installers",
     response_model=AgentInstallerResponse,
@@ -2789,7 +2855,11 @@ def create_agent_installer(
     _validate_installer_sections(data.singletime_setup, data.live_action, data.post_run_step,
                                  install_command=data.install_command,
                                  uninstall_command=data.uninstall_command)
-    obj = AgentInstallerORM(**data.model_dump())
+    payload = data.model_dump()
+    history = payload.pop("package_version_history", None)
+    active_label = payload.pop("package_version", None)
+    obj = AgentInstallerORM(**payload)
+    _apply_version_history(obj, history, active_label)
     session.add(obj)
     session.commit()
     session.refresh(obj)
@@ -2831,7 +2901,48 @@ def update_agent_installer(
     ic = data.install_command if data.install_command is not None else obj.install_command
     uc = data.uninstall_command if data.uninstall_command is not None else obj.uninstall_command
     _validate_installer_sections(st, la, pr, install_command=ic, uninstall_command=uc)
-    _apply_update(obj, data)
+    # Version fields are handled separately (date stamping + active sync + JSON
+    # serialization), so keep them out of the generic field copy.
+    data_dict = data.model_dump(exclude_unset=True)
+    hist_provided = "package_version_history" in data_dict
+    label_provided = "package_version" in data_dict
+    history = data_dict.pop("package_version_history", None)
+    active_label = data_dict.pop("package_version", None)
+    for field_name, value in data_dict.items():
+        setattr(obj, field_name, value)
+    if hist_provided or label_provided:
+        _apply_version_history(
+            obj,
+            history if hist_provided else obj.package_version_history,
+            active_label if label_provided else obj.package_version,
+        )
+    session.commit()
+    session.refresh(obj)
+    return obj
+
+
+@router.post(
+    "/agent-installers/{installer_id}/activate-version",
+    response_model=AgentInstallerResponse,
+)
+def activate_installer_version(
+    installer_id: int,
+    body: AgentInstallerActivateVersion,
+    session: Session = Depends(get_session),
+):
+    """Switch the active package version to an existing history entry — the
+    next test installs that build."""
+    obj = session.get(AgentInstallerORM, installer_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Agent installer not found")
+    hist = obj.package_version_history or []
+    entry = next((e for e in hist if e.get("version") == body.version), None)
+    if entry is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"version {body.version!r} not in package_version_history",
+        )
+    _set_active_from_entry(obj, entry)
     session.commit()
     session.refresh(obj)
     return obj
@@ -2856,6 +2967,32 @@ _BATCH_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 _BATCH_LOG_ROOT = Path("artifacts") / "batch_logs"
 
 
+def _agents_in_sets(session, agent_set_ids) -> List[int]:
+    """Distinct agent ids across the given agent sets."""
+    from orchestrator.models.orm import SubgroupAgentORM
+    if not agent_set_ids:
+        return []
+    rows = (session.query(SubgroupAgentORM)
+            .filter(SubgroupAgentORM.subgroup_def_id.in_(agent_set_ids)).all())
+    return sorted({r.agent_id for r in rows})
+
+
+def _resolve_batch_main_agent(session, agent_set_ids, requested) -> Optional[int]:
+    """Pick the grouped test's primary agent. If the caller specified one, it
+    must be an agent present in the chosen sets; otherwise default to any agent
+    in those sets so the comparison join key is never NULL for new batches."""
+    ids = _agents_in_sets(session, agent_set_ids)
+    if requested is not None:
+        if requested not in ids:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"main_agent_id {requested} is not an agent in the "
+                        f"selected agent sets {ids}"),
+            )
+        return requested
+    return ids[0] if ids else None
+
+
 @router.post(
     "/test-batches",
     response_model=TestBatchResponse,
@@ -2871,6 +3008,9 @@ def submit_test_batch(
             detail={"errors": [e.model_dump() for e in errors]},
         )
 
+    main_agent_id = _resolve_batch_main_agent(
+        session, data.agent_set_ids, data.main_agent_id,
+    )
     batch = TestBatchORM(
         name=data.name,
         description=data.description,
@@ -2879,6 +3019,7 @@ def submit_test_batch(
         os_baseline_snapshot_name=data.os_baseline_snapshot_name,
         server_ids=data.server_ids,
         agent_set_ids=data.agent_set_ids,
+        main_agent_id=main_agent_id,
         status="pending",
     )
     session.add(batch)

@@ -863,6 +863,75 @@ def _render_step_executions(executions, step_label: str):
             _emit(f"    [FAIL]    {ex.failure_reason}")
 
 
+def _stats_readiness_stage(session, executor, server, agent):
+    """Confirm the agent's monitored process is present so stats won't be 0.
+
+    On no-match: prints the FULL live process table + the exact form/field to
+    fill, then FAILS IMMEDIATELY (raises CheckFailed). Runs BEFORE Live Action.
+    """
+    from orchestrator.services.agent_presence import check_stats_monitoring_ready
+    _section("Stage: stats-collection readiness (monitored process present?)")
+    result = check_stats_monitoring_ready(session, executor, server, [agent])
+    # report_text includes per-agent verdict, remediation, AND the raw process
+    # table — exactly the "capture all process list + tell which field to fill".
+    for line in result.report_text.splitlines():
+        _emit(f"  {line}")
+    if not result.ok:
+        a = result.per_agent[0] if result.per_agent else None
+        raise CheckFailed(
+            f"stats-collection readiness FAILED for {agent.name}: no live "
+            "process matched its monitoring patterns -> CPU/memory would be 0 "
+            "in EVERY report. The process table and the exact field to fill "
+            "(agent_detection_rules.service_regex / agents.process_patterns) "
+            "are printed above."
+            + (f" Patterns tried (source={a.source_label}): {a.patterns}" if a else "")
+        )
+    a = result.per_agent[0]
+    _ok(f"{agent.name}: {len(a.matched)} monitored process(es) present "
+        f"(source={a.source_label}).")
+
+
+def _capture_agent_metrics(session, executor, server, agent, when: str):
+    """Snapshot the agent's matched processes' CPU/mem at a point in time and
+    print them. Returns {pid: ProcInfo}. Used before/after Live Action."""
+    from orchestrator.services.agent_presence import capture_agent_process_metrics
+    snap = capture_agent_process_metrics(session, executor, server, [agent])
+    procs = (snap.get(agent.id) or {}).get("procs", [])
+    if procs:
+        _info(f"[{when}] {agent.name} monitored processes:")
+        for p in procs:
+            _emit(f"           {p.name} (pid={p.pid})  cpu={p.cpu}  mem={p.mem_mb}MB")
+    else:
+        _info(f"[{when}] {agent.name}: no matched processes captured.")
+    return {p.pid: p for p in procs}
+
+
+def _render_metric_delta(before: dict, after: dict, agent_name: str):
+    """Show before->after CPU/mem per monitored process, so the operator can
+    see Live Action's impact. (Windows CPU is cumulative seconds, so its delta
+    is CPU consumed during the action; Linux %CPU is instantaneous.)"""
+    _section(f"Live Action impact on {agent_name}'s monitored processes")
+    pids = sorted(set(before) | set(after))
+    if not pids:
+        _info("no monitored processes captured before/after Live Action.")
+        return
+    for pid in pids:
+        b = before.get(pid)
+        a = after.get(pid)
+        name = (a or b).name
+        if b and a:
+            _emit(f"  {name} (pid={pid}): cpu {b.cpu} -> {a.cpu} "
+                  f"(delta {round(a.cpu - b.cpu, 2)})   "
+                  f"mem {b.mem_mb} -> {a.mem_mb} MB "
+                  f"(delta {round(a.mem_mb - b.mem_mb, 2)})")
+        elif a and not b:
+            _emit(f"  {name} (pid={pid}): STARTED during action  "
+                  f"cpu={a.cpu} mem={a.mem_mb}MB")
+        else:
+            _emit(f"  {name} (pid={pid}): ENDED during action  "
+                  f"(was cpu={b.cpu} mem={b.mem_mb}MB)")
+
+
 def run_step_stage(label: str, log_dir: Path, fn):
     """Run a SingleTime/Live-Action step list stage (StepListResult)."""
     _section(f"Stage: {label}")
@@ -1270,11 +1339,21 @@ def main():
         else:
             _info("Installer has no singletime_setup - skipping.")
 
+        # -------- stats-collection readiness (BEFORE Live Action) --------
+        # Fail immediately (with the full process table + the field to fix) if
+        # the agent's monitored process is absent — otherwise its CPU/memory is
+        # silently 0 in every report.
+        _stats_readiness_stage(session, executor, server, agent)
+
         la_cfg = installer.live_action or {}
         if isinstance(la_cfg, dict) and la_cfg.get("steps"):
             _section("Stage: live_action (standalone verify - cycles run back-to-back)")
             la_dir = run_root / "09_live_action"
             la_dir.mkdir(parents=True, exist_ok=True)
+            # Capture monitored-process stats BEFORE the action so we can show
+            # its real impact on the agent's processes afterwards.
+            before_metrics = _capture_agent_metrics(
+                session, executor, server, agent, "before Live Action")
             la_results = run_live_action(
                 la_cfg, executor=executor, os_family=os_family,
                 env=la_env, param_types=la_ptypes, redact_values=la_redact,
@@ -1284,6 +1363,9 @@ def main():
                 monitored_directories=monitored_dirs,
                 file_archive_url=make_file_archive_url(),
             )
+            after_metrics = _capture_agent_metrics(
+                session, executor, server, agent, "after Live Action")
+            _render_metric_delta(before_metrics, after_metrics, agent.name)
             la_failed = False
             for ci, r in enumerate(la_results, 1):
                 _render_step_executions(r.executions, f"live_action cycle {ci}")

@@ -969,6 +969,19 @@ class AgentInstallerORM(Base):
     # Single <step> dict, where forced to 'orchestrator'. The captured JSON is
     # stored on BaselineExecutionResultORM.post_run_report and shown as a table.
     post_run_step = Column(JSON, nullable=True)
+    # --- Package version history (agent version keeps changing) -------------
+    # The top-level agent_package_* columns above are the ACTIVE version. Each
+    # time the package changes, the whole group is captured as one entry in
+    # package_version_history so an old build can be re-selected and re-tested
+    # without losing its download/extraction details. package_version is the
+    # active entry's label; package_version_moved_at is its (auto) date_of_move.
+    # Each history entry:
+    #   {version, agent_package_url, agent_package_download_command,
+    #    agent_package_extraction_path, agent_package_extraction_command,
+    #    date_of_move}
+    package_version = Column(String(100), nullable=True)
+    package_version_moved_at = Column(DateTime, nullable=True)
+    package_version_history = Column(JSON, nullable=True)  # list of entries
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     agent = relationship("AgentORM")
@@ -986,6 +999,13 @@ class TestBatchORM(Base):
     os_baseline_snapshot_name = Column(String(255), nullable=False)
     server_ids = Column(JSON, nullable=False)         # list of int
     agent_set_ids = Column(JSON, nullable=False)      # list of int
+    # The PRIMARY agent this grouped test is run FOR — the "agent of interest"
+    # join key for version-to-version / cross-test comparison. Propagated to
+    # every child BaselineTestRunORM.main_agent_id in Phase B. Nullable for
+    # back-compat with batches created before this column existed (backfilled
+    # to any agent in the batch's agent sets by
+    # setup/backfill_grouped_test_main_agent.py).
+    main_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     # status values enforced by DB CHECK (ck_test_batches_status): pending,
     # generating_snapshots, creating_tests, ready, running, completed, failed,
     # cancelled.
@@ -996,6 +1016,7 @@ class TestBatchORM(Base):
     completed_at = Column(DateTime, nullable=True)
 
     lab = relationship("LabORM")
+    main_agent = relationship("AgentORM", foreign_keys=[main_agent_id])
     os_parent_test = relationship("BaselineTestRunORM", foreign_keys=[os_parent_test_id])
     snapshot_statuses = relationship(
         "TestBatchServerSnapshotStatusORM", back_populates="batch",
@@ -1023,6 +1044,11 @@ class TestBatchServerSnapshotStatusORM(Base):
     status = Column(String(32), nullable=False, default="pending")
     snapshot_id = Column(Integer, ForeignKey("snapshots.id"), nullable=True)
     current_agent_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
+    # Which agent package version each agent was installed from, stamped at
+    # install time (Phase A). {str(agent_id): {"version": ..., "url": ...}}.
+    # Survives to results via snapshot_id so a test traces back to the exact
+    # build even after the installer's active version is later switched.
+    installed_package_versions = Column(JSON, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     failure_reason = Column(Text, nullable=True)

@@ -1133,6 +1133,20 @@ class TestDraftResponse(BaseModel):
 # Grouped Test feature -- Agent Installers (GROUPED_TEST_DESIGN.md 2.1)
 # ---------------------------------------------------------------------------
 
+class PackageVersionEntry(BaseModel):
+    """One versioned group of the installer's agent-package fields.
+
+    date_of_move is auto-stamped by the server when an entry is first stored
+    (entries arriving without it get the current time).
+    """
+    version: str = Field(max_length=100)
+    agent_package_url: str = Field(max_length=2048)
+    agent_package_download_command: str
+    agent_package_extraction_path: str = Field(max_length=1024)
+    agent_package_extraction_command: Optional[str] = None
+    date_of_move: Optional[datetime] = None
+
+
 class AgentInstallerCreate(BaseModel):
     agent_id: int
     os_match_regex: str = Field(max_length=255)
@@ -1151,6 +1165,11 @@ class AgentInstallerCreate(BaseModel):
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
+    # Active version label + the full version history (the list-driven form
+    # sends both; the server fills the active agent_package_* columns from the
+    # entry matching package_version).
+    package_version: Optional[str] = Field(default=None, max_length=100)
+    package_version_history: Optional[List[PackageVersionEntry]] = None
 
 
 class AgentInstallerUpdate(BaseModel):
@@ -1171,6 +1190,13 @@ class AgentInstallerUpdate(BaseModel):
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
+    package_version: Optional[str] = Field(default=None, max_length=100)
+    package_version_history: Optional[List[PackageVersionEntry]] = None
+
+
+class AgentInstallerActivateVersion(BaseModel):
+    """Body for POST /agent-installers/{id}/activate-version."""
+    version: str = Field(max_length=100)
 
 
 class AgentInstallerResponse(BaseModel):
@@ -1193,6 +1219,9 @@ class AgentInstallerResponse(BaseModel):
     singletime_setup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
+    package_version: Optional[str] = None
+    package_version_moved_at: Optional[datetime] = None
+    package_version_history: Optional[List[PackageVersionEntry]] = None
     created_at: datetime
 
 
@@ -1222,6 +1251,10 @@ class TestBatchSubmitRequest(BaseModel):
     os_baseline_snapshot_name: str = Field(max_length=255)
     server_ids: List[int]
     agent_set_ids: List[int]
+    # The primary "agent of interest" the grouped test is run for. Optional for
+    # back-compat; when omitted the server picks any agent in the chosen sets so
+    # the comparison join key is never NULL for new batches.
+    main_agent_id: Optional[int] = None
     confirm_cleanup_non_os_snapshots: bool = False
 
 
@@ -1235,6 +1268,7 @@ class TestBatchResponse(BaseModel):
     os_baseline_snapshot_name: str
     server_ids: List[int]
     agent_set_ids: List[int]
+    main_agent_id: Optional[int] = None
     status: str
     failure_reason: Optional[str]
     created_at: datetime

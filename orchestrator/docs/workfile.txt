@@ -2144,3 +2144,191 @@ CHANGE (2 files):
       (and dropped the now-redundant in-loop import -> pyflakes shadow fix).
 pyflakes CLEAN + py_compile OK. (service-check side already got its full trace in
 the prior commit d216e76.)
+
+================================================================================
+2026-06-29  Stats-collection readiness: guarantee monitored processes are
+            present BEFORE snapshot + verifier + a dashboard view
+--------------------------------------------------------------------------------
+PROBLEM: A downloaded report showed CPU/memory = 0 for some agents (Tanium all
+  zero; Falcon memory zero). Per-agent CPU/mem is computed by matching an agent's
+  process-name patterns against the live process table and summing matching PIDs;
+  a zero is recorded when NOTHING matches (sum of nothing = 0.0, not blank).
+  Memory = 0 for a live process is impossible -> the pattern matched no running
+  process. Nothing in the flow caught this: we verify the agent INSTALLED and is
+  RUNNING (detect_agent via service_regex), but never that the STATS-monitoring
+  patterns (the SAME set the report uses, api/timeseries._resolve_agent_patterns)
+  actually resolve to a live process. So a target that yields 0 stats forever was
+  silently baked into a snapshot.
+
+CHANGE (5 files):
+  - orchestrator/src/orchestrator/services/agent_presence.py
+      New shared machinery (used by orchestrator + verifier):
+        * ProcInfo / AgentStatReadiness / StatsReadinessResult dataclasses.
+        * resolve_stat_patterns(session, agent, server) — mirrors
+          api/timeseries._resolve_agent_patterns (detection-rule service_regex
+          first, else agents.process_patterns). Replicated, not imported, to keep
+          services free of the api/fastapi import chain (noted in code).
+        * list_processes(executor, os_family) — parseable process list
+          (Get-Process ConvertTo-Csv / ps comm,pid,pcpu,rss) -> [ProcInfo].
+        * check_stats_monitoring_ready(...) — matches each agent's patterns vs
+          the live process list; returns per-agent matched/unmatched + a full
+          human-readable report (incl. raw process table + the exact field to
+          fix). Naming caveat documented (psutil .exe/comm vs Get-Process/ps).
+        * capture_agent_process_metrics(...) — point-in-time CPU/mem of an
+          agent's matched processes (verifier before/after Live Action).
+      (csv/io/Tuple imports added.)
+  - orchestrator/src/orchestrator/core/test_batch_worker.py  [Part A]
+      _process_server(): after _verify_agents_running() succeeds and BEFORE
+      take_snapshot() (executor still open), call new _verify_stats_readiness().
+      HARD-FAIL the row on any agent with zero matched processes. Writes
+      artifacts/batch_logs/<batch>/<server>/<set>/stats_readiness/stats_readiness.txt
+      with the process table + fix instructions. Imported
+      check_stats_monitoring_ready.
+  - setup/verify_agent_installer.py  [Part B]
+      New helpers _stats_readiness_stage / _capture_agent_metrics /
+      _render_metric_delta. A "stats-collection readiness" stage runs BEFORE
+      Live Action: on no-match it prints the FULL process table + which form/
+      field to fill (agent_detection_rules.service_regex / agents.process_patterns)
+      and FAILS IMMEDIATELY (CheckFailed). Live Action is now wrapped with a
+      before/after monitored-process CPU/mem capture so the operator sees the
+      agent's impact.
+  - orchestrator/src/orchestrator/api/default_charts.py  [Part C]
+      New endpoint GET /{run_id}/default-charts/captured-processes: for each
+      (server, load-profile, agent) lists the DISTINCT process names the agent's
+      patterns matched in the captured stats, with CPU avg/max + mem MB max, a
+      verdict (captured / NOT captured / no stats / no per-process data), the
+      patterns and their source. CPU/memory only (disk/net are host-level, not
+      per-process — stated in the payload note). Removed unused typing.Optional.
+  - orchestrator/src/orchestrator/templates/baseline_tests/results.html  [Part C]
+      New "Captured Processes" tab: lazy-loads the endpoint, renders per-server
+      tables with the captured/NOT-captured badge so "are we even capturing this
+      agent?" is answerable at a glance.
+
+NOTE: this is a GUARDRAIL that EXPOSES pattern mismatches; the actual remediation
+  for an affected agent is fixing its detection-rule service_regex /
+  process_patterns (and the target's service_monitor_patterns collection gate).
+  Falcon's "memory 0 but CPU non-zero" (if its process IS captured) is a separate
+  field concern, now directly visible in the Captured Processes tab.
+pyflakes CLEAN on all 4 .py files; agent_presence import smoke-test OK.
+
+================================================================================
+2026-06-30  Agent installer package-version history (versioned, list-driven form)
+--------------------------------------------------------------------------------
+PROBLEM: Agent versions change constantly. Updating an installer's
+  agent_package_url / download / extraction fields OVERWROTE the previous build,
+  so an old version could never be re-tested. The download URL embeds the
+  version and the steps normalize around it, so the whole field group is tied
+  together — operator wants to capture it as one versioned snapshot rather than
+  re-parameterize.
+
+DESIGN (approved): keep the top-level agent_package_* columns as the ACTIVE
+  version (all consumers unchanged); add a JSON history of version groups. The
+  installer form is now LIST-DRIVEN: pick a version to load its values, or
+  "Add new version" (pre-filled from current values), edit, Save. Each test
+  execution records the exact version it installed.
+
+CHANGE (8 files):
+  - orchestrator/src/orchestrator/models/orm.py
+      AgentInstallerORM: + package_version (String100), package_version_moved_at
+      (DateTime), package_version_history (JSON list of
+      {version, agent_package_url, agent_package_download_command,
+       agent_package_extraction_path, agent_package_extraction_command,
+       date_of_move}).
+      TestBatchServerSnapshotStatusORM: + installed_package_versions (JSON,
+      {str(agent_id): {version, url}}).
+  - orchestrator/migrations/add_package_version_history.sql  (PG active + SQL
+      Server commented; all nullable). NOTE: also applied the SAME columns to
+      LOCAL SQL Server this session, plus 3 PRIOR-migration columns the local DB
+      was missing (singletime_setup, live_action, post_run_step) so the ORM is
+      queryable locally.
+  - orchestrator/src/orchestrator/api/schemas.py
+      + PackageVersionEntry, + AgentInstallerActivateVersion; Create/Update gain
+      package_version + package_version_history; Response gains those +
+      package_version_moved_at.
+  - orchestrator/src/orchestrator/api/admin.py
+      Helpers _iso/_parse_dt/_set_active_from_entry/_apply_version_history.
+      create/update now store history (auto-stamping date_of_move on new
+      entries) + set active columns from the active entry; version fields kept
+      out of the generic field copy. New endpoint
+      POST /agent-installers/{id}/activate-version (switch active build).
+  - orchestrator/src/orchestrator/core/test_batch_worker.py
+      Install loop records installed_package_versions {agent_id:{version,url}}
+      on the snapshot-status row (Phase A, where installer+agent are known).
+  - orchestrator/src/orchestrator/templates/admin/agent_installers.html
+      Agent Package section rebuilt as version-list UI: version <select> +
+      "Add new version" + Version label field. JS: installerVersions/
+      activeVersionIndex state, _entryFromFields/_fieldsFromEntry/
+      _persistCurrentEntry/renderVersionSelect/onVersionSelect/addNewVersion/
+      onVersionLabelEdit/initVersions; saveInstaller gathers the active entry,
+      validates each entry (label+url+dl+path, unique labels) and sends
+      package_version + package_version_history. List table shows active version
+      badge.
+  - setup/backfill_package_version_history.py  (NEW)
+      Seeds one history entry from current fields for installers with NULL
+      history (version label = existing package_version else --default-version
+      'v1'; date_of_move=now). Dry-run by default; --apply to write. APPLIED on
+      local DB this session (3 Falcon installers seeded to 'v1').
+
+BEHAVIOR: server is the source of truth for date_of_move (auto). "Switch
+  version" = select + Save (or the activate-version endpoint). No data lost;
+  the executed version is traceable from TestBatchServerSnapshotStatusORM even
+  after the active version is later switched.
+pyflakes CLEAN + py_compile OK on all .py; admin/schemas/orm import-tested;
+  activate-version route + new columns confirmed present.
+
+--------------------------------------------------------------------------------
+2026-06-30  (addendum) capture agent SELF-REPORTED version in grouped flow
+--------------------------------------------------------------------------------
+  - services/agent_presence.py: + detect_agent_version(session, executor, server,
+    agent) — runs the matching AgentDetectionRule.version_cmd (mirrors the
+    verifier's _run_version_check), returns the version string or None. Never
+    raises.
+  - core/test_batch_worker.py: after each agent installs, capture detect_agent_
+    version and store it as installed_package_versions[agent_id]["detected_version"]
+    alongside the operator package label ("version") + url. Lets results be
+    grouped by REAL version for version-to-version comparison and flags a bad
+    install (label != reported). version_cmd optional -> detected_version=None.
+  pyflakes/py_compile OK; helper import-tested.
+
+================================================================================
+2026-06-30  Grouped test declares a PRIMARY agent (main_agent_id)
+--------------------------------------------------------------------------------
+PROBLEM: grouped tests never declared the "agent of interest" they were run for.
+  main_agent_id existed only on baseline_test_runs and Phase B left it NULL on
+  children, so version-to-version / cross-test comparison had no join key — you
+  couldn't group "all the Falcon tests" to compare v1 vs v2.
+
+CHANGE (7 files):
+  - orchestrator/src/orchestrator/models/orm.py
+      TestBatchORM + main_agent_id (FK->agents, nullable for back-compat) +
+      main_agent relationship.
+  - orchestrator/migrations/add_main_agent_id_to_test_batches.sql  (PG active +
+      SQL Server commented; nullable + FK). Applied to LOCAL SQL Server this
+      session; ALSO added baseline_test_runs.main_agent_id locally (its prior
+      migration was never applied locally — prod already has it).
+  - orchestrator/src/orchestrator/api/schemas.py
+      TestBatchSubmitRequest + main_agent_id (Optional); TestBatchResponse +
+      main_agent_id.
+  - orchestrator/src/orchestrator/api/admin.py
+      Helpers _agents_in_sets / _resolve_batch_main_agent (validates a supplied
+      id is in the chosen sets; else defaults to any agent in those sets so new
+      batches are never NULL). submit_test_batch sets batch.main_agent_id.
+  - orchestrator/src/orchestrator/services/test_batch_phase_b.py
+      Each child BaselineTestRunORM gets main_agent_id = batch.main_agent_id
+      (fallback: any agent in that child's set if the batch predates the column).
+  - orchestrator/src/orchestrator/templates/admin/test_batch_form.html
+      New "Primary Agent" <select>, populated from the agents in the selected
+      agent sets (refreshMainAgentOptions, called from updateInstallerSummary);
+      submitBatch requires it and sends main_agent_id.
+  - setup/backfill_grouped_test_main_agent.py  (NEW)
+      Backfills existing test_batches + their child baseline_test_runs to ANY
+      agent in the batch's sets (never overwrites non-NULL). Resolves the batch
+      main agent once so dry-run == apply. APPLIED locally (batch #1 -> agent 1;
+      children 20/21/22 -> 1).
+
+BACK-COMPAT: column nullable; existing rows backfilled; create API auto-fills
+  when unspecified. NOTHING breaks. Combined with package version history +
+  detected_version, comparison is now: same main_agent_id -> group by version ->
+  compare metrics.
+pyflakes + py_compile CLEAN on all .py; ORM/schema/admin import-verified;
+  backfill applied.

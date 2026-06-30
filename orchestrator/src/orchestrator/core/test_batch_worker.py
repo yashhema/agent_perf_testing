@@ -51,6 +51,7 @@ from orchestrator.core.baseline_execution import wait_for_stable_transport
 from orchestrator.core.reboot_state import check_pending_reboot
 from orchestrator.services.agent_presence import (
     detect_agent, enumerate_processes, build_enumerate_command,
+    check_stats_monitoring_ready, detect_agent_version,
 )
 from orchestrator.services.snapshot_manager import SnapshotManager
 
@@ -295,7 +296,9 @@ def _process_server(
         row.status = "installing"
         session.commit()
 
+        from orchestrator.models.orm import AgentORM
         agent_ids = sorted(a.agent_id for a in agent_set.agents)
+        installed_versions: dict = {}
         try:
             for agent_id in agent_ids:
                 row.current_agent_id = agent_id
@@ -312,6 +315,32 @@ def _process_server(
                 )
                 if not ok:
                     return _row_fail(session, row, f"agent {agent_id}: {reason}")
+                # Record the exact package version installed for this agent so
+                # results trace back to the build even if the installer's active
+                # version is switched later. Also capture the agent's
+                # SELF-REPORTED version (via the detection rule's version_cmd)
+                # so results can be grouped/compared by real version and a bad
+                # install (label != reported) can be spotted. version_cmd is
+                # optional — detected_version stays None when unset.
+                agent_orm = session.get(AgentORM, agent_id)
+                detected_version = None
+                if agent_orm is not None:
+                    try:
+                        detected_version = detect_agent_version(
+                            session, executor_box[0], server, agent_orm,
+                        )
+                    except Exception as e:  # never block install on this
+                        logger.warning(
+                            "detect_agent_version failed for agent %s: %s",
+                            agent_id, e,
+                        )
+                installed_versions[str(agent_id)] = {
+                    "version": installer.package_version,
+                    "url": installer.agent_package_url,
+                    "detected_version": detected_version,
+                }
+            row.installed_package_versions = installed_versions
+            session.commit()
 
             # --- verify running BEFORE snapshot ---
             # Active process-presence check via agent_detection_rules.service_regex
@@ -324,6 +353,18 @@ def _process_server(
                 session, batch_id, server_id, agent_set_id,
                 server=server, agent_set=agent_set,
                 executor_box=executor_box, provider=provider, cred=cred,
+            )
+            if not ok:
+                return _row_fail(session, row, reason)
+
+            # --- stats-collection readiness BEFORE snapshot ---
+            # An agent whose monitored patterns match no live process will
+            # record CPU/memory as 0 in every report. Refuse to bake such a
+            # target into a snapshot — fail now with the full process table so
+            # the operator can fix the pattern (see agent_presence.py).
+            ok, reason = _verify_stats_readiness(
+                session, batch_id, server_id, agent_set_id,
+                server=server, agent_set=agent_set, executor_box=executor_box,
             )
             if not ok:
                 return _row_fail(session, row, reason)
@@ -861,6 +902,64 @@ def _verify_agents_running(
             "post-install verification failed — agent(s) not running: "
             + ", ".join(not_running)
             + f". See {log_dir} for process_enumeration.txt + per-agent probes.",
+        )
+    return (True, None)
+
+
+def _verify_stats_readiness(
+    session, batch_id, server_id, agent_set_id,
+    *, server, agent_set, executor_box,
+) -> Tuple[bool, Optional[str]]:
+    """Confirm each agent's stats-monitoring patterns match a live process.
+
+    Mirrors how the report attributes per-process CPU/memory to an agent
+    (services.agent_presence.check_stats_monitoring_ready). A zero-match means
+    the snapshot would yield 0 stats for that agent forever, so we hard-fail
+    here. Always writes the full readiness report (incl. raw process table)
+    to disk for post-mortem.
+    """
+    from orchestrator.models.orm import AgentORM
+
+    log_dir = (
+        _LOG_ROOT / str(batch_id) / str(server_id) / str(agent_set_id)
+        / "stats_readiness"
+    )
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    agents = [
+        a for a in (session.get(AgentORM, sa.agent_id) for sa in agent_set.agents)
+        if a is not None
+    ]
+    try:
+        result = check_stats_monitoring_ready(
+            session, executor_box[0], server, agents,
+        )
+    except Exception as e:
+        logger.warning("stats-readiness check raised: %s", e)
+        (log_dir / "error.txt").write_text(
+            f"stats-readiness check raised: {e}\n",
+            encoding="utf-8", errors="replace",
+        )
+        return (False, f"stats-readiness check error: {e}")
+
+    (log_dir / "stats_readiness.txt").write_text(
+        result.report_text, encoding="utf-8", errors="replace",
+    )
+    for a in result.per_agent:
+        logger.info(
+            "stats_readiness %s (id=%d): %s — %d match(es)",
+            a.agent_name, a.agent_id, "OK" if a.ok else "NO MATCH",
+            len(a.matched),
+        )
+
+    if not result.ok:
+        unmatched = [a.agent_name for a in result.per_agent if not a.ok]
+        return (
+            False,
+            "stats-collection readiness failed — agent(s) with NO monitored "
+            "process (would record 0 CPU/memory): " + ", ".join(unmatched)
+            + f". See {log_dir}/stats_readiness.txt for the process table and "
+            "the exact field to fix.",
         )
     return (True, None)
 
