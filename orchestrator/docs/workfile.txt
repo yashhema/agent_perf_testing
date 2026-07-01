@@ -2377,3 +2377,48 @@ VERIFIED on local DB: Defender on a linux server -> collection=[] (emulator
   records nothing) but attribution=['MsMpEng'] — exactly the "matched but no
   data" bug, now caught. pyflakes + py_compile clean; imports + delegation
   verified (timeseries/default_charts still import _resolve_agent_patterns).
+
+================================================================================
+2026-07-01  Cross-test (version-to-version) comparison — add a 2nd test's data
+--------------------------------------------------------------------------------
+FEATURE: on the results page (Charts, Default Charts, Excel) select a SECOND
+test to include for comparison. Guardrail: only tests sharing a COMMON BASE are
+offered — same parent_run_id (the OS parent test, so identical "System (base)")
+AND same main_agent_id (primary agent). The base is shown ONCE; the other
+test's AGENT series/stats are ADDED alongside (base + Agent[run A] + Agent[run B]).
+This is the first code to READ main_agent_id/parent_run_id.
+
+CHANGE (4 files):
+  - api/default_charts.py:
+      * _run_version_label / _run_label — best-effort primary-agent installed
+        version (via TestBatchChildRun -> TestBatchServerSnapshotStatus.
+        installed_package_versions) for "v1 vs v2" labels.
+      * _comparable_runs(session, run) — siblings with same parent_run_id +
+        main_agent_id.
+      * _append_compare_series(...) — reuse _build_chart for the 2nd run, append
+        its agent series relabeled "[run B]" (base not duplicated). Shared by API
+        + Excel so overlay AND stats table come for free.
+      * NEW GET /{run_id}/comparable-runs (picker source).
+      * /default-charts/data gains compare_run_id (validated against
+        _comparable_runs); export.xlsx + email gain compare_run_id.
+  - api/timeseries.py: /timeseries/data gains compare_run_id — for series_kind=
+      'agent' it overlays the SAME agent series from the 2nd run (same server/lp/
+      cycle/metric), validated comparable. Lazy-imports default_charts to avoid a
+      cycle.
+  - setup/export_default_charts.py: export_default_charts(..., compare_run_id)
+      appends the 2nd run's agent series per (server,lp) chart; cover sheet notes
+      the compared run. (Pre-existing noqa F401 M/Base left intact.)
+  - templates/baseline_tests/results.html:
+      * Default Charts: "Compare with" <select> (from comparable-runs) ->
+        compare_run_id on data + Download + Email. Overlay + stats table render
+        automatically from appended series.
+      * Performance Charts: "Compare with" <select> -> compare_run_id on agent
+        series fetch (overlays the 2nd run's agent line).
+      * loadComparableRuns() (load-once) fills both selects; fired on both tab
+        opens.
+
+VERIFIED (local): comparable-runs for run 20 -> [21,22] (same base parent=17 +
+  main_agent=1), mutual. pyflakes/py_compile clean; route + helpers imported OK.
+  (Local runs have no stats so overlay is empty locally; picker/logic proven.)
+NOTE: comparison is keyed on (server, load_profile, metric); if the 2nd run
+  lacks that combo the compare series is simply absent.

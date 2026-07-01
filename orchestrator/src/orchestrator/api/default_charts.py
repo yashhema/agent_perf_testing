@@ -30,7 +30,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -53,6 +53,7 @@ from orchestrator.models.orm import (
     SnapshotProfileDataORM,
     SubgroupAgentORM,
     TestBatchChildRunORM,
+    TestBatchServerSnapshotStatusORM,
 )
 from orchestrator.services.auth import get_current_user
 
@@ -186,6 +187,88 @@ def _scoped_agent_ids(session: Session, run_id: int,
         set_agent_ids.update(link.agent_id for link in set_links)
     target_agent_ids = {t.tested_agent_id for t in targets if t.tested_agent_id}
     return sorted(set_agent_ids | target_agent_ids)
+
+
+# ---------------------------------------------------------------------------
+# Cross-test comparison (version-to-version) — requires a COMMON BASE
+# ---------------------------------------------------------------------------
+# Two tests are comparable only when they share the same OS baseline (common
+# base) AND the same primary agent. In the schema that is: same parent_run_id
+# (the OS parent test, whose baseline snapshot is the shared "System (base)")
+# and same main_agent_id. The base is shown once; the other test's AGENT series
+# are ADDED alongside so you see base + Agent(run A) + Agent(run B).
+def _run_version_label(session: Session, run: BaselineTestRunORM) -> Optional[str]:
+    """Best-effort installed package version of the run's primary agent, for a
+    'v1 vs v2' label. Resolved via the grouped test's snapshot-status rows.
+    Returns None if not resolvable."""
+    if run.main_agent_id is None:
+        return None
+    link = (session.query(TestBatchChildRunORM)
+            .filter(TestBatchChildRunORM.baseline_test_run_id == run.id).first())
+    if link is None:
+        return None
+    rows = (session.query(TestBatchServerSnapshotStatusORM)
+            .filter(TestBatchServerSnapshotStatusORM.batch_id == link.batch_id,
+                    TestBatchServerSnapshotStatusORM.agent_set_id == link.agent_set_id)
+            .all())
+    key = str(run.main_agent_id)
+    for r in rows:
+        ipv = r.installed_package_versions or {}
+        entry = ipv.get(key) if isinstance(ipv, dict) else None
+        if entry and entry.get("version"):
+            return str(entry["version"])
+    return None
+
+
+def _run_label(session: Session, run: BaselineTestRunORM) -> str:
+    ver = _run_version_label(session, run)
+    base = run.name or f"run #{run.id}"
+    return f"{base} (v: {ver})" if ver else base
+
+
+def _comparable_runs(session: Session, run: BaselineTestRunORM) -> List[BaselineTestRunORM]:
+    """Runs sharing this run's COMMON BASE (same parent_run_id) and same primary
+    agent (main_agent_id), excluding itself. Empty when the run has no common
+    base to anchor a comparison."""
+    if run.parent_run_id is None or run.main_agent_id is None:
+        return []
+    return (session.query(BaselineTestRunORM)
+            .filter(BaselineTestRunORM.id != run.id,
+                    BaselineTestRunORM.parent_run_id == run.parent_run_id,
+                    BaselineTestRunORM.main_agent_id == run.main_agent_id)
+            .order_by(BaselineTestRunORM.created_at).all())
+
+
+def _append_compare_series(session: Session, chart: Dict[str, Any],
+                           compare_run_id: int, server: ServerORM,
+                           lp: LoadProfileORM, metric: str,
+                           include_cycles: bool = False) -> None:
+    """Append the compare run's AGENT series (relabeled) to an existing chart.
+    Base/system series are NOT duplicated — the base is common. Mutates chart."""
+    cmp_run = session.get(BaselineTestRunORM, compare_run_id)
+    if cmp_run is None:
+        return
+    cmp_agent_ids = _scoped_agent_ids(session, compare_run_id, list(cmp_run.targets))
+    cmp_agents = (session.query(AgentORM)
+                  .filter(AgentORM.id.in_(cmp_agent_ids))
+                  .order_by(AgentORM.name).all()) if cmp_agent_ids else []
+    cmp_chart = _build_chart(session, compare_run_id, server, lp, metric,
+                             cmp_agents, include_cycles=include_cycles)
+    label = _run_label(session, cmp_run)
+    appended = 0
+    for s in cmp_chart["series"]:
+        if not s.get("agent_id"):
+            continue  # only the agent series; base/system are shared
+        s2 = dict(s)
+        s2["key"] = f"cmp{compare_run_id}_{s2['key']}"
+        s2["label"] = f"{s2['label']} · [{label}]"
+        s2["compare"] = True
+        s2["compare_run_id"] = compare_run_id
+        s2["compare_run_label"] = label
+        chart["series"].append(s2)
+        appended += 1
+    chart["compare_run"] = {"id": compare_run_id, "label": label,
+                            "series_added": appended}
 
 
 def _resolve_base_stats_paths(session: Session, target: BaselineTestRunTargetORM,
@@ -390,12 +473,37 @@ def get_default_charts_manifest(run_id: int,
 # ---------------------------------------------------------------------------
 # Data — one chart at a time
 # ---------------------------------------------------------------------------
+@router.get("/{run_id}/comparable-runs")
+def get_comparable_runs(run_id: int, session: Session = Depends(get_session)):
+    """Other test runs that can be compared with this one — same COMMON BASE
+    (parent_run_id) and same primary agent (main_agent_id). Populates the
+    'Compare with' picker."""
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+    runs = _comparable_runs(session, run)
+    return {
+        "run_id": run_id,
+        "this_version": _run_version_label(session, run),
+        "main_agent_id": run.main_agent_id,
+        "runs": [
+            {"id": r.id, "name": r.name, "label": _run_label(session, r),
+             "version": _run_version_label(session, r),
+             "status": r.state.value if getattr(r, "state", None) else None,
+             "created_at": r.created_at.isoformat() if r.created_at else None}
+            for r in runs
+        ],
+    }
+
+
 @router.get("/{run_id}/default-charts/data")
 def get_default_chart_data(
     run_id: int,
     server_id: int = Query(...),
     load_profile_id: int = Query(...),
     metric: str = Query(...),
+    compare_run_id: Optional[int] = Query(
+        None, description="Optional 2nd run to overlay (must share the base)"),
     session: Session = Depends(get_session),
 ):
     run = session.get(BaselineTestRunORM, run_id)
@@ -415,7 +523,18 @@ def get_default_chart_data(
     agents = (session.query(AgentORM)
               .filter(AgentORM.id.in_(agent_ids))
               .order_by(AgentORM.name).all()) if agent_ids else []
-    return _build_chart(session, run_id, server, lp, metric, agents)
+    chart = _build_chart(session, run_id, server, lp, metric, agents)
+
+    if compare_run_id is not None:
+        # Only allow a comparison that shares the common base + primary agent.
+        allowed = {r.id for r in _comparable_runs(session, run)}
+        if compare_run_id not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=("compare_run_id is not comparable with this run "
+                        "(needs the same base / parent test and primary agent)"))
+        _append_compare_series(session, chart, compare_run_id, server, lp, metric)
+    return chart
 
 
 # ---------------------------------------------------------------------------
@@ -543,15 +662,23 @@ def _load_exporter():
 
 
 @router.get("/{run_id}/default-charts/export.xlsx")
-def export_default_charts(run_id: int, session: Session = Depends(get_session)):
+def export_default_charts(run_id: int,
+                          compare_run_id: Optional[int] = Query(None),
+                          session: Session = Depends(get_session)):
     run = session.get(BaselineTestRunORM, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Baseline test run not found")
+    if compare_run_id is not None:
+        allowed = {r.id for r in _comparable_runs(session, run)}
+        if compare_run_id not in allowed:
+            raise HTTPException(status_code=400,
+                detail="compare_run_id is not comparable with this run")
     mod = _load_exporter()
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
         out_path = Path(tmp.name)
     try:
-        mod.export_default_charts(session, run_id, out_path)
+        mod.export_default_charts(session, run_id, out_path,
+                                  compare_run_id=compare_run_id)
         data = out_path.read_bytes()
     finally:
         try:
@@ -582,6 +709,13 @@ def email_default_charts(run_id: int,
     if not run:
         raise HTTPException(status_code=404, detail="Baseline test run not found")
 
+    compare_run_id = (payload or {}).get("compare_run_id")
+    if compare_run_id is not None:
+        allowed = {r.id for r in _comparable_runs(session, run)}
+        if compare_run_id not in allowed:
+            raise HTTPException(status_code=400,
+                detail="compare_run_id is not comparable with this run")
+
     mod = _load_exporter()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (run.name or f"run-{run_id}"))
     with tempfile.NamedTemporaryFile(
@@ -589,7 +723,8 @@ def email_default_charts(run_id: int,
     ) as tmp:
         out_path = Path(tmp.name)
     try:
-        mod.export_default_charts(session, run_id, out_path)
+        mod.export_default_charts(session, run_id, out_path,
+                                  compare_run_id=compare_run_id)
         body = (
             f"Default Charts report for baseline test run #{run_id}"
             f" ({run.name}).\n\nAttached: {out_path.name}\n"

@@ -334,6 +334,9 @@ def get_timeseries_data(
     agent_id: Optional[int] = Query(None, description="Required when series_kind='agent'"),
     process_name: Optional[str] = Query(None, description="Required when series_kind='process'"),
     max_points: int = Query(1500, ge=10, le=10000),
+    compare_run_id: Optional[int] = Query(
+        None, description="Optional 2nd run to overlay the SAME agent series from "
+                          "(must share the base; only applies to series_kind='agent')"),
     session: Session = Depends(get_session),
 ):
     run = session.get(BaselineTestRunORM, run_id)
@@ -426,31 +429,67 @@ def get_timeseries_data(
         a = session.get(AgentORM, agent_id)
         label_bits.append(f"agent:{a.name if a else agent_id}")
 
-    return {
-        "series": [{
-            "id": "-".join(label_bits + [metric]),
-            "label": " · ".join(label_bits + [metric_meta.get("label", metric)]),
-            "metric": metric,
-            "unit": metric_meta.get("unit", ""),
-            "snapshot_key": snapshot_key,
-            "series_kind": series_kind,
-            "process_name": process_name,
-            "server_id": server_id,
-            "cycle": cycle,
-            "load_profile_id": load_profile_id,
-            "x": xs,
-            "y": ys,
-            "sample_count": len(xs),
-            "matched_processes": matched_processes,
-            "server_name": server_name,
-            "lp_name": lp_name,
-            "cpu_count": cpu_count,
-            "pattern_source": pattern_source,
-            "patterns_used": patterns_used,
-            "server_os_family": (server_obj.os_family.value
-                                 if server_obj and server_obj.os_family else None),
-        }],
-    }
+    series_list = [{
+        "id": "-".join(label_bits + [metric]),
+        "label": " · ".join(label_bits + [metric_meta.get("label", metric)]),
+        "metric": metric,
+        "unit": metric_meta.get("unit", ""),
+        "snapshot_key": snapshot_key,
+        "series_kind": series_kind,
+        "process_name": process_name,
+        "server_id": server_id,
+        "cycle": cycle,
+        "load_profile_id": load_profile_id,
+        "x": xs,
+        "y": ys,
+        "sample_count": len(xs),
+        "matched_processes": matched_processes,
+        "server_name": server_name,
+        "lp_name": lp_name,
+        "cpu_count": cpu_count,
+        "pattern_source": pattern_source,
+        "patterns_used": patterns_used,
+        "server_os_family": (server_obj.os_family.value
+                             if server_obj and server_obj.os_family else None),
+    }]
+
+    # --- optional cross-test overlay: the SAME agent series from another run ---
+    # Only for agent series (base/system are the shared common base). The 2nd run
+    # must be comparable (same base + primary agent), enforced via default_charts.
+    if compare_run_id is not None and series_kind == "agent" and agent_id is not None:
+        from orchestrator.api.default_charts import _comparable_runs, _run_label
+        if compare_run_id in {r.id for r in _comparable_runs(session, run)}:
+            cmp_er = (session.query(BaselineExecutionResultORM)
+                      .filter(BaselineExecutionResultORM.baseline_test_run_id == compare_run_id,
+                              BaselineExecutionResultORM.server_id == server_id,
+                              BaselineExecutionResultORM.load_profile_id == load_profile_id,
+                              BaselineExecutionResultORM.cycle == cycle)
+                      .first())
+            cmp_stats = _load_stats_file(cmp_er.stats_path) if cmp_er else None
+            if cmp_stats is not None:
+                cxs, cys, cmatched = _agent_series(
+                    cmp_stats, metric, patterns_used, cpu_count)
+                cxs, cys = _downsample(cxs, cys, max_points)
+                cmp_run = session.get(BaselineTestRunORM, compare_run_id)
+                cmp_label = _run_label(session, cmp_run) if cmp_run else f"run #{compare_run_id}"
+                series_list.append({
+                    "id": f"cmp{compare_run_id}-" + "-".join(label_bits + [metric]),
+                    "label": " · ".join(label_bits + [metric_meta.get("label", metric)])
+                             + f" · [{cmp_label}]",
+                    "metric": metric, "unit": metric_meta.get("unit", ""),
+                    "snapshot_key": snapshot_key, "series_kind": "agent",
+                    "process_name": None, "server_id": server_id, "cycle": cycle,
+                    "load_profile_id": load_profile_id, "x": cxs, "y": cys,
+                    "sample_count": len(cxs), "matched_processes": cmatched,
+                    "server_name": server_name, "lp_name": lp_name,
+                    "cpu_count": cpu_count, "pattern_source": pattern_source,
+                    "patterns_used": patterns_used,
+                    "compare": True, "compare_run_id": compare_run_id,
+                    "server_os_family": (server_obj.os_family.value
+                                         if server_obj and server_obj.os_family else None),
+                })
+
+    return {"series": series_list}
 
 
 # ---------------------------------------------------------------------------

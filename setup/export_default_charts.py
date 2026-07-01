@@ -51,7 +51,9 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from orchestrator.api.default_charts import (  # noqa: E402
+    _append_compare_series,
     _build_chart,
+    _run_label,
     _scoped_agent_ids,
 )
 from orchestrator.api.timeseries import SYSTEM_METRICS  # noqa: E402
@@ -377,7 +379,8 @@ def _build_metric_sheets(wb: Workbook, metric: Dict[str, Any],
 
 
 def export_default_charts(session: Session, run_id: int, out_path: Path,
-                          metrics: Optional[List[str]] = None) -> Dict[str, Any]:
+                          metrics: Optional[List[str]] = None,
+                          compare_run_id: Optional[int] = None) -> Dict[str, Any]:
     run = session.get(BaselineTestRunORM, run_id)
     if not run:
         raise ValueError(f"Baseline test run #{run_id} not found")
@@ -410,6 +413,13 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
     cover.cell(3, 1, value=f"Test type: {run.test_type.value if run.test_type else '-'}")
     cover.cell(4, 1, value=f"Generated: {datetime.utcnow().isoformat(timespec='seconds')}Z")
     cover.cell(5, 1, value=f"Servers: {len(servers)} · Load profiles: {len(lps)} · Agents: {len(agents)}")
+    if compare_run_id is not None:
+        cmp_run = session.get(BaselineTestRunORM, compare_run_id)
+        if cmp_run is not None:
+            cover.cell(6, 1,
+                       value=f"Compared against: {_run_label(session, cmp_run)} "
+                             f"(run #{compare_run_id}) — shared base"
+                       ).font = Font(bold=True, color="C00000")
     cover.column_dimensions["A"].width = 60
 
     sheets_written = 0
@@ -424,6 +434,11 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
             for lp in lps:
                 ch = _build_chart(session, run_id, server, lp, metric_key,
                                   agents, include_cycles=True)
+                if compare_run_id is not None:
+                    # Add the 2nd test's agent series (shared base shown once).
+                    _append_compare_series(
+                        session, ch, compare_run_id, server, lp, metric_key,
+                        include_cycles=True)
                 charts.append(ch)
                 if any((s.get("y") or []) for s in ch["series"]):
                     non_empty = True

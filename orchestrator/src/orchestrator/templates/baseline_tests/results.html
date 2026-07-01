@@ -194,6 +194,17 @@
       </div>
     </div>
 
+    <div class="row g-3 mt-1">
+      <div class="col-md-4">
+        <label class="form-label small fw-bold">Compare with (overlays the same Agent series from a 2nd test)
+          <i class="bi bi-info-circle" title="Only tests with the SAME base and same primary agent are listed. Applies to Agent series."></i>
+        </label>
+        <select id="pc-compare" class="form-select form-select-sm">
+          <option value="">— none —</option>
+        </select>
+      </div>
+    </div>
+
     <div class="small text-muted mt-3" id="charts-help">
       <strong>Tip:</strong> hold <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> to multi-select.
       Each chart is interactive — Plotly's mode bar (top-right of each chart)
@@ -235,11 +246,19 @@
         <label class="form-label small fw-bold">Server (multi-select for UI; Excel always includes all)</label>
         <select id="dc-server" class="form-select form-select-sm" multiple size="4"></select>
       </div>
-      <div class="col-md-3">
+      <div class="col-md-2">
         <label class="form-label small fw-bold">Metric</label>
         <select id="dc-metric" class="form-select form-select-sm"></select>
       </div>
-      <div class="col-md-3 d-flex align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Compare with
+          <i class="bi bi-info-circle" title="Only tests with the SAME base and same primary agent are listed"></i>
+        </label>
+        <select id="dc-compare" class="form-select form-select-sm">
+          <option value="">— none —</option>
+        </select>
+      </div>
+      <div class="col-md-2 d-flex align-items-end">
         <button id="dc-render" class="btn btn-primary btn-sm">
           <i class="bi bi-play-fill me-1"></i>Render
         </button>
@@ -434,6 +453,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Lazy-load chart manifest the first time the user opens the Charts tab.
     document.getElementById('tab-charts-btn').addEventListener('shown.bs.tab', () => {
       if (!_manifest) loadChartManifest();
+      loadComparableRuns();
     });
   } catch (e) { showToast(e.message, 'danger'); }
 });
@@ -686,6 +706,9 @@ async function renderCharts() {
               });
               if (inner.p) params.set('process_name', inner.p);
               if (inner.a) params.set('agent_id', inner.a);
+              // Cross-test overlay only applies to Agent series (base is shared).
+              const pcCmp = (document.getElementById('pc-compare') || {}).value || '';
+              if (kind === 'agent' && pcCmp) params.set('compare_run_id', pcCmp);
               requests.push({s, c, lp, snap, m, ...inner,
                 url: `/api/baseline-tests/${RUN_ID}/timeseries/data?${params}`});
             }
@@ -968,9 +991,13 @@ document.addEventListener('DOMContentLoaded', () => {
     downloadAuthed('/api/baseline-tests/' + RUN_ID + '/export.xlsx',
                    'baseline-' + RUN_ID + '-results.xlsx'));
   const dcBtn = document.getElementById('dc-download-btn');
-  if (dcBtn) dcBtn.addEventListener('click', () =>
-    downloadAuthed('/api/baseline-tests/' + RUN_ID + '/default-charts/export.xlsx',
-                   'default-charts-' + RUN_ID + '.xlsx'));
+  if (dcBtn) dcBtn.addEventListener('click', () => {
+    const cmp = (document.getElementById('dc-compare') || {}).value || '';
+    const url = '/api/baseline-tests/' + RUN_ID + '/default-charts/export.xlsx'
+      + (cmp ? ('?compare_run_id=' + encodeURIComponent(cmp)) : '');
+    downloadAuthed(url, 'default-charts-' + RUN_ID
+      + (cmp ? ('-vs-' + cmp) : '') + '.xlsx');
+  });
 });
 
 async function loadDefaultChartsManifest() {
@@ -989,7 +1016,35 @@ async function loadDefaultChartsManifest() {
     emailBtn.title = m.mailx_available
       ? 'Email the .xlsx via local mailx'
       : "'mail' (mailx) not installed on this orchestrator host — use Download instead";
+    await loadComparableRuns();
   } catch (e) { showToast(e.message, 'danger'); }
+}
+
+// Populate the "Compare with" dropdown from comparable-runs (same base + agent).
+let _comparableLoaded = false;
+async function loadComparableRuns() {
+  if (_comparableLoaded) return;
+  try {
+    const r = await API.get('/api/baseline-tests/' + RUN_ID + '/comparable-runs');
+    const opts = ['<option value="">— none —</option>'].concat(
+      (r.runs || []).map(x =>
+        `<option value="${x.id}">${escHtml(x.label || ('run #' + x.id))}</option>`));
+    const dcSel = document.getElementById('dc-compare');
+    if (dcSel) dcSel.innerHTML = opts.join('');
+    const pcSel = document.getElementById('pc-compare');
+    if (pcSel) pcSel.innerHTML = opts.join('');
+    if (!(r.runs || []).length) {
+      [dcSel, pcSel].forEach(sel => {
+        if (sel) sel.innerHTML = '<option value="">— no comparable test (needs same base + primary agent) —</option>';
+      });
+    }
+    _comparableLoaded = true;
+  } catch (e) { /* non-fatal: comparison just unavailable */ }
+}
+
+function _dcCompareParam() {
+  const v = (document.getElementById('dc-compare') || {}).value || '';
+  return v ? ('&compare_run_id=' + encodeURIComponent(v)) : '';
 }
 
 async function renderDefaultCharts() {
@@ -1018,6 +1073,7 @@ async function renderDefaultCharts() {
       fetches.push(API.get(
         `/api/baseline-tests/${RUN_ID}/default-charts/data` +
         `?server_id=${s.id}&load_profile_id=${lp.id}&metric=${encodeURIComponent(metric)}`
+        + _dcCompareParam()
       ).then(d => ({server: s, lp, data: d}))
        .catch(e => ({server: s, lp, error: e.message})));
     }
@@ -1137,9 +1193,10 @@ async function sendDefaultChartsEmail() {
   btn.disabled = true;
   status.innerHTML = '<span class="text-muted">Building Excel and sending...</span>';
   try {
+    const cmp = (document.getElementById('dc-compare') || {}).value || '';
+    const payload = cmp ? {email, compare_run_id: parseInt(cmp, 10)} : {email};
     const res = await API.post(
-      '/api/baseline-tests/' + RUN_ID + '/default-charts/email',
-      {email});
+      '/api/baseline-tests/' + RUN_ID + '/default-charts/email', payload);
     status.innerHTML = `<span class="text-success">Sent to ${escHtml(res.email)}.</span>`;
   } catch (e) {
     status.innerHTML = `<span class="text-danger">${escHtml(e.message)}</span>`;
