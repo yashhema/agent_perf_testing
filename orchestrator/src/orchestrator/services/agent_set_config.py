@@ -40,22 +40,63 @@ def _dedupe_preserve_order(seq: List[str]) -> List[str]:
     return list(dict.fromkeys(x for x in seq if x))
 
 
+def derive_collection_patterns_for_agent(
+    session: Session,
+    server: ServerORM,
+    agent_id: int,
+) -> Tuple[List[str], List[str]]:
+    """Per-agent (service_monitor_patterns, monitored_directories) — the SINGLE
+    source of truth for what the emulator collector is configured with for an
+    agent on this server's OS.
+
+    Uses AgentDetectionRule.service_regex whose os_regex matches the server OS
+    string. It deliberately does NOT consult agent.process_patterns — the
+    collector never sees those. Called by derive_from_agent_sets (the real run)
+    AND by services.agent_presence (the verifier / pre-snapshot gate), so the
+    two can never drift.
+    """
+    os_str = _server_os_string(server)
+    rules = (
+        session.query(AgentDetectionRuleORM)
+        .filter(AgentDetectionRuleORM.agent_id == agent_id)
+        .all()
+    )
+    patterns: List[str] = []
+    directories: List[str] = []
+    for rule in rules:
+        try:
+            if not re.search(rule.os_regex, os_str, re.IGNORECASE):
+                continue
+        except re.error as e:
+            logger.warning(
+                "collection derivation: rule #%d has invalid os_regex %r: %s",
+                rule.id, rule.os_regex, e,
+            )
+            continue
+        if rule.service_regex:
+            patterns.append(rule.service_regex)
+        if rule.monitored_directories:
+            directories.extend(rule.monitored_directories)
+    return _dedupe_preserve_order(patterns), _dedupe_preserve_order(directories)
+
+
 def derive_from_agent_sets(
     session: Session,
     server: ServerORM,
     agent_set_ids: List[int],
 ) -> Tuple[List[str], List[str]]:
     """Walk agent_sets -> agents -> matching detection rules. Return
-    (patterns, directories). Empty lists if no match or no agent_sets."""
+    (patterns, directories). Empty lists if no match or no agent_sets.
+
+    Delegates the per-agent work to derive_collection_patterns_for_agent so the
+    verifier validates EXACTLY what this produces."""
     if not agent_set_ids:
         return [], []
 
-    os_str = _server_os_string(server)
     logger.debug(
-        "derive_from_agent_sets: matching os_regex against %r "
-        "(agent_set_ids=%s)", os_str, agent_set_ids,
+        "derive_from_agent_sets: os=%r (agent_set_ids=%s)",
+        _server_os_string(server), agent_set_ids,
     )
-
     agent_id_rows = (
         session.query(SubgroupAgentORM.agent_id)
         .filter(SubgroupAgentORM.subgroup_def_id.in_(agent_set_ids))
@@ -66,30 +107,52 @@ def derive_from_agent_sets(
     if not agent_ids:
         return [], []
 
-    rules = (
-        session.query(AgentDetectionRuleORM)
-        .filter(AgentDetectionRuleORM.agent_id.in_(agent_ids))
-        .all()
-    )
-
     patterns: List[str] = []
     directories: List[str] = []
-    for rule in rules:
-        try:
-            if not re.search(rule.os_regex, os_str, re.IGNORECASE):
-                continue
-        except re.error as e:
-            logger.warning(
-                "agent_set derivation: rule #%d has invalid os_regex %r: %s",
-                rule.id, rule.os_regex, e,
-            )
-            continue
-        if rule.service_regex:
-            patterns.append(rule.service_regex)
-        if rule.monitored_directories:
-            directories.extend(rule.monitored_directories)
-
+    for aid in agent_ids:
+        p, d = derive_collection_patterns_for_agent(session, server, aid)
+        patterns.extend(p)
+        directories.extend(d)
     return _dedupe_preserve_order(patterns), _dedupe_preserve_order(directories)
+
+
+def _server_os_candidates(server: ServerORM) -> List[str]:
+    """OS strings AgentDetectionRule.os_regex is matched against for the
+    ATTRIBUTION resolver (report side). Kept identical to the historical
+    api/timeseries copy."""
+    if server is None:
+        return []
+    fam = server.os_family.value if server.os_family else ""
+    vendor = (server.os_vendor_family or "").lower()
+    return [c for c in (fam, vendor, f"{vendor} {fam}".strip()) if c]
+
+
+def resolve_attribution_patterns(
+    session: Session, agent, server: ServerORM,
+) -> Tuple[List[str], str]:
+    """The SINGLE source of truth for the report/dashboard ATTRIBUTION patterns:
+    AgentDetectionRule.service_regex whose os_regex matches the server OS, else
+    fall back to AgentORM.process_patterns. Returns (patterns, source_label).
+
+    api/timeseries._resolve_agent_patterns and services.agent_presence both call
+    this — no more drift between report and verifier.
+    """
+    candidates = _server_os_candidates(server)
+    if candidates:
+        rules = (session.query(AgentDetectionRuleORM)
+                 .filter(AgentDetectionRuleORM.agent_id == agent.id).all())
+        matched: List[str] = []
+        for rule in rules:
+            try:
+                rx = re.compile(rule.os_regex, re.IGNORECASE)
+            except re.error:
+                continue
+            if any(rx.search(c) for c in candidates) and rule.service_regex:
+                matched.append(rule.service_regex)
+        if matched:
+            os_label = server.os_family.value if server and server.os_family else "?"
+            return _dedupe_preserve_order(matched), f"detection_rule:{os_label}"
+    return (agent.process_patterns or []), "agent.process_patterns"
 
 
 def derive_directories_for_agent(

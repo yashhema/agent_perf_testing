@@ -864,31 +864,52 @@ def _render_step_executions(executions, step_label: str):
 
 
 def _stats_readiness_stage(session, executor, server, agent):
-    """Confirm the agent's monitored process is present so stats won't be 0.
-
-    On no-match: prints the FULL live process table + the exact form/field to
-    fill, then FAILS IMMEDIATELY (raises CheckFailed). Runs BEFORE Live Action.
+    """Evaluate BOTH stats gates (collection + attribution) using the SAME
+    functions the real run/report use. Prints the full 2-gate report + process
+    table + the exact field to fix. Returns (ok: bool, reason: str). Does NOT
+    raise — the final verdict reports stats capture AND live traffic together.
     """
     from orchestrator.services.agent_presence import check_stats_monitoring_ready
-    _section("Stage: stats-collection readiness (monitored process present?)")
+    _section("Stage: stats-collection readiness (COLLECTION + ATTRIBUTION gates)")
     result = check_stats_monitoring_ready(session, executor, server, [agent])
-    # report_text includes per-agent verdict, remediation, AND the raw process
-    # table — exactly the "capture all process list + tell which field to fill".
     for line in result.report_text.splitlines():
         _emit(f"  {line}")
-    if not result.ok:
-        a = result.per_agent[0] if result.per_agent else None
-        raise CheckFailed(
-            f"stats-collection readiness FAILED for {agent.name}: no live "
-            "process matched its monitoring patterns -> CPU/memory would be 0 "
-            "in EVERY report. The process table and the exact field to fill "
-            "(agent_detection_rules.service_regex / agents.process_patterns) "
-            "are printed above."
-            + (f" Patterns tried (source={a.source_label}): {a.patterns}" if a else "")
-        )
-    a = result.per_agent[0]
-    _ok(f"{agent.name}: {len(a.matched)} monitored process(es) present "
-        f"(source={a.source_label}).")
+    a = result.per_agent[0] if result.per_agent else None
+    if result.ok:
+        _ok(f"{agent.name}: stats WILL be captured (both gates pass).")
+        return True, "collection + attribution gates pass"
+    # Build a short reason naming the failing gate(s).
+    parts = []
+    if a and not a.collection_ok:
+        parts.append("collection gate: emulator would record nothing "
+                     f"(service_monitor_patterns={a.collection_patterns or 'EMPTY'})")
+    if a and not a.attribution_ok:
+        parts.append("attribution gate: report cannot label it "
+                     f"(patterns={a.attribution_patterns or 'none'})")
+    reason = "; ".join(parts) or "no live process matched"
+    _fail(f"stats will NOT be captured for {agent.name}",
+          detail=reason,
+          hint="see the 2-gate report + process table above for the exact "
+               "detection-rule service_regex / process_patterns to set")
+    return False, reason
+
+
+def _print_final_verdict(agent_name, server_str, stats_ok, stats_reason,
+                         live_ok, live_reason):
+    """Unambiguous end-of-run summary: will stats be captured? will live traffic
+    work? Printed regardless of later-stage outcome."""
+    def _yn(v):
+        return "YES" if v is True else ("NO" if v is False else "N/A (not configured)")
+    _section("FINAL VERDICT")
+    _emit(f"  Agent: {agent_name or '?'}   Server: {server_str or '?'}")
+    _emit(f"  STATS DATA CAPTURE : {_yn(stats_ok)}"
+          + (f"   — {stats_reason}" if stats_ok is False and stats_reason else ""))
+    _emit(f"  LIVE TRAFFIC       : {_yn(live_ok)}"
+          + (f"   — {live_reason}" if live_ok is False and live_reason else ""))
+    if stats_ok is False:
+        _emit("  >>> Stats will read 0 in the dashboard until the gate above is fixed.")
+    if live_ok is False:
+        _emit("  >>> Live Action had a failing step (see the Live Action stage above).")
 
 
 def _capture_agent_metrics(session, executor, server, agent, when: str):
@@ -1015,6 +1036,14 @@ def main():
     _info(f"Transcript and per-stage logs: {run_root}")
 
     executor = None
+    # Clear-cut verdicts accumulated as stages run, printed in the final summary
+    # (None = not evaluated / not applicable, True = yes, False = no).
+    stats_capture_ok = None
+    stats_capture_reason = ""
+    live_traffic_ok = None
+    live_traffic_reason = ""
+    verdict_agent_name = ""
+    verdict_server = ""
     try:
         # -------- Mode --------
         _section("Step 0 - Mode")
@@ -1340,10 +1369,13 @@ def main():
             _info("Installer has no singletime_setup - skipping.")
 
         # -------- stats-collection readiness (BEFORE Live Action) --------
-        # Fail immediately (with the full process table + the field to fix) if
-        # the agent's monitored process is absent — otherwise its CPU/memory is
-        # silently 0 in every report.
-        _stats_readiness_stage(session, executor, server, agent)
+        # Both gates (collection + attribution) via the SAME functions the real
+        # run/report use. Records a verdict (does not abort) so the final
+        # summary can state stats AND live-traffic together.
+        verdict_agent_name = agent.name
+        verdict_server = f"{server.hostname} ({os_family})"
+        stats_capture_ok, stats_capture_reason = _stats_readiness_stage(
+            session, executor, server, agent)
 
         la_cfg = installer.live_action or {}
         if isinstance(la_cfg, dict) and la_cfg.get("steps"):
@@ -1371,11 +1403,14 @@ def main():
                 _render_step_executions(r.executions, f"live_action cycle {ci}")
                 if not r.success:
                     la_failed = True
+            live_traffic_ok = not la_failed
             if la_failed:
-                raise CheckFailed(
-                    "Live Action verify failed (a cycle had a failing step)")
-            _ok(f"Live Action verified ({len(la_results)} cycle(s)).")
+                live_traffic_reason = "a Live Action cycle had a failing step"
+                _fail("Live Action verify failed (a cycle had a failing step)")
+            else:
+                _ok(f"Live Action verified ({len(la_results)} cycle(s)).")
         else:
+            live_traffic_ok = None  # not configured
             _info("Installer has no live_action - skipping.")
 
         # -------- (g.8) Post-Test Report (orchestrator step -> JSON table) --------
@@ -1429,6 +1464,10 @@ def main():
                 "Install-only mode: skipping uninstall stage. Agent remains "
                 "installed on this target."
             )
+            _print_final_verdict(
+                verdict_agent_name, verdict_server,
+                stats_capture_ok, stats_capture_reason,
+                live_traffic_ok, live_traffic_reason)
             _section("RESULT")
             _ok("Install verified. Agent detected on target (left installed).")
             _info(f"Transcript: {run_root / 'transcript.log'}")
@@ -1456,12 +1495,20 @@ def main():
                 "round-trip. Agent remains installed on this target."
             )
 
+        _print_final_verdict(
+            verdict_agent_name, verdict_server,
+            stats_capture_ok, stats_capture_reason,
+            live_traffic_ok, live_traffic_reason)
         _section("RESULT")
         _ok("All stages passed. Installer round-trip verified.")
         _info(f"Transcript: {run_root / 'transcript.log'}")
         return 0
 
     except CheckFailed as e:
+        _print_final_verdict(
+            verdict_agent_name, verdict_server,
+            stats_capture_ok, stats_capture_reason,
+            live_traffic_ok, live_traffic_reason)
         _section("RESULT")
         _fail("Validation stopped on first failure", detail=str(e))
         return 1

@@ -2332,3 +2332,48 @@ BACK-COMPAT: column nullable; existing rows backfilled; create API auto-fills
   compare metrics.
 pyflakes + py_compile CLEAN on all .py; ORM/schema/admin import-verified;
   backfill applied.
+
+================================================================================
+2026-07-01  Stats readiness: TWO gates via SINGLE source of truth + clear verdict
+--------------------------------------------------------------------------------
+PROBLEM: verifier said the agent "matched" but the dashboard showed no stats.
+  Root cause = TWO different pattern sets that had DRIFTED because the readiness
+  check REPLICATED the logic:
+    - COLLECTION gate (what the emulator records): service_monitor_patterns,
+      derived from AgentDetectionRule.service_regex ONLY (NOT process_patterns).
+    - ATTRIBUTION gate (what the report labels): detection service_regex ELSE
+      agent.process_patterns.
+  An agent with process_patterns but no OS-matching detection rule passes
+  attribution yet the emulator gets EMPTY patterns and records nothing.
+
+FIX — one canonical implementation each, called everywhere (no drift):
+  - services/agent_set_config.py:
+      * derive_collection_patterns_for_agent(session, server, agent_id) — the
+        per-agent collection derivation; derive_from_agent_sets now delegates to
+        it (real run) AND agent_presence uses it (verifier/gate).
+      * resolve_attribution_patterns(session, agent, server) — moved the
+        canonical attribution resolver here.
+  - api/timeseries.py: _resolve_agent_patterns is now a thin wrapper over
+      resolve_attribution_patterns (kept the name; default_charts still imports
+      it). Removed the duplicate _server_os_candidates + body.
+  - services/agent_presence.py: resolve_stat_patterns / resolve_collection_
+      patterns are thin wrappers over the agent_set_config functions (deleted
+      the replicated bodies). check_stats_monitoring_ready now evaluates BOTH
+      gates: AgentStatReadiness carries collection_* and attribution_* (ok =
+      both). Matching is psutil-faithful (_psutil_name_candidates: Windows also
+      tries name+'.exe'). report_text shows both gates + per-gate remediation.
+  - core/test_batch_worker.py: _verify_stats_readiness logs both gates (updated
+      for the new dataclass; the pre-snapshot gate is now stricter — requires
+      collection AND attribution, which is correct: either failing => 0 stats).
+  - setup/verify_agent_installer.py:
+      * stats-readiness stage now RECORDS a verdict (does not abort) so the run
+        can report stats AND live traffic together.
+      * NEW _print_final_verdict -> a "FINAL VERDICT" block stating, clear-cut:
+        STATS DATA CAPTURE: YES/NO (+reason), LIVE TRAFFIC: YES/NO/N/A.
+        Printed on success, install-only, and CheckFailed paths.
+      * Live Action records live_traffic_ok instead of raising.
+
+VERIFIED on local DB: Defender on a linux server -> collection=[] (emulator
+  records nothing) but attribution=['MsMpEng'] — exactly the "matched but no
+  data" bug, now caught. pyflakes + py_compile clean; imports + delegation
+  verified (timeseries/default_charts still import _resolve_agent_patterns).

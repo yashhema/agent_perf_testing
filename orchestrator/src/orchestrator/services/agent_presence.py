@@ -317,13 +317,33 @@ class ProcInfo:
 
 @dataclass
 class AgentStatReadiness:
-    """Whether an agent's stats-monitoring patterns match a live process."""
+    """Whether an agent will actually get CPU/memory captured. Two gates, both
+    required (either failing => 0 stats):
+
+      COLLECTION gate — the emulator records a process into process_stats only
+        if its psutil name matches a `service_monitor_patterns` regex. Those are
+        derived (agent_set_config.derive_from_agent_sets) from the agent's
+        AgentDetectionRule.service_regex ONLY — `process_patterns` is NOT used.
+      ATTRIBUTION gate — the report/dashboard attributes a captured process to
+        the agent via detection service_regex, ELSE agent.process_patterns.
+
+    An agent with process_patterns but no matching detection rule passes
+    attribution yet the emulator is configured with NO patterns -> nothing is
+    ever recorded. That is exactly why a target can "match" but show no data.
+    """
     agent_id: int
     agent_name: str
-    patterns: List[str]
-    source_label: str               # where the patterns came from
-    matched: List[ProcInfo] = field(default_factory=list)
-    ok: bool = False
+    # collection gate (what the emulator will actually record)
+    collection_patterns: List[str] = field(default_factory=list)
+    collection_source: str = ""
+    collection_matched: List[ProcInfo] = field(default_factory=list)
+    collection_ok: bool = False
+    # attribution gate (what the report will label)
+    attribution_patterns: List[str] = field(default_factory=list)
+    attribution_source: str = ""
+    attribution_matched: List[ProcInfo] = field(default_factory=list)
+    attribution_ok: bool = False
+    ok: bool = False                # collection_ok AND attribution_ok
     remediation: str = ""           # how to fix, when not ok
 
 
@@ -336,46 +356,58 @@ class StatsReadinessResult:
     report_text: str                # full human-readable report (logged/printed)
 
 
-def _server_os_candidates(server) -> List[str]:
-    """OS strings an AgentDetectionRuleORM.os_regex is matched against.
-
-    Mirrors api/timeseries._server_os_candidates so this readiness check uses
-    EXACTLY the same pattern resolution the report/Excel uses.
-    """
-    if server is None:
-        return []
-    fam = server.os_family.value if getattr(server, "os_family", None) else ""
-    vendor = (server.os_vendor_family or "").lower()
-    return [c for c in (fam, vendor, f"{vendor} {fam}".strip()) if c]
-
-
 def resolve_stat_patterns(session, agent, server) -> Tuple[List[str], str]:
-    """Pick the regex list used to attribute captured processes to `agent`.
-
-    Mirrors api/timeseries._resolve_agent_patterns (the canonical report-side
-    copy) so the readiness check validates the SAME patterns the report uses:
-    detection-rule service_regex (when os_regex matches the server OS) first,
-    else AgentORM.process_patterns. Replicated here (not imported) to keep the
-    services layer free of the api/fastapi import chain.
+    """ATTRIBUTION patterns (what the report labels to the agent). Thin wrapper
+    over the single source of truth agent_set_config.resolve_attribution_patterns
+    — the SAME function api/timeseries uses — so verifier and report can't drift.
     """
-    from orchestrator.models.orm import AgentDetectionRuleORM
+    from orchestrator.services.agent_set_config import resolve_attribution_patterns
+    return resolve_attribution_patterns(session, agent, server)
 
-    candidates = _server_os_candidates(server)
-    if candidates:
-        rules = (session.query(AgentDetectionRuleORM)
-                 .filter(AgentDetectionRuleORM.agent_id == agent.id).all())
-        matched: List[str] = []
-        for rule in rules:
-            try:
-                rx = re.compile(rule.os_regex, re.IGNORECASE)
-            except re.error:
-                continue
-            if any(rx.search(c) for c in candidates) and rule.service_regex:
-                matched.append(rule.service_regex)
-        if matched:
-            os_label = server.os_family.value if getattr(server, "os_family", None) else "?"
-            return matched, f"detection_rule:{os_label}"
-    return (agent.process_patterns or []), "agent.process_patterns"
+
+def resolve_collection_patterns(session, agent, server) -> Tuple[List[str], str]:
+    """COLLECTION patterns (what the emulator is actually configured with, i.e.
+    what decides whether a process is recorded at all). Thin wrapper over the
+    single source of truth agent_set_config.derive_collection_patterns_for_agent
+    — the SAME per-agent derivation the real run's service_monitor_patterns come
+    from — so the verifier validates exactly what production sends the emulator.
+    """
+    from orchestrator.services.agent_set_config import (
+        derive_collection_patterns_for_agent,
+    )
+    patterns, _dirs = derive_collection_patterns_for_agent(session, server, agent.id)
+    if patterns:
+        return patterns, "detection_rule.service_regex (emulator collection gate)"
+    return [], ("NO detection rule matched this OS — the emulator would be sent "
+                "an EMPTY service_monitor_patterns and record nothing "
+                "(process_patterns is NOT used by the collector)")
+
+
+def _psutil_name_candidates(name: str, os_family: str) -> List[str]:
+    """Names to match a pattern against, mirroring what the collector's psutil
+    sees. On Windows psutil name() includes '.exe' but Get-Process ProcessName
+    does not, so we test both; on Linux comm ~= psutil name."""
+    if os_family == "windows" and not name.lower().endswith(".exe"):
+        return [name, name + ".exe"]
+    return [name]
+
+
+def _match_procs(patterns: List[str], procs: List["ProcInfo"], os_family: str):
+    """Return (matched ProcInfo, invalid_pattern_strings) using psutil-faithful
+    name matching (re.search, same as the collector/report)."""
+    compiled = []
+    bad = []
+    for pat in patterns:
+        try:
+            compiled.append(re.compile(pat))
+        except re.error as e:
+            bad.append(f"{pat!r} ({e})")
+    matched = []
+    for p in procs:
+        names = _psutil_name_candidates(p.name, os_family)
+        if any(c.search(n) for c in compiled for n in names):
+            matched.append(p)
+    return matched, bad
 
 
 def _build_list_processes_command(os_family: str) -> str:
@@ -449,72 +481,83 @@ def check_stats_monitoring_ready(session, executor, server, agents) -> StatsRead
     )
     raw_table = enumerate_processes(executor, os_family)
     procs = list_processes(executor, os_family)
+    os_str = f"{(server.os_vendor_family or '')} {os_family}".strip().lower()
 
     per_agent: List[AgentStatReadiness] = []
     for agent in agents:
-        patterns, source = resolve_stat_patterns(session, agent, server)
-        compiled = []
-        bad_patterns = []
-        for pat in patterns:
-            try:
-                compiled.append(re.compile(pat))
-            except re.error as e:
-                bad_patterns.append(f"{pat!r} ({e})")
-        matched = [p for p in procs
-                   if any(c.search(p.name) for c in compiled)]
-        ok = len(matched) > 0
+        # --- COLLECTION gate: will the emulator even record it? ---
+        coll_patterns, coll_source = resolve_collection_patterns(session, agent, server)
+        coll_matched, coll_bad = _match_procs(coll_patterns, procs, os_family)
+        collection_ok = len(coll_matched) > 0
+
+        # --- ATTRIBUTION gate: will the report label it to this agent? ---
+        attr_patterns, attr_source = resolve_stat_patterns(session, agent, server)
+        attr_matched, attr_bad = _match_procs(attr_patterns, procs, os_family)
+        attribution_ok = len(attr_matched) > 0
+
+        ok = collection_ok and attribution_ok
         remediation = ""
         if not ok:
-            os_str = (
-                f"{(server.os_vendor_family or '').strip()} {os_family}"
-            ).strip().lower()
-            lines = [
-                f"  patterns tried (source={source}): {patterns or '(none configured)'}",
-            ]
-            if bad_patterns:
-                lines.append(f"  INVALID regex skipped: {bad_patterns}")
-            lines += [
-                "  => this agent's CPU/memory will be recorded as 0 in EVERY report.",
-                "  FIX — make ONE pattern match a real ProcessName/comm from the",
-                "        process table above, then re-run:",
-                f"    1. agent_detection_rules.service_regex  [preferred]  (UI: Agents -> "
-                f"{agent.name} -> Detection Rules; set os_regex to match {os_str!r} "
-                "and service_regex to the process name, e.g. '^<ProcessName>')",
-                f"    2. agents.process_patterns  [fallback]  (UI: Agents -> {agent.name} "
-                "-> Process Patterns)",
-                "  ALSO ensure the target's service_monitor_patterns (the collection",
-                "  gate sent to the emulator) includes the same process, else it is",
-                "  never recorded even if attribution is correct.",
-            ]
+            lines = []
+            if not collection_ok:
+                lines += [
+                    f"  [COLLECTION gate FAILED] emulator service_monitor_patterns "
+                    f"= {coll_patterns or '(EMPTY)'}  (source: {coll_source})",
+                    "    => the emulator records NOTHING for this agent, so CPU/mem",
+                    "       is 0 no matter what the report patterns say.",
+                    f"    FIX: add/adjust an agent_detection_rules row for {agent.name} "
+                    f"whose os_regex matches {os_str!r} and whose service_regex matches",
+                    "         a real process name from the table below. The collector",
+                    "         uses ONLY detection-rule service_regex — NOT process_patterns.",
+                ]
+                if coll_bad:
+                    lines.append(f"    INVALID collection regex skipped: {coll_bad}")
+            if not attribution_ok:
+                lines += [
+                    f"  [ATTRIBUTION gate FAILED] report patterns "
+                    f"= {attr_patterns or '(none)'}  (source: {attr_source})",
+                    "    => even if recorded, the report cannot attribute it to this agent.",
+                    f"    FIX: detection service_regex (preferred) or agents.process_patterns "
+                    f"for {agent.name} must match the process name.",
+                ]
+                if attr_bad:
+                    lines.append(f"    INVALID attribution regex skipped: {attr_bad}")
             remediation = "\n".join(lines)
+
         per_agent.append(AgentStatReadiness(
             agent_id=agent.id, agent_name=agent.name,
-            patterns=patterns, source_label=source,
-            matched=matched, ok=ok, remediation=remediation,
+            collection_patterns=coll_patterns, collection_source=coll_source,
+            collection_matched=coll_matched, collection_ok=collection_ok,
+            attribution_patterns=attr_patterns, attribution_source=attr_source,
+            attribution_matched=attr_matched, attribution_ok=attribution_ok,
+            ok=ok, remediation=remediation,
         ))
 
     overall_ok = bool(per_agent) and all(a.ok for a in per_agent)
 
     # ---- human-readable report ----
     rep: List[str] = []
-    rep.append("===== stats-collection readiness =====")
+    rep.append("===== stats-collection readiness (2 gates: COLLECTION + ATTRIBUTION) =====")
     rep.append(f"process list command: {_build_list_processes_command(os_family)}")
-    rep.append(f"live processes parsed: {len(procs)}")
+    rep.append(f"live processes parsed: {len(procs)}  (os_str={os_str!r})")
     rep.append("")
     for a in per_agent:
-        if a.ok:
-            shown = ", ".join(
-                f"{m.name}(pid={m.pid}, mem={m.mem_mb}MB)" for m in a.matched[:8]
-            )
-            rep.append(
-                f"[OK]   {a.agent_name} (id={a.agent_id}): "
-                f"{len(a.matched)} process(es) matched -> {shown}"
-            )
-        else:
-            rep.append(
-                f"[FAIL] {a.agent_name} (id={a.agent_id}): NO live process matched "
-                "its stats-monitoring patterns:"
-            )
+        tag = "[OK]  " if a.ok else "[FAIL]"
+        rep.append(f"{tag} {a.agent_name} (id={a.agent_id})")
+        cshown = ", ".join(f"{m.name}(pid={m.pid})" for m in a.collection_matched[:8])
+        ashown = ", ".join(f"{m.name}(pid={m.pid}, mem={m.mem_mb}MB)"
+                           for m in a.attribution_matched[:8])
+        rep.append(
+            f"    collection : {'OK' if a.collection_ok else 'FAIL'} "
+            f"patterns={a.collection_patterns or '(EMPTY)'} -> "
+            f"{cshown or 'no match'}"
+        )
+        rep.append(
+            f"    attribution: {'OK' if a.attribution_ok else 'FAIL'} "
+            f"patterns={a.attribution_patterns or '(none)'} -> "
+            f"{ashown or 'no match'}"
+        )
+        if a.remediation:
             rep.append(a.remediation)
         rep.append("")
     rep.append("===== raw process table (what we matched against) =====")

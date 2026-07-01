@@ -947,9 +947,11 @@ def _verify_stats_readiness(
     )
     for a in result.per_agent:
         logger.info(
-            "stats_readiness %s (id=%d): %s — %d match(es)",
-            a.agent_name, a.agent_id, "OK" if a.ok else "NO MATCH",
-            len(a.matched),
+            "stats_readiness %s (id=%d): %s — collection=%s (%d proc) "
+            "attribution=%s (%d proc)",
+            a.agent_name, a.agent_id, "OK" if a.ok else "NO CAPTURE",
+            "OK" if a.collection_ok else "FAIL", len(a.collection_matched),
+            "OK" if a.attribution_ok else "FAIL", len(a.attribution_matched),
         )
 
     if not result.ok:

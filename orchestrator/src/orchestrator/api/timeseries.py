@@ -55,49 +55,21 @@ from orchestrator.models.orm import (
     SubgroupAgentORM,
     TestBatchChildRunORM,
 )
+from orchestrator.services.agent_set_config import resolve_attribution_patterns
 from orchestrator.services.auth import get_current_user
-
-
-def _server_os_candidates(server: ServerORM) -> List[str]:
-    """Strings against which an AgentDetectionRuleORM.os_regex is matched.
-
-    The os_regex column holds patterns like "rhel|rocky|centos" or "windows",
-    so we feed it a few candidate strings and match any of them.
-    """
-    if server is None:
-        return []
-    fam = server.os_family.value if server.os_family else ""
-    vendor = (server.os_vendor_family or "").lower()
-    return [c for c in (fam, vendor, f"{vendor} {fam}".strip()) if c]
 
 
 def _resolve_agent_patterns(
     session: Session, agent: AgentORM, server: ServerORM,
 ) -> tuple:
-    """Pick the right regex list for (agent, server.os).
+    """Report/dashboard ATTRIBUTION patterns for (agent, server.os).
 
-    Returns (patterns, source_label):
-      - prefer AgentDetectionRuleORM rows whose os_regex matches the
-        server's OS string(s) — use their service_regex
-      - else fall back to AgentORM.process_patterns
+    Thin wrapper over the single source of truth
+    services.agent_set_config.resolve_attribution_patterns so the report and the
+    verifier / pre-snapshot gate can never disagree. Kept under this name
+    because api.default_charts imports it.
     """
-    candidates = _server_os_candidates(server)
-    if candidates:
-        rules = (session.query(AgentDetectionRuleORM)
-                 .filter(AgentDetectionRuleORM.agent_id == agent.id).all())
-        matched: List[str] = []
-        for rule in rules:
-            try:
-                rx = re.compile(rule.os_regex, re.IGNORECASE)
-            except re.error:
-                continue
-            if any(rx.search(c) for c in candidates):
-                if rule.service_regex:
-                    matched.append(rule.service_regex)
-        if matched:
-            os_label = server.os_family.value if server and server.os_family else "?"
-            return matched, f"detection_rule:{os_label}"
-    return (agent.process_patterns or []), "agent.process_patterns"
+    return resolve_attribution_patterns(session, agent, server)
 
 router = APIRouter(
     prefix="/api/baseline-tests",
