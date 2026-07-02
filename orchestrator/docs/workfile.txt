@@ -2422,3 +2422,26 @@ VERIFIED (local): comparable-runs for run 20 -> [21,22] (same base parent=17 +
   (Local runs have no stats so overlay is empty locally; picker/logic proven.)
 NOTE: comparison is keyed on (server, load_profile, metric); if the 2nd run
   lacks that combo the compare series is simply absent.
+
+================================================================================
+2026-07-01  Verifier: 3 new modes (Prepare / Live Action iterate / Stats check)
+--------------------------------------------------------------------------------
+WHY: iterate on a broken Live Action command and diagnose "stats show 0" on a
+REAL installed node without paying revert+install each time.
+
+setup/verify_agent_installer.py — mode menu now 1-6:
+  4. Prepare: revert -> install -> ... -> SingleTime Setup -> stats-readiness,
+     then STOP before Live Action (returns; agent left installed+prepped).
+  5. Live Action iterate: assumes installed (NO revert/install/uninstall);
+     interactive loop -> [1] Live Action [2] Post-Test Report [3] both [q] quit;
+     re-reads the installer each iteration so DB/UI edits take effect; forces
+     number_of_cycles=1/wait=0 so you're not stuck in the 45-min wait while
+     hunting the command; shows before/after monitored-process impact.
+  6. Stats check: assumes installed (NO revert); loop the 2-gate
+     check_stats_monitoring_ready (collection + attribution) with re-read so you
+     can fix a detection-rule service_regex and immediately re-verify. Directly
+     answers "Tanium should be captured but shows 0".
+New helpers: _build_live_action_context (shared OS/injection/monitored-dirs),
+  _run_live_action_iter, _run_post_test_iter. Modes 5/6 mirror the uninstall-only
+  "connect to live box, no revert" path. Mode 4 = early return after
+  stats-readiness. pyflakes + py_compile clean.

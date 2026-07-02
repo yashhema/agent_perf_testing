@@ -953,6 +953,107 @@ def _render_metric_delta(before: dict, after: dict, agent_name: str):
                   f"(was cpu={b.cpu} mem={b.mem_mb}MB)")
 
 
+def _build_live_action_context(session, server, agent, cred_path):
+    """Shared setup for running Live Action / Post-Test steps: OS family + the
+    per-agent injection (env/param types/redaction) + monitored directories.
+    Used by the full round-trip AND the iterate modes so they inject identically."""
+    os_family = server.os_family.value if server.os_family else "linux"
+    from orchestrator.config.agent_parameters import (
+        AgentParameterStore, build_injection, default_store_path,
+    )
+    from orchestrator.services.agent_set_config import derive_directories_for_agent
+    pstore = AgentParameterStore(default_store_path(cred_path))
+    env, ptypes, redact = build_injection(pstore, agent.id)
+    monitored_dirs = derive_directories_for_agent(session, server, agent.id)
+    return os_family, env, ptypes, redact, monitored_dirs
+
+
+def _run_live_action_iter(session, executor, server, agent, installer, cred,
+                          log_dir, ctx, timeout, single_cycle):
+    """One Live Action run for iterate mode (with before/after impact capture).
+    single_cycle forces number_of_cycles=1 / wait=0 so you're not stuck in a
+    long wait while hunting for the right command. Never raises."""
+    from orchestrator.core.agent_installer_runner import (
+        run_live_action, make_file_archive_url,
+    )
+    os_family, env, ptypes, redact, monitored_dirs = ctx
+    la_cfg = dict(installer.live_action or {})
+    if not (isinstance(la_cfg, dict) and la_cfg.get("steps")):
+        _info("Installer has no live_action steps to run.")
+        return
+    if single_cycle:
+        la_cfg["number_of_cycles"] = 1
+        la_cfg["wait_time_sec"] = 0
+        _info("Iterate mode: forcing number_of_cycles=1, wait_time_sec=0 "
+              "(edit the installer for full cadence).")
+    _section("Live Action (iterate)")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    before = _capture_agent_metrics(session, executor, server, agent, "before Live Action")
+    results = run_live_action(
+        la_cfg, executor=executor, os_family=os_family,
+        env=env, param_types=ptypes, redact_values=redact,
+        log_dir=log_dir / "live_action", timeout_sec=timeout,
+        target_credential=(cred.username, cred.password),
+        target_host=server.ip_address,
+        monitored_directories=monitored_dirs,
+        file_archive_url=make_file_archive_url(),
+    )
+    after = _capture_agent_metrics(session, executor, server, agent, "after Live Action")
+    _render_metric_delta(before, after, agent.name)
+    for ci, r in enumerate(results, 1):
+        _render_step_executions(r.executions, f"live_action cycle {ci}")
+    if results and all(r.success for r in results):
+        _ok(f"Live Action ran ({len(results)} cycle(s)) — all steps passed.")
+    else:
+        _fail("Live Action had a failing step — adjust the command and re-run.")
+
+
+def _run_post_test_iter(session, executor, server, agent, installer, cred,
+                        log_dir, ctx, timeout):
+    """One Post-Test Report run for iterate mode (validates it yields JSON).
+    Never raises."""
+    from orchestrator.core.agent_installer_runner import (
+        run_step_list, validate_post_run_step, make_file_archive_url,
+    )
+    os_family, env, ptypes, redact, monitored_dirs = ctx
+    try:
+        pr_step = validate_post_run_step(installer.post_run_step)
+    except Exception as e:
+        _warn(f"post_run_step is invalid: {e}")
+        return
+    if not pr_step:
+        _info("Installer has no post_run_step to run.")
+        return
+    _section("Post-Test Report (iterate)")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    res = run_step_list(
+        [pr_step], executor=executor, os_family=os_family,
+        env=env, param_types=ptypes, redact_values=redact,
+        log_dir=log_dir / "post_run_step", timeout_sec=timeout,
+        target_credential=(cred.username, cred.password),
+        target_host=server.ip_address,
+        monitored_directories=monitored_dirs,
+        file_archive_url=make_file_archive_url(),
+    )
+    _render_step_executions(res.executions, "post_run_step")
+    if not res.success:
+        _fail(f"Post-Test Report step failed: {res.failure_reason}")
+        return
+    raw = (res.executions[-1].stdout or "").strip() if res.executions else ""
+    if not raw:
+        _warn("Post-Test Report printed no stdout (expected a JSON object).")
+        return
+    import json as _json
+    try:
+        report = _json.loads(raw)
+    except (ValueError, TypeError) as e:
+        _fail(f"Post-Test Report stdout is not valid JSON: {e}")
+        return
+    _ok("Post-Test Report produced valid JSON:")
+    for line in _json.dumps(report, indent=2).splitlines():
+        _emit(f"    {line}")
+
+
 def run_step_stage(label: str, log_dir: Path, fn):
     """Run a SingleTime/Live-Action step list stage (StepListResult)."""
     _section(f"Stage: {label}")
@@ -1047,12 +1148,21 @@ def main():
     try:
         # -------- Mode --------
         _section("Step 0 - Mode")
-        _emit("  1. Full round-trip  (install -> verify -> uninstall -> verify clean)")
-        _emit("  2. Install only     (install -> verify; agent left installed)")
-        _emit("  3. Uninstall only   (assumes agent is already installed on target)")
-        mode = _ask_int("  Select (1-3): ", 1, 3)
+        _emit("  1. Full round-trip   (install -> verify -> uninstall -> verify clean)")
+        _emit("  2. Install only      (install -> verify; agent left installed)")
+        _emit("  3. Uninstall only    (assumes agent already installed on target)")
+        _emit("  4. Prepare           (revert -> install -> setup -> stats-readiness;")
+        _emit("                        STOPS before Live Action; agent left installed+prepped)")
+        _emit("  5. Live Action iterate (already-installed, NO revert; loop Live Action /")
+        _emit("                        Post-Test Report to find the right command)")
+        _emit("  6. Stats check       (already-installed, NO revert; loop the 2-gate")
+        _emit("                        stats-readiness check — will stats be captured?)")
+        mode = _ask_int("  Select (1-6): ", 1, 6)
         install_only = (mode == 2)
         uninstall_only = (mode == 3)
+        prepare_only = (mode == 4)
+        live_iterate = (mode == 5)
+        stats_iterate = (mode == 6)
 
         server = choose_server(session)
         agent = choose_agent(session)
@@ -1159,7 +1269,64 @@ def main():
             _info(f"Transcript: {run_root / 'transcript.log'}")
             return 0
 
-        # -------- Full round-trip (mode 1) --------
+        if live_iterate or stats_iterate:
+            # Modes 5 & 6: assume the agent is ALREADY installed+prepped (run
+            # mode 4 first). NO revert / install / uninstall — connect to the
+            # current live state and loop the chosen stage. Re-reads the
+            # installer each iteration so DB/UI edits take effect immediately.
+            _info(
+                "Iterate mode: skipping OS revert + install. Target is assumed "
+                "already installed & prepared (run mode 4 first)."
+            )
+            session.refresh(server)
+            _print_resolved_credentials(credentials, server, cred_path)
+            cred = credentials.get_server_credential(
+                server.id, server.os_family.value,
+            )
+            executor = create_executor(
+                os_family=server.os_family.value,
+                host=server.ip_address,
+                username=cred.username, password=cred.password,
+            )
+            timeout = installer.command_timeout_sec or DEFAULT_TIMEOUT_SEC
+            it = 0
+            while True:
+                it += 1
+                # Re-read from the DB so edits to live_action / post_run_step /
+                # detection rules made between runs take effect now. expire_all()
+                # forces the next queries (incl. detection rules) to reload.
+                session.expire_all()
+                installer = resolve_installer(session, agent, server)
+                iter_dir = run_root / f"iter{it}"
+                if stats_iterate:
+                    _section(f"[iteration {it}] Stats check (2 gates)")
+                    _stats_readiness_stage(session, executor, server, agent)
+                else:
+                    _emit("")
+                    _emit("  Run which step(s)?  [1] Live Action   "
+                          "[2] Post-Test Report   [3] both   [q] quit")
+                    choice = input("  Select: ").strip().lower()
+                    if choice in ("q", "quit"):
+                        break
+                    ctx = _build_live_action_context(session, server, agent, cred_path)
+                    if choice in ("1", "3"):
+                        _run_live_action_iter(session, executor, server, agent,
+                                              installer, cred, iter_dir, ctx,
+                                              timeout, single_cycle=True)
+                    if choice in ("2", "3"):
+                        _run_post_test_iter(session, executor, server, agent,
+                                            installer, cred, iter_dir, ctx, timeout)
+                    if choice not in ("1", "2", "3"):
+                        _warn("Unrecognized choice — enter 1, 2, 3, or q.")
+                        continue
+                if not _ask_yes_no("Run again?", default_yes=True):
+                    break
+            _section("RESULT")
+            _ok(f"Iterate session ended after {it} iteration(s).")
+            _info(f"Transcript: {run_root / 'transcript.log'}")
+            return 0
+
+        # -------- Full round-trip (mode 1) / Install-only (2) / Prepare (4) --------
         snap = resolve_os_snapshot(session, server)
 
         _section("Step 4 - Confirm and revert")
@@ -1376,6 +1543,20 @@ def main():
         verdict_server = f"{server.hostname} ({os_family})"
         stats_capture_ok, stats_capture_reason = _stats_readiness_stage(
             session, executor, server, agent)
+
+        if prepare_only:
+            # Mode 4: stop BEFORE Live Action. Agent is installed + set up +
+            # stats-readiness reported; leave it running for mode 5/6 to iterate.
+            _print_final_verdict(
+                verdict_agent_name, verdict_server,
+                stats_capture_ok, stats_capture_reason,
+                live_traffic_ok, live_traffic_reason)
+            _section("RESULT")
+            _ok("Prepare complete: installed + set up, stopped BEFORE Live "
+                "Action. Agent left installed. Use mode 5 (Live Action iterate) "
+                "or mode 6 (Stats check) next — they skip revert/install.")
+            _info(f"Transcript: {run_root / 'transcript.log'}")
+            return 0
 
         la_cfg = installer.live_action or {}
         if isinstance(la_cfg, dict) and la_cfg.get("steps"):
