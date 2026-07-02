@@ -1,6 +1,5 @@
 """System statistics collector with background collection and file persistence."""
 
-import asyncio
 import json
 import os
 import re
@@ -23,6 +22,11 @@ class ProcessStats:
     cpu_percent: float
     memory_percent: float
     memory_rss_mb: float
+    # Per-process DISK IO rate (MB/s), delta of psutil Process.io_counters()
+    # between samples. Defaults keep older stats files / readers valid. Stays
+    # 0.0 when the OS denies io_counters (e.g. protected/anti-tamper agents).
+    disk_read_rate_mbps: float = 0.0
+    disk_write_rate_mbps: float = 0.0
 
 
 @dataclass
@@ -299,7 +303,8 @@ class StatsCollector:
             self._last_sample_time = current_time
 
             # Collect per-process stats if patterns configured
-            proc_stats = self._collect_process_stats() if self._compiled_patterns else []
+            proc_stats = (self._collect_process_stats(time_delta)
+                          if self._compiled_patterns else [])
 
             return StatsSample(
                 timestamp=datetime.utcnow().isoformat() + "Z",
@@ -324,30 +329,59 @@ class StatsCollector:
             print(f"Error collecting sample: {e}")
             return None
 
-    def _collect_process_stats(self) -> List[ProcessStats]:
-        """Collect CPU and memory stats for processes matching service_monitor_patterns."""
+    def _collect_process_stats(self, time_delta: float = 1.0) -> List[ProcessStats]:
+        """Collect CPU, memory, and DISK-IO-rate stats for processes matching
+        service_monitor_patterns. Disk rate = delta of Process.io_counters()
+        since the previous sample; guarded so denial/absence never breaks
+        collection (rate stays 0.0)."""
         results = []
         try:
             import psutil
-            for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'memory_info']):
-                try:
-                    pname = proc.info['name'] or ""
-                    for pattern in self._compiled_patterns:
-                        if pattern.search(pname):
-                            mem_info = proc.info.get('memory_info')
-                            rss_mb = (mem_info.rss / (1024 * 1024)) if mem_info else 0.0
-                            results.append(ProcessStats(
-                                name=pname,
-                                pid=proc.info['pid'],
-                                cpu_percent=round(proc.info.get('cpu_percent', 0.0) or 0.0, 2),
-                                memory_percent=round(proc.info.get('memory_percent', 0.0) or 0.0, 2),
-                                memory_rss_mb=round(rss_mb, 2),
-                            ))
-                            break  # One match per process is enough
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
         except ImportError:
-            pass
+            return results
+        prev_io = getattr(self, "_prev_proc_io", None)
+        if prev_io is None:
+            prev_io = self._prev_proc_io = {}
+        seen_pids = set()
+        for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'memory_info']):
+            try:
+                pname = proc.info['name'] or ""
+                for pattern in self._compiled_patterns:
+                    if pattern.search(pname):
+                        mem_info = proc.info.get('memory_info')
+                        rss_mb = (mem_info.rss / (1024 * 1024)) if mem_info else 0.0
+                        pid = proc.info['pid']
+                        seen_pids.add(pid)
+                        # Per-process disk IO rate (MB/s) from io_counters delta.
+                        # Many protected/anti-tamper agents deny this — guarded.
+                        dr_rate = dw_rate = 0.0
+                        try:
+                            io = proc.io_counters()
+                            rb, wb = io.read_bytes, io.write_bytes
+                            prev = prev_io.get(pid)
+                            if prev is not None and time_delta > 0:
+                                dr_rate = max(0.0, (rb - prev[0]) / time_delta / (1024 * 1024))
+                                dw_rate = max(0.0, (wb - prev[1]) / time_delta / (1024 * 1024))
+                            prev_io[pid] = (rb, wb)
+                        except (psutil.AccessDenied, psutil.NoSuchProcess,
+                                AttributeError, OSError):
+                            pass
+                        results.append(ProcessStats(
+                            name=pname,
+                            pid=pid,
+                            cpu_percent=round(proc.info.get('cpu_percent', 0.0) or 0.0, 2),
+                            memory_percent=round(proc.info.get('memory_percent', 0.0) or 0.0, 2),
+                            memory_rss_mb=round(rss_mb, 2),
+                            disk_read_rate_mbps=round(dr_rate, 3),
+                            disk_write_rate_mbps=round(dw_rate, 3),
+                        ))
+                        break  # One match per process is enough
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        # Prune dead PIDs so the prev-counter map can't grow unbounded.
+        for pid in list(prev_io.keys()):
+            if pid not in seen_pids:
+                del prev_io[pid]
         return results
 
     def _save_to_file(self) -> Optional[str]:

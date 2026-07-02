@@ -82,15 +82,20 @@ SYSTEM_METRICS = [
     {"key": "cpu_percent",            "label": "CPU %",          "unit": "%",     "kinds": ["system", "agent", "process"]},
     {"key": "memory_percent",         "label": "Memory %",       "unit": "%",     "kinds": ["system", "agent", "process"]},
     {"key": "memory_used_mb",         "label": "Memory used",    "unit": "MB",    "kinds": ["system"]},
-    {"key": "disk_read_rate_mbps",    "label": "Disk read",      "unit": "MB/s",  "kinds": ["system"]},
-    {"key": "disk_write_rate_mbps",   "label": "Disk write",     "unit": "MB/s",  "kinds": ["system"]},
+    {"key": "disk_read_rate_mbps",    "label": "Disk read",      "unit": "MB/s",  "kinds": ["system", "agent", "process"]},
+    {"key": "disk_write_rate_mbps",   "label": "Disk write",     "unit": "MB/s",  "kinds": ["system", "agent", "process"]},
     {"key": "network_sent_rate_mbps", "label": "Network send",   "unit": "MB/s",  "kinds": ["system"]},
     {"key": "network_recv_rate_mbps", "label": "Network recv",   "unit": "MB/s",  "kinds": ["system"]},
 ]
+# Per-process fields available in process_stats. Disk rate is per-process
+# (io_counters delta); network stays system-only (psutil has no per-process
+# network — would need nethogs/eBPF/ETW).
 PROCESS_METRIC_FIELD = {
-    "cpu_percent":    "cpu_percent",
-    "memory_percent": "memory_percent",
-    "memory_rss_mb":  "memory_rss_mb",
+    "cpu_percent":          "cpu_percent",
+    "memory_percent":       "memory_percent",
+    "memory_rss_mb":        "memory_rss_mb",
+    "disk_read_rate_mbps":  "disk_read_rate_mbps",
+    "disk_write_rate_mbps": "disk_write_rate_mbps",
 }
 
 

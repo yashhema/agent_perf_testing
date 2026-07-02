@@ -2445,3 +2445,22 @@ New helpers: _build_live_action_context (shared OS/injection/monitored-dirs),
   _run_live_action_iter, _run_post_test_iter. Modes 5/6 mirror the uninstall-only
   "connect to live box, no revert" path. Mode 4 = early return after
   stats-readiness. pyflakes + py_compile clean.
+
+================================================================================
+2026-07-01  Per-process DISK IO capture (emulator collector + charts)
+--------------------------------------------------------------------------------
+Correction: per-process disk IS feasible with psutil (Process.io_counters());
+only per-process NETWORK needs nethogs/eBPF/ETW. Added per-process disk:
+  - emulator/app/stats/collector.py: ProcessStats + disk_read_rate_mbps /
+    disk_write_rate_mbps (defaults 0.0 -> old files/readers stay valid).
+    _collect_process_stats(time_delta) now computes per-PID disk IO RATE (MB/s)
+    from io_counters() deltas vs a pruned self._prev_proc_io map; fully guarded
+    (AccessDenied/NoSuchProcess/OSError -> rate stays 0.0, so protected agents
+    never break collection). _collect_sample_sync passes time_delta. (Removed a
+    pre-existing unused `import asyncio` to keep the touched file lint-clean.)
+  - api/timeseries.py: PROCESS_METRIC_FIELD gains disk_read/write_rate_mbps;
+    SYSTEM_METRICS disk metrics kinds += "agent","process". So agent/process
+    disk series populate automatically through _agent_samples/_agent_series,
+    Default Charts, Excel, AND the cross-test comparison — no UI change needed.
+    Network stays system-only (documented why).
+pyflakes + py_compile clean.
