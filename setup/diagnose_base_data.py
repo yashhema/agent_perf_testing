@@ -108,12 +108,13 @@ def fmt_meta(m: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-def diagnose(session, run_id: int, resolve) -> int:
+def diagnose(session, run_id: int, resolve, os_runs: Optional[List[int]] = None) -> int:
     from orchestrator.models.orm import (  # noqa: E402
         BaselineTestRunORM, BaselineTestRunTargetORM,
         BaselineExecutionResultORM, SnapshotProfileDataORM,
         SnapshotORM, LoadProfileORM, ServerORM,
     )
+    os_runs = os_runs or []
 
     run = session.get(BaselineTestRunORM, run_id)
     if run is None:
@@ -186,6 +187,29 @@ def diagnose(session, run_id: int, resolve) -> int:
         else:
             print("      (run has no parent_run_id)")
 
+        # §3b reference OS-level runs (e.g. the 15-min and 2-hr base tests)
+        # so we can see WHICH one the snapshot base data matches.
+        os_meta_by_run: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        if os_runs:
+            print("\n  §3b REFERENCE OS-LEVEL RUNS  (identify which one the snapshot base matches):")
+            for orid in os_runs:
+                orun = session.get(BaselineTestRunORM, orid)
+                label = f"#{orid} {orun.name!r}" if orun else f"#{orid} (not found)"
+                print(f"      OS run {label}:")
+                erows = (session.query(BaselineExecutionResultORM)
+                         .filter(BaselineExecutionResultORM.baseline_test_run_id == orid,
+                                 BaselineExecutionResultORM.server_id == t.target_id)
+                         .order_by(BaselineExecutionResultORM.load_profile_id,
+                                   BaselineExecutionResultORM.cycle).all())
+                mk: Dict[str, Dict[str, Any]] = {}
+                if not erows:
+                    print("        (no execution results for this server)")
+                for e in erows:
+                    m = stats_meta(e.stats_path, resolve)
+                    mk[key(t.target_id, e.load_profile_id, e.cycle)] = m
+                    print(f"        {key(t.target_id, e.load_profile_id, e.cycle):38} {fmt_meta(m)}")
+                os_meta_by_run[orid] = mk
+
         # §4 THIS run's own test execution results
         print("\n  §4  THIS RUN'S OWN TEST EXECUTION RESULTS  (the 'System (test)' window):")
         test_meta_by_key: Dict[str, Dict[str, Any]] = {}
@@ -217,6 +241,12 @@ def diagnose(session, run_id: int, resolve) -> int:
             if pn is not None and tn and abs(pn - tn) <= max(3, 0.05 * tn):
                 msgs.append(f"parent-run ({pn}) ~matches test ({tn}) "
                             "=> reading base from parent_run_id would FIX it")
+            # Which reference OS run does the snapshot base match?
+            if bn is not None and os_meta_by_run:
+                for orid, mk in os_meta_by_run.items():
+                    on = mk.get(k, {}).get("n")
+                    if on is not None and abs(on - bn) <= max(3, 0.05 * bn):
+                        msgs.append(f"snapshot-base matches OS run #{orid} ({on} samples)")
             verdict = "  ||  ".join(msgs) if msgs else "ok (base ~ test window)"
             print(f"      {k:40} base={bn} parent={pn} test={tn}  -> {verdict}")
             if msgs:
@@ -248,7 +278,14 @@ def main() -> int:
     p.add_argument("--db-url", default=None)
     p.add_argument("--results-dir", default=None,
                    help="override results_dir for stats-file resolution")
+    p.add_argument("--os-runs", default=None,
+                   help="comma-separated OS-level run ids to cross-reference, "
+                        "e.g. --os-runs 17,24 (the 15-min and 2-hr base tests)")
     args = p.parse_args()
+
+    os_runs = None
+    if args.os_runs:
+        os_runs = [int(x) for x in args.os_runs.split(",") if x.strip()]
 
     from sqlalchemy import create_engine  # noqa: E402
     from sqlalchemy.orm import Session  # noqa: E402
@@ -269,7 +306,7 @@ def main() -> int:
 
     engine = create_engine(url)
     with Session(engine) as session:
-        return diagnose(session, args.run_id, resolve)
+        return diagnose(session, args.run_id, resolve, os_runs)
 
 
 if __name__ == "__main__":

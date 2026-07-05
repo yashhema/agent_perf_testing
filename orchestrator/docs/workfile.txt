@@ -2544,3 +2544,7 @@ snapshot_profile_data keyed by snapshot only (LAST new_baseline write wins,
 duration not in the key), so a 15-min base can be overwritten by a 2-hr base
 on the same snapshot. pyflakes clean. Run from repo root; paths resolve rel to
 results_dir (or pass --results-dir). No code path changed yet — diagnosis first.
+
+2026-07-05  diagnose_base_data.py: added --os-runs to cross-reference OS-level
+  base runs (e.g. 17=15min, 24=2hr) and identify WHICH one the snapshot base
+  matches. §3b reference section + §5 "snapshot-base matches OS run #X".
