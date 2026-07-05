@@ -2524,3 +2524,23 @@ pyflakes: my added code clean. Pre-existing F401s in export_results.py (unused
 'os'; 'Base' is intentional noqa registration import) left as-is.
 No migration / no restart-critical schema change for THIS entry (the
 load_profile_ids column ships with the 2026-07-05 Option 1 entry above).
+
+================================================================================
+2026-07-05  setup/diagnose_base_data.py (read-only) — base-dataset mismatch
+================================================================================
+NEW read-only diagnostic. Given a compare/grouped-test run id (default 36),
+prints per target:
+  §1 run + parent_run_id + compare_snapshot_id
+  §2 base data ON the compare snapshot (snapshot_profile_data) — sample count +
+     time span per LP/cycle + source_snapshot_id  (what the compare READS)
+  §3 the PARENT run's OWN BaselineExecutionResult sample counts + spans
+  §4 THIS run's OWN test execution results (the 'System (test)' window)
+  §5 per-(server,LP,cycle) verdict: base-vs-test window ratio; whether the
+     snapshot-base sample count != parent-run count (=> snapshot overwritten by
+     a different new_baseline run); whether parent-run ~ test (=> reading base
+     from parent_run_id would fix it).
+Purpose: confirm the root cause that a compare reads 'System (base)' from
+snapshot_profile_data keyed by snapshot only (LAST new_baseline write wins,
+duration not in the key), so a 15-min base can be overwritten by a 2-hr base
+on the same snapshot. pyflakes clean. Run from repo root; paths resolve rel to
+results_dir (or pass --results-dir). No code path changed yet — diagnosis first.
