@@ -69,6 +69,11 @@ def run_phase_b(session: Session, batch_id: int) -> None:
         .all()
     )
 
+    # Optional per-batch load-profile subset. NULL/empty => run all of the
+    # parent's load profiles (back-compat). The create API validated that every
+    # id belongs to the parent, so a non-empty set here is always a subset.
+    allowed_lp_ids = set(batch.load_profile_ids) if batch.load_profile_ids else None
+
     snap_rows = (
         session.query(TestBatchServerSnapshotStatusORM)
         .filter(TestBatchServerSnapshotStatusORM.batch_id == batch_id)
@@ -170,6 +175,8 @@ def run_phase_b(session: Session, batch_id: int) -> None:
             ))
 
         for lp in parent_lps:
+            if allowed_lp_ids is not None and lp.load_profile_id not in allowed_lp_ids:
+                continue
             session.add(BaselineTestRunLoadProfileORM(
                 baseline_test_run_id=child.id,
                 load_profile_id=lp.load_profile_id,

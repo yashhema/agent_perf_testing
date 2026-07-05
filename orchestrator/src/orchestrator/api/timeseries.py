@@ -501,7 +501,13 @@ def get_timeseries_data(
 # Excel report download (delegates to setup/export_results.py)
 # ---------------------------------------------------------------------------
 @router.get("/{run_id}/export.xlsx")
-def export_results_xlsx(run_id: int, session: Session = Depends(get_session)):
+def export_results_xlsx(
+    run_id: int,
+    compare_run_id: Optional[int] = Query(
+        None, description="Optional 2nd run to show side by side in Execution Stats "
+        "(same base + primary agent — see /comparable-runs)."),
+    session: Session = Depends(get_session),
+):
     run = session.get(BaselineTestRunORM, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Baseline test run not found")
@@ -520,7 +526,7 @@ def export_results_xlsx(run_id: int, session: Session = Depends(get_session)):
     with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
         out_path = Path(tmp.name)
     try:
-        mod.export(session, run_id, out_path)
+        mod.export(session, run_id, out_path, compare_run_id=compare_run_id)
         data = out_path.read_bytes()
     finally:
         try:
@@ -529,7 +535,8 @@ def export_results_xlsx(run_id: int, session: Session = Depends(get_session)):
             pass
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", (run.name or f"run-{run_id}"))
-    filename = f"results-{run_id}-{safe_name}.xlsx"
+    cmp_suffix = f"-vs-{compare_run_id}" if compare_run_id else ""
+    filename = f"results-{run_id}-{safe_name}{cmp_suffix}.xlsx"
     return StreamingResponse(
         io.BytesIO(data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -68,6 +68,18 @@
   </div>
 </div>
 
+<!-- Load Profiles -->
+<div class="card shadow-sm mb-3">
+  <div class="card-header py-2 d-flex justify-content-between align-items-center">
+    <strong>Load Profiles</strong>
+    <small class="text-muted">Subset of the parent baseline's profiles to run. All selected by default —
+    uncheck to run fewer (e.g. only <code>high</code>).</small>
+  </div>
+  <div class="card-body" id="load-profiles-body">
+    <div class="text-muted">Loading…</div>
+  </div>
+</div>
+
 <!-- Primary agent -->
 <div class="card shadow-sm mb-3">
   <div class="card-header py-2">
@@ -117,6 +129,7 @@ let _servers = [];
 let _subgroups = [];
 let _agents = [];
 let _installers = [];
+let _loadProfiles = [];
 let _serverSnapshotName = {};
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -127,12 +140,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     renderParentBanner();
 
-    const [allServers, labs, subgroups, agents, installers] = await Promise.all([
+    const [allServers, labs, subgroups, agents, installers, loadProfiles] = await Promise.all([
       API.get('/api/admin/servers'),
       API.get('/api/admin/labs'),
       API.get('/api/admin/subgroup-definitions'),
       API.get('/api/admin/agents'),
       API.get('/api/admin/agent-installers'),
+      API.get('/api/admin/load-profiles'),
     ]);
     // Restrict to servers that were actual targets in the parent OS baseline test
     const parentServerIds = new Set((_parent.targets || []).map(t => t.target_id));
@@ -140,6 +154,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     _subgroups = subgroups;
     _agents = agents;
     _installers = installers;
+    _loadProfiles = loadProfiles;
 
     const lab = labs.find(l => l.id === _parent.lab_id);
     document.getElementById('inp-lab').value = lab ? `${lab.name} (ID: ${lab.id})` : ('ID: ' + _parent.lab_id);
@@ -161,6 +176,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     renderServers();
     renderAgentSets();
+    renderLoadProfiles();
   } catch (e) { showToast('Failed to load form data: ' + e.message, 'danger'); }
 });
 
@@ -235,6 +251,30 @@ function renderAgentSets() {
       </label>
     </div>`;
   }).join('');
+}
+
+function renderLoadProfiles() {
+  const body = document.getElementById('load-profiles-body');
+  // The parent OS baseline's load profiles are the only valid choices —
+  // children compare against the base's stored data per profile.
+  const parentLpIds = (_parent.load_profiles || []).map(lp => lp.load_profile_id);
+  if (parentLpIds.length === 0) {
+    body.innerHTML = '<div class="text-muted small">Parent baseline has no load profiles.</div>';
+    return;
+  }
+  body.innerHTML = parentLpIds.map(id => {
+    const lp = _loadProfiles.find(p => p.id === id);
+    const label = lp ? lp.name : ('#' + id);
+    const meta = lp ? `<small class="text-muted ms-2">threads: ${lp.thread_count ?? '?'} · duration: ${lp.duration_sec ?? '?'}s</small>` : '';
+    return `<div class="form-check">
+      <input class="form-check-input lp-cb" type="checkbox" id="lp-${id}" value="${id}" checked>
+      <label class="form-check-label" for="lp-${id}"><strong>${escHtml(label)}</strong>${meta}</label>
+    </div>`;
+  }).join('');
+}
+
+function getSelectedLoadProfileIds() {
+  return Array.from(document.querySelectorAll('.lp-cb:checked')).map(c => parseInt(c.value, 10));
 }
 
 function getSelectedServerIds() {
@@ -329,6 +369,7 @@ async function submitBatch() {
   const desc = document.getElementById('inp-desc').value.trim() || null;
   const serverIds = getSelectedServerIds();
   const agentSetIds = getSelectedAgentSetIds();
+  const loadProfileIds = getSelectedLoadProfileIds();
   // Each server has its own root snapshot — the worker derives them
   // per-server from the parent test. The ORM column is NOT NULL though
   // so we send the first selected server's snapshot name as a stand-in
@@ -340,6 +381,9 @@ async function submitBatch() {
 
   if (serverIds.length === 0) { showToast('Pick at least one server', 'warning'); return; }
   if (agentSetIds.length === 0) { showToast('Pick at least one agent set', 'warning'); return; }
+  if ((_parent.load_profiles || []).length > 0 && loadProfileIds.length === 0) {
+    showToast('Pick at least one load profile', 'warning'); return;
+  }
 
   const mainAgentRaw = document.getElementById('inp-main-agent').value;
   if (!mainAgentRaw) {
@@ -353,6 +397,7 @@ async function submitBatch() {
     os_baseline_snapshot_name: snap,
     server_ids: serverIds,
     agent_set_ids: agentSetIds,
+    load_profile_ids: loadProfileIds,
     main_agent_id: parseInt(mainAgentRaw, 10),
     confirm_cleanup_non_os_snapshots: cleanup,
   };

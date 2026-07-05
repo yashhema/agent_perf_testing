@@ -2464,3 +2464,63 @@ only per-process NETWORK needs nethogs/eBPF/ETW. Added per-process disk:
     Default Charts, Excel, AND the cross-test comparison — no UI change needed.
     Network stays system-only (documented why).
 pyflakes + py_compile clean.
+
+================================================================================
+2026-07-05  Grouped Test: per-batch load-profile subset (Option 1)
+================================================================================
+FEATURE: A grouped test can now run only a SUBSET of the parent OS baseline's
+load profiles (e.g. only 'high' when the base has low/medium/high), instead of
+always copying all of them into every child.
+
+Before: services/test_batch_phase_b.py copied EVERY parent BaselineTestRunLoadProfile
+into each child unconditionally, so children always ran all of the base's profiles.
+
+Changes:
+  - migrations/add_load_profile_ids_to_test_batches.sql (NEW): nullable JSON
+    column test_batches.load_profile_ids (PG JSONB / SQL Server NVARCHAR(MAX)).
+    NULL/empty = all (back-compat); every existing row unaffected.
+  - models/orm.py: TestBatchORM.load_profile_ids = Column(JSON, nullable=True).
+  - api/schemas.py: TestBatchSubmitRequest.load_profile_ids (Optional[List[int]]=None)
+    + TestBatchResponse.load_profile_ids.
+  - api/admin.py submit_test_batch: validates each id is a load profile of the
+    parent OS baseline (400 otherwise); persists load_profile_ids (None if empty).
+  - services/test_batch_phase_b.py: computes allowed_lp_ids once from
+    batch.load_profile_ids; the per-child copy loop skips profiles not in the set.
+    None => copy all (unchanged behavior).
+  - templates/admin/test_batch_form.html: new "Load Profiles" card. Fetches
+    /api/admin/load-profiles, renders a checkbox per parent-baseline profile
+    (all checked by default), requires >=1, submits load_profile_ids.
+
+Back-compat: omitted/empty selection behaves exactly as today (all profiles).
+MIGRATION NOT YET RUN on prod Postgres — run add_load_profile_ids_to_test_batches.sql
+then restart orchestrator. pyflakes clean on all 4 touched .py files.
+Not done (follow-up): show the chosen profiles on the batch detail page;
+Excel-download "Compare with" (export.xlsx endpoint takes only run_id).
+
+================================================================================
+2026-07-05  Excel report cross-test compare + grouped-test LP display
+================================================================================
+(1) MAIN Excel report (/export.xlsx) now supports a compare run — closes the
+    gap where only the Default-Charts export had "Compare with".
+    - setup/export_results.py: export(session, run_id, out_path, compare_run_id=None).
+      When set, loads the compare run's BaselineExecutionResult rows, keys them by
+      (server hostname, load_profile name, cycle), and the "Execution Stats" sheet
+      gains 6 columns: cmp cpu_avg + Δ%, cmp cpu_p95 + Δ%, cmp mem_avg + Δ%
+      (helper _delta_pct, divide-by-zero safe). Summary sheet gains a
+      "Compared against" row. New --compare-run CLI arg. Missing/None => identical
+      to before (fully back-compat).
+    - api/timeseries.py export_results_xlsx: optional compare_run_id query param,
+      threaded into mod.export(); filename gets -vs-<id> suffix.
+    - templates/baseline_tests/results.html: "Compare with" dropdown next to the
+      main Download button, populated from /comparable-runs (loadComparableRuns now
+      also fills #rpt-compare; called on DOMContentLoaded so it fills on any tab).
+    Match key assumes same hostnames/LP names/cycles — valid because comparable
+    runs share the same base + primary agent (the /comparable-runs gate).
+(2) templates/admin/test_batch_detail.html: header now shows "Load Profiles:" —
+    the chosen subset by name (badge "subset") or "All (from parent baseline)"
+    when load_profile_ids is NULL. Fetches /api/admin/load-profiles for names.
+
+pyflakes: my added code clean. Pre-existing F401s in export_results.py (unused
+'os'; 'Base' is intentional noqa registration import) left as-is.
+No migration / no restart-critical schema change for THIS entry (the
+load_profile_ids column ships with the 2026-07-05 Option 1 entry above).

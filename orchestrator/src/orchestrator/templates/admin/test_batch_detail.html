@@ -101,18 +101,21 @@ let _steps = [];
 let _agents = [];
 let _subgroups = [];
 let _servers = [];
+let _loadProfiles = [];
 let _refreshTimer = null;
 
 document.addEventListener('DOMContentLoaded', async () => {
   try {
-    const [agents, subgroups, servers] = await Promise.all([
+    const [agents, subgroups, servers, loadProfiles] = await Promise.all([
       API.get('/api/admin/agents'),
       API.get('/api/admin/subgroup-definitions'),
       API.get('/api/admin/servers'),
+      API.get('/api/admin/load-profiles'),
     ]);
     _agents = agents;
     _subgroups = subgroups;
     _servers = servers;
+    _loadProfiles = loadProfiles;
     await refreshAll();
     scheduleAutoRefresh();
   } catch (e) { showToast('Failed to load detail: ' + e.message, 'danger'); }
@@ -125,6 +128,17 @@ function scheduleAutoRefresh() {
       await refreshAll();
     }
   }, 5000);
+}
+
+function loadProfileLabel(ids) {
+  // null/empty => the batch runs ALL of the parent baseline's load profiles.
+  if (!ids || ids.length === 0)
+    return '<span class="text-muted">All (from parent baseline)</span>';
+  const names = ids.map(id => {
+    const lp = _loadProfiles.find(p => p.id === id);
+    return escHtml(lp ? lp.name : ('#' + id));
+  });
+  return '<span class="badge bg-info text-dark me-1">subset</span>' + names.join(', ');
 }
 
 async function refreshAll() {
@@ -191,6 +205,7 @@ function renderHeader() {
       <div class="col-md-3"><strong>Agent Sets:</strong> ${(b.agent_set_ids || []).length}</div>
       <div class="col-md-3"><strong>Snapshots:</strong> ${snapDone}/${snapTotal}</div>
       <div class="col-md-3"><strong>Children:</strong> ${childTotal}</div>
+      <div class="col-12 mt-1"><strong>Load Profiles:</strong> ${loadProfileLabel(b.load_profile_ids)}</div>
       <div class="col-md-3 mt-1"><strong>Created:</strong> ${fmtDate(b.created_at)}</div>
       <div class="col-md-3 mt-1"><strong>Started:</strong> ${b.started_at ? fmtDate(b.started_at) : '-'}</div>
       <div class="col-md-3 mt-1"><strong>Completed:</strong> ${b.completed_at ? fmtDate(b.completed_at) : '-'}</div>

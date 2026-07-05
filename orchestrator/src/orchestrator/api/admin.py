@@ -3011,6 +3011,30 @@ def submit_test_batch(
     main_agent_id = _resolve_batch_main_agent(
         session, data.agent_set_ids, data.main_agent_id,
     )
+
+    # Optional load-profile subset: every id must be a load profile of the
+    # parent OS baseline (children compare against stored base data, so only
+    # profiles the base actually has are valid). None/empty => all (back-compat).
+    load_profile_ids = data.load_profile_ids or None
+    if load_profile_ids:
+        from orchestrator.models.orm import BaselineTestRunLoadProfileORM
+        parent_lp_ids = {
+            row.load_profile_id
+            for row in session.query(BaselineTestRunLoadProfileORM).filter(
+                BaselineTestRunLoadProfileORM.baseline_test_run_id
+                == data.os_parent_test_id,
+            ).all()
+        }
+        bad = sorted(set(load_profile_ids) - parent_lp_ids)
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"load_profile_ids {bad} are not load profiles of the "
+                    f"parent OS baseline #{data.os_parent_test_id}"
+                ),
+            )
+
     batch = TestBatchORM(
         name=data.name,
         description=data.description,
@@ -3019,6 +3043,7 @@ def submit_test_batch(
         os_baseline_snapshot_name=data.os_baseline_snapshot_name,
         server_ids=data.server_ids,
         agent_set_ids=data.agent_set_ids,
+        load_profile_ids=load_profile_ids,
         main_agent_id=main_agent_id,
         status="pending",
     )

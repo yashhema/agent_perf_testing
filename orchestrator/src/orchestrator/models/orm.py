@@ -999,6 +999,11 @@ class TestBatchORM(Base):
     os_baseline_snapshot_name = Column(String(255), nullable=False)
     server_ids = Column(JSON, nullable=False)         # list of int
     agent_set_ids = Column(JSON, nullable=False)      # list of int
+    # OPTIONAL subset of the parent OS baseline's load profiles to run in this
+    # grouped test (list of load_profile ids). NULL/empty = all of the parent's
+    # load profiles (back-compat). Phase B filters the copied LP links to this
+    # set. See migrations/add_load_profile_ids_to_test_batches.sql.
+    load_profile_ids = Column(JSON, nullable=True)    # list of int, or NULL = all
     # The PRIMARY agent this grouped test is run FOR — the "agent of interest"
     # join key for version-to-version / cross-test comparison. Propagated to
     # every child BaselineTestRunORM.main_agent_id in Phase B. Nullable for

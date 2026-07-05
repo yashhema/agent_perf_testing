@@ -7,9 +7,15 @@
   <a href="/baseline-tests/{{ run_id }}/dashboard" class="btn btn-sm btn-outline-secondary">
     <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
   </a>
-  <button id="xlsx-download-btn" type="button" class="btn btn-sm btn-success ms-auto">
-    <i class="bi bi-file-earmark-excel me-1"></i>Download Results (.xlsx)
-  </button>
+  <div class="ms-auto d-flex align-items-center gap-2">
+    <label class="small text-muted mb-0" for="rpt-compare">Compare with</label>
+    <select id="rpt-compare" class="form-select form-select-sm" style="max-width:260px" title="Only tests with the SAME base and same primary agent are listed. Adds side-by-side Execution Stats columns.">
+      <option value="">— none —</option>
+    </select>
+    <button id="xlsx-download-btn" type="button" class="btn btn-sm btn-success">
+      <i class="bi bi-file-earmark-excel me-1"></i>Download Results (.xlsx)
+    </button>
+  </div>
 </div>
 
 <!-- Verdict Banner -->
@@ -987,9 +993,15 @@ async function downloadAuthed(url, filename) {
 
 document.addEventListener('DOMContentLoaded', () => {
   const resultsBtn = document.getElementById('xlsx-download-btn');
-  if (resultsBtn) resultsBtn.addEventListener('click', () =>
-    downloadAuthed('/api/baseline-tests/' + RUN_ID + '/export.xlsx',
-                   'baseline-' + RUN_ID + '-results.xlsx'));
+  if (resultsBtn) resultsBtn.addEventListener('click', () => {
+    const cmp = (document.getElementById('rpt-compare') || {}).value || '';
+    const url = '/api/baseline-tests/' + RUN_ID + '/export.xlsx'
+      + (cmp ? ('?compare_run_id=' + encodeURIComponent(cmp)) : '');
+    downloadAuthed(url, 'baseline-' + RUN_ID + '-results'
+      + (cmp ? ('-vs-' + cmp) : '') + '.xlsx');
+  });
+  // Fill the report "Compare with" dropdown regardless of which tab is open.
+  loadComparableRuns();
   const dcBtn = document.getElementById('dc-download-btn');
   if (dcBtn) dcBtn.addEventListener('click', () => {
     const cmp = (document.getElementById('dc-compare') || {}).value || '';
@@ -1033,8 +1045,10 @@ async function loadComparableRuns() {
     if (dcSel) dcSel.innerHTML = opts.join('');
     const pcSel = document.getElementById('pc-compare');
     if (pcSel) pcSel.innerHTML = opts.join('');
+    const rptSel = document.getElementById('rpt-compare');
+    if (rptSel) rptSel.innerHTML = opts.join('');
     if (!(r.runs || []).length) {
-      [dcSel, pcSel].forEach(sel => {
+      [dcSel, pcSel, rptSel].forEach(sel => {
         if (sel) sel.innerHTML = '<option value="">— no comparable test (needs same base + primary agent) —</option>';
       });
     }

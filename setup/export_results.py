@@ -97,7 +97,18 @@ def autosize(ws, min_w: int = 10, max_w: int = 60):
 # Sheet builders
 # ---------------------------------------------------------------------------
 
-def build_summary(ws, run, targets, verdict_counts):
+def _delta_pct(primary, compare):
+    """Percent change of primary vs a comparison baseline. None when either
+    side is missing or the baseline is zero."""
+    if primary is None or compare in (None, 0):
+        return None
+    try:
+        return round((primary - compare) / compare * 100.0, 2)
+    except (TypeError, ZeroDivisionError):
+        return None
+
+
+def build_summary(ws, run, targets, verdict_counts, compare_label=None):
     ws.title = "Summary"
     rows = [
         ("Run id", run.id),
@@ -114,6 +125,10 @@ def build_summary(ws, run, targets, verdict_counts):
         ("Started", run.started_at),
         ("Completed", run.completed_at),
         ("Targets", ", ".join(t.target.hostname for t in targets) if targets else None),
+    ]
+    if compare_label:
+        rows.append(("Compared against", compare_label))
+    rows += [
         ("", ""),
         ("Comparison verdicts", ""),
         ("  passed", verdict_counts.get("passed", 0)),
@@ -199,12 +214,18 @@ def build_rule_evaluations(ws, comparisons):
     autosize(ws)
 
 
-def build_execution_stats(ws, exec_results):
+def build_execution_stats(ws, exec_results, compare_lookup=None, compare_label=None):
     ws.title = "Execution Stats"
     headers = ["server", "load_profile", "cycle", "status", "thread_count",
                "cpu_avg", "cpu_p50", "cpu_p95", "cpu_min", "cpu_max",
                "mem_avg", "jtl_total_requests", "jtl_total_errors",
                "jtl_success_rate_pct", "started_at", "completed_at"]
+    lbl = compare_label or "compare"
+    if compare_lookup is not None:
+        # Side-by-side vs the comparison run, matched by (server, LP, cycle).
+        headers += [f"cmp cpu_avg [{lbl}]", "Δ cpu_avg %",
+                    "cmp cpu_p95", "Δ cpu_p95 %",
+                    "cmp mem_avg", "Δ mem_avg %"]
     write_header(ws, headers)
     for r, e in enumerate(exec_results, start=2):
         ws.cell(row=r, column=1, value=e.server.hostname if e.server else None)
@@ -223,6 +244,19 @@ def build_execution_stats(ws, exec_results):
         ws.cell(row=r, column=14, value=e.jtl_success_rate_pct)
         ws.cell(row=r, column=15, value=e.started_at)
         ws.cell(row=r, column=16, value=e.completed_at)
+        if compare_lookup is not None:
+            key = (
+                e.server.hostname if e.server else None,
+                e.load_profile.name if e.load_profile else None,
+                e.cycle,
+            )
+            ce = compare_lookup.get(key)
+            ws.cell(row=r, column=17, value=ce.cpu_avg if ce else None)
+            ws.cell(row=r, column=18, value=_delta_pct(e.cpu_avg, ce.cpu_avg if ce else None))
+            ws.cell(row=r, column=19, value=ce.cpu_p95 if ce else None)
+            ws.cell(row=r, column=20, value=_delta_pct(e.cpu_p95, ce.cpu_p95 if ce else None))
+            ws.cell(row=r, column=21, value=ce.mem_avg if ce else None)
+            ws.cell(row=r, column=22, value=_delta_pct(e.mem_avg, ce.mem_avg if ce else None))
     autosize(ws)
 
 
@@ -258,7 +292,8 @@ def build_configuration(ws, run, targets, lps):
 # Main
 # ---------------------------------------------------------------------------
 
-def export(session: Session, run_id: int, out_path: Path) -> dict:
+def export(session: Session, run_id: int, out_path: Path,
+           compare_run_id: int = None) -> dict:
     run = session.get(M.BaselineTestRunORM, run_id)
     if run is None:
         raise SystemExit(f"baseline_test_run id {run_id} not found")
@@ -276,16 +311,38 @@ def export(session: Session, run_id: int, out_path: Path) -> dict:
     targets = list(run.targets)
     lps = list(run.load_profiles)
 
+    # Optional cross-test comparison: pull the 2nd run's execution stats and
+    # key them by (server hostname, load_profile name, cycle) so the Execution
+    # Stats sheet can show them side by side. Missing/mismatched run => ignored.
+    compare_label = None
+    compare_lookup = None
+    if compare_run_id:
+        cmp_run = session.get(M.BaselineTestRunORM, compare_run_id)
+        if cmp_run is not None:
+            compare_label = cmp_run.name or f"run #{cmp_run.id}"
+            cmp_exec = (session.query(M.BaselineExecutionResultORM)
+                        .filter(M.BaselineExecutionResultORM.baseline_test_run_id
+                                == compare_run_id).all())
+            compare_lookup = {}
+            for ce in cmp_exec:
+                key = (
+                    ce.server.hostname if ce.server else None,
+                    ce.load_profile.name if ce.load_profile else None,
+                    ce.cycle,
+                )
+                compare_lookup[key] = ce
+
     verdict_counts: dict[str, int] = {}
     for c in comparisons:
         v = c.verdict.value if c.verdict else "none"
         verdict_counts[v] = verdict_counts.get(v, 0) + 1
 
     wb = Workbook()
-    build_summary(wb.active, run, targets, verdict_counts)
+    build_summary(wb.active, run, targets, verdict_counts, compare_label)
     build_comparisons(wb.create_sheet(), comparisons)
     build_rule_evaluations(wb.create_sheet(), comparisons)
-    build_execution_stats(wb.create_sheet(), exec_results)
+    build_execution_stats(wb.create_sheet(), exec_results,
+                          compare_lookup, compare_label)
     build_configuration(wb.create_sheet(), run, targets, lps)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,6 +384,8 @@ def main() -> int:
     p.add_argument("--db-url", default=None)
     p.add_argument("--output", type=Path, default=None,
                    help="output xlsx path (default: orchestrator/docs/results-<run_id>-<ts>.xlsx)")
+    p.add_argument("--compare-run", type=int, default=None,
+                   help="2nd baseline_test_run id to show side by side in Execution Stats")
     p.add_argument("--email-to", default="rajesh.bhardwaj@fiserv.com",
                    help="recipient (default rajesh.bhardwaj@fiserv.com)")
     p.add_argument("--no-email", action="store_true", help="skip emailing")
@@ -348,7 +407,8 @@ def main() -> int:
 
     engine = create_engine(url)
     with Session(engine) as session:
-        info = export(session, args.run_id, args.output)
+        info = export(session, args.run_id, args.output,
+                      compare_run_id=args.compare_run)
 
     size_kb = args.output.stat().st_size // 1024
     print(f"# wrote {args.output} ({size_kb} KB)")

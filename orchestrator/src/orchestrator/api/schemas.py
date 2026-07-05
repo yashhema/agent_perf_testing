@@ -1255,6 +1255,10 @@ class TestBatchSubmitRequest(BaseModel):
     # back-compat; when omitted the server picks any agent in the chosen sets so
     # the comparison join key is never NULL for new batches.
     main_agent_id: Optional[int] = None
+    # OPTIONAL subset of the parent OS baseline's load profiles to run. Each id
+    # must be a load profile of the parent OS baseline. None/empty = run all of
+    # the parent's load profiles (back-compat).
+    load_profile_ids: Optional[List[int]] = None
     confirm_cleanup_non_os_snapshots: bool = False
 
 
@@ -1268,6 +1272,7 @@ class TestBatchResponse(BaseModel):
     os_baseline_snapshot_name: str
     server_ids: List[int]
     agent_set_ids: List[int]
+    load_profile_ids: Optional[List[int]] = None
     main_agent_id: Optional[int] = None
     status: str
     failure_reason: Optional[str]
