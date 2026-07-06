@@ -380,6 +380,42 @@ def _fill_for(verdict_value: Optional[str]):
             "failed": FAIL_FILL}.get(verdict_value or "")
 
 
+def _policy_rows(session: Session, run_id: int) -> Dict[Tuple, Dict[str, Any]]:
+    """{(target_id, lp_id, rule_key): rule_evaluation} for a run's vs_baseline
+    comparisons — every analysis rule with its actual value + pass/fail."""
+    rows = (session.query(ComparisonResultORM)
+            .filter(ComparisonResultORM.baseline_test_run_id == run_id,
+                    ComparisonResultORM.comparison_type == "vs_baseline").all())
+    out: Dict[Tuple, Dict[str, Any]] = {}
+    for r in rows:
+        for e in (r.result_data or {}).get("rule_evaluations") or []:
+            rk = e.get("template_key") or e.get("rule_name") or e.get("rule_id")
+            out[(r.target_id, r.load_profile_id, rk)] = e
+    return out
+
+
+def _fmt_val(v, unit):
+    if v is None:
+        return None
+    return f"{v} {unit}" if unit else v
+
+
+def _pf_cell(ws, row: int, col: int, e: Optional[Dict[str, Any]]) -> None:
+    """Write value (col) + PASS/FAIL (col+1) for one rule evaluation."""
+    if e is None:
+        ws.cell(row, col, value="—")
+        ws.cell(row, col + 1, value="—")
+        return
+    ws.cell(row, col, value=_fmt_val(e.get("actual_value"), e.get("unit")))
+    passed = e.get("passed")
+    pf = "PASS" if passed else ("FAIL" if passed is not None else "?")
+    c = ws.cell(row, col + 1, value=pf)
+    if passed is True:
+        c.fill = PASS_FILL
+    elif passed is False:
+        c.fill = FAIL_FILL
+
+
 # ---------------------------------------------------------------------------
 def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
                          cpu_charts, main_shorts) -> None:
@@ -419,13 +455,25 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cover.column_dimensions["B"].width = 70
     row += 1
 
-    # (a) Values: system + main agent, curver vs comver + Δ%
-    cover.cell(row, 1, value="(a) Results — current vs compared version (CPU, mean of cycles)"
-               ).font = Font(bold=True, size=12)
-    row += 1
+    cid = cmp_run.id if cmp_run else "-"
     agent_disp = main_agent.name if main_agent else "agent"
-    heads = ["Server / LP", "system curver", "system comver", "Δ%",
-             f"{agent_disp} curver", f"{agent_disp} comver", "Δ%"]
+
+    # (a) Values: base + system + tested agent, curver vs comver + Δ%
+    cover.cell(row, 1, value="(a) Results — current (curver) vs compared (comver) · "
+               "CPU, mean of cycles").font = Font(bold=True, size=12)
+    row += 1
+    cover.cell(row, 1,
+               value=("Δ% = (curver − comver) / comver × 100.  Both runs share the "
+                      "SAME clean-OS base (base_system, common parent OS run), so the "
+                      "load context is identical and the comparison is like-for-like "
+                      "— no load normalisation needed.")
+               ).font = NOTE_FONT
+    cover.row_dimensions[row].height = 28
+    cover.cell(row, 1).alignment = Alignment(wrap_text=True, vertical="top")
+    row += 1
+    heads = ["Server / LP", "base_system",
+             f"system curver #{run.id}", f"system comver #{cid}", "Δ% sys",
+             f"{agent_disp} curver #{run.id}", f"{agent_disp} comver #{cid}", "Δ% agent"]
     for j, h in enumerate(heads, start=1):
         c = cover.cell(row, j, value=h)
         c.font = HEADER_FONT
@@ -435,43 +483,53 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cagent = f"comver_{primary_short}" if primary_short else None
     for ch in cpu_charts:
         focus = _focus_ordered(ch["series"], main_shorts)
+        base_v = _stat_of(focus, "base_system", "avg")
         sys_cur = _stat_of(focus, "curver_system", "avg")
         sys_cmp = _stat_of(focus, "comver_system", "avg")
         ag_cur = _stat_of(focus, magent, "avg") if magent else None
         ag_cmp = _stat_of(focus, cagent, "avg") if cagent else None
         cover.cell(row, 1, value=f"{ch['server_name']} / {ch['load_profile_name']}")
-        cover.cell(row, 2, value=sys_cur)
-        cover.cell(row, 3, value=sys_cmp)
-        cover.cell(row, 4, value=_delta_pct(sys_cur, sys_cmp))
-        cover.cell(row, 5, value=ag_cur)
-        cover.cell(row, 6, value=ag_cmp)
-        cover.cell(row, 7, value=_delta_pct(ag_cur, ag_cmp))
+        cover.cell(row, 2, value=base_v)
+        cover.cell(row, 3, value=sys_cur)
+        cover.cell(row, 4, value=sys_cmp)
+        cover.cell(row, 5, value=_delta_pct(sys_cur, sys_cmp))
+        cover.cell(row, 6, value=ag_cur)
+        cover.cell(row, 7, value=ag_cmp)
+        cover.cell(row, 8, value=_delta_pct(ag_cur, ag_cmp))
         row += 1
     row += 1
 
-    # (b) Verdict / policy results for both runs
-    cover.cell(row, 1, value="(b) Verdict — pass/fail (vs_baseline comparisons)"
-               ).font = Font(bold=True, size=12)
+    # (b) Policy detail — every analysis rule, side by side per run
+    cover.cell(row, 1, value=f"(b) Policy results — every rule, curver #{run.id} vs "
+               f"comver #{cid} (vs_baseline)").font = Font(bold=True, size=12)
     row += 1
-    for j, h in enumerate(["Run", "Overall", "passed", "warning", "failed"], start=1):
+    srv_name = {s.id: s.hostname for s in session.query(ServerORM).all()}
+    lp_name = {lp.id: lp.name for lp in session.query(LoadProfileORM).all()}
+    p_cur = _policy_rows(session, run.id)
+    p_cmp = _policy_rows(session, cmp_run.id) if cmp_run else {}
+    heads = ["Server / LP", "Policy (rule)", "Threshold",
+             f"#{run.id} value", f"#{run.id}", f"#{cid} value", f"#{cid}"]
+    for j, h in enumerate(heads, start=1):
         c = cover.cell(row, j, value=h)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
     row += 1
-    for label, r in [("curver #%d" % run.id, run),
-                     (("comver #%d" % cmp_run.id) if cmp_run else None, cmp_run)]:
-        if r is None:
-            continue
-        tally = _verdict_tally(session, r.id)
-        ov = r.verdict.value if r.verdict is not None and hasattr(r.verdict, "value") else "-"
-        cover.cell(row, 1, value=label).font = BOLD
-        vc = cover.cell(row, 2, value=ov)
-        f = _fill_for(ov)
-        if f:
-            vc.fill = f
-        cover.cell(row, 3, value=tally["passed"])
-        cover.cell(row, 4, value=tally["warning"])
-        cover.cell(row, 5, value=tally["failed"])
+    keys = sorted(set(p_cur) | set(p_cmp),
+                  key=lambda k: (srv_name.get(k[0], str(k[0])),
+                                 lp_name.get(k[1], str(k[1])), str(k[2])))
+    if not keys:
+        cover.cell(row, 1, value="(no vs_baseline comparison results — the run may "
+                   "need recompute: setup/recompute_comparisons.py)").font = NOTE_FONT
+        row += 1
+    for k in keys:
+        e_cur = p_cur.get(k)
+        e_cmp = p_cmp.get(k)
+        ref = e_cur or e_cmp
+        cover.cell(row, 1, value=f"{srv_name.get(k[0], k[0])} / {lp_name.get(k[1], k[1])}")
+        cover.cell(row, 2, value=(ref.get("description") or ref.get("rule_name") or str(k[2])))
+        cover.cell(row, 3, value=_fmt_val(ref.get("threshold"), ref.get("unit")))
+        _pf_cell(cover, row, 4, e_cur)
+        _pf_cell(cover, row, 6, e_cmp)
         row += 1
 
 

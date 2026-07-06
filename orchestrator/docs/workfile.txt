@@ -2638,3 +2638,22 @@ agent), transposed table + bar/line with legend='b', Summary a/b, Coverage
 sheet. pyflakes clean on new code (pre-existing noqa M/Base imports left).
 No manual run needed by operators — the Download/Email buttons call this
 exporter via /default-charts/export.xlsx. Deploy = git pull + restart orchestrator.
+
+================================================================================
+2026-07-06  Default-Charts Excel — Summary: base column, Δ note, policy detail
+================================================================================
+Summary sheet reworked per operator feedback:
+  - (a) now shows base_system as a column (clean-OS load context), alongside
+    system curver/comver and agent curver/comver + Δ%. Added an on-sheet note
+    explaining Δ% = (curver − comver)/comver × 100 and WHY it's valid raw: both
+    runs share the SAME base (common parent), so load context is identical —
+    no normalisation, and test−base was dropped (it's just noise).
+  - (b) replaced the pass/fail TALLY with a per-RULE side-by-side detail table:
+    Server/LP | Policy(rule desc) | Threshold | #cur value | #cur PASS/FAIL |
+    #cmp value | #cmp PASS/FAIL. Rules pulled from ComparisonResult.result_data
+    .rule_evaluations (actual_value/unit/passed/threshold/description), matched
+    across runs by (target, LP, template_key). Empty → note to run
+    recompute_comparisons.py. New helpers _policy_rows/_fmt_val/_pf_cell.
+Smoke-tested (mock): base column, Δ note, policy rows with PASS(#36 2.1%) vs
+FAIL(#35 6.4%). pyflakes clean. (_verdict_tally/_fill_for now unused but
+harmless module-level defs.)
