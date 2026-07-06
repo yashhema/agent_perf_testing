@@ -2663,3 +2663,13 @@ harmless module-level defs.)
   overlapping the x-axis tick labels). Line chart x-axis is elapsed SECONDS
   (~200 pts @ ~5s) — tickLblSkip/tickMarkSkip = n_points//12 so only ~a dozen
   time labels render instead of 200 (which was colliding). Line height 8->10.
+
+2026-07-06  recompute_comparisons.py HARDENED
+  Root cause of "no vs_baseline results after recompute": comparison engine
+  loads stats by RELATIVE path (Path(x).exists()); run from the wrong CWD the
+  samples are empty -> run_baseline_comparison returns pending and stores
+  NOTHING, but the script had already deleted the old rows -> zero rows.
+  Fix: resolve every stats/jtl path to ABSOLUTE (make_resolver vs results_dir,
+  multi-base) before passing; build the work list first and ABORT WITHOUT
+  deleting if nothing resolves; --results-dir added; flags any PENDING result.
+  Stats files are intact (only DB rows were deleted) so re-running restores.
