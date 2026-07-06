@@ -2657,3 +2657,9 @@ Summary sheet reworked per operator feedback:
 Smoke-tested (mock): base column, Δ note, policy rows with PASS(#36 2.1%) vs
 FAIL(#35 6.4%). pyflakes clean. (_verdict_tally/_fill_for now unused but
 harmless module-level defs.)
+
+2026-07-06  Default-Charts: legend own box + thin x-axis labels
+  Line & bar charts: legend.overlay=False (dedicated box below, no longer
+  overlapping the x-axis tick labels). Line chart x-axis is elapsed SECONDS
+  (~200 pts @ ~5s) — tickLblSkip/tickMarkSkip = n_points//12 so only ~a dozen
+  time labels render instead of 200 (which was colliding). Line height 8->10.

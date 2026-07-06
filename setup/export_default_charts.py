@@ -218,7 +218,7 @@ def _make_line_chart(raw_ws, coords: Dict[str, Any], title: str,
                      metric_label: str, metric_unit: str) -> LineChart:
     chart = LineChart()
     chart.title = title
-    chart.height = 8
+    chart.height = 10
     chart.width = 22
     chart.y_axis.title = (f"{metric_label} ({metric_unit})"
                           if metric_unit else metric_label)
@@ -228,7 +228,15 @@ def _make_line_chart(raw_ws, coords: Dict[str, Any], title: str,
     chart.x_axis.tickLblPos = "low"
     chart.y_axis.tickLblPos = "nextTo"
     chart.x_axis.number_format = "0"
-    chart.legend.position = "b"   # legend BELOW the plot (no line overlap)
+    # X axis is elapsed SECONDS with ~200 points (one per ~5s sample); show only
+    # ~a dozen labels so they don't collide with each other or the legend.
+    n_points = coords["data_last"] - coords["data_first"] + 1
+    skip = max(1, n_points // 12)
+    chart.x_axis.tickLblSkip = skip
+    chart.x_axis.tickMarkSkip = skip
+    # Legend in its own box below the plot (overlay=False = dedicated space).
+    chart.legend.position = "b"
+    chart.legend.overlay = False
     n_series = coords["n_series"]
     data_ref = Reference(raw_ws, min_col=2, max_col=1 + n_series,
                          min_row=coords["header_row"],
@@ -287,6 +295,7 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
         bar.y_axis.delete = False
         bar.x_axis.delete = False
         bar.legend.position = "b"
+        bar.legend.overlay = False
         # header row (hdr) supplies series titles; stat rows Avg..Max are the
         # categories (exclude the Samples row).
         data = Reference(ws, min_col=2, max_col=1 + n_focus,
