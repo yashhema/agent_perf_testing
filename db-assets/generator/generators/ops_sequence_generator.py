@@ -151,8 +151,19 @@ class ServerSteadyOpsGenerator(OpsSequenceGenerator):
     Distribution: 68% work, 10% file, 20% networkclient,
                   1% cpu_spike, 1% suspicious
 
-    File ops use simple defaults (is_confidential=false, make_zip=false,
-    other file columns empty so the emulator picks randomly).
+    File ops get DETERMINISTIC sizes baked into the CSV (size_bracket +
+    target_size_kb + output_format, seeded per (test_run_id, load_profile))
+    instead of being left empty for the emulator to randomise at RUNTIME.
+    Because the CSV is reused for the base and test phases, base and test now
+    write IDENTICAL files, so the file-op latency is a clean, comparable
+    transaction time (the previous empty columns let the emulator pick a
+    different random size every request, which swamped any agent effect).
+
+    The size distribution here (uniform over the 4 brackets) matches the
+    emulator's previous random fallback, so the file I/O load is unchanged —
+    calibration and every other metric behave exactly as before.
+    is_confidential/make_zip stay false; output_folder_idx is left to the
+    emulator (folder choice has no latency impact).
     """
 
     OP_POOL = (
@@ -163,8 +174,19 @@ class ServerSteadyOpsGenerator(OpsSequenceGenerator):
         ['suspicious'] * 1
     )
 
+    # Same ranges the emulator uses when it randomises; uniform bracket choice
+    # matches the emulator's prior random fallback (load-neutral).
+    SIZE_BRACKETS = {
+        'small': (50, 100),
+        'medium': (100, 500),
+        'large': (500, 2048),
+        'xlarge': (2048, 10240),
+    }
+    SIZE_BRACKET_NAMES = ['small', 'medium', 'large', 'xlarge']
+    OUTPUT_FORMATS = ['txt', 'csv', 'doc', 'xls', 'pdf']
+
     def generate(self, count: int) -> List[Dict]:
-        """Generate deterministic operation sequence.
+        """Generate deterministic operation sequence with baked file sizes.
 
         Args:
             count: Number of operations to generate
@@ -178,10 +200,12 @@ class ServerSteadyOpsGenerator(OpsSequenceGenerator):
             row = {'seq_id': seq_id, 'op_type': op_type}
 
             if op_type == 'file':
+                bracket = self.rng.choice(self.SIZE_BRACKET_NAMES)
+                lo, hi = self.SIZE_BRACKETS[bracket]
                 row.update({
-                    'size_bracket': '',
-                    'target_size_kb': '',
-                    'output_format': '',
+                    'size_bracket': bracket,
+                    'target_size_kb': str(self.rng.randint(lo, hi)),
+                    'output_format': self.rng.choice(self.OUTPUT_FORMATS),
                     'output_folder_idx': '',
                     'is_confidential': 'false',
                     'make_zip': 'false',

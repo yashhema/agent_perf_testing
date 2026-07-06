@@ -2689,3 +2689,15 @@ harmless module-level defs.)
   table (focus op marked >>), so you can see at a glance which transactions have
   real data. Confirmed local run 1043: work pinned (p50=11 p99=14), networkclient
   real (p50=5 p95=7, 0 err), file real+wide (p50=9 p99=155), cpu_spike ~5000ms.
+
+2026-07-06  ServerSteadyOpsGenerator: bake deterministic file sizes
+  server-steady file ops now bake size_bracket+target_size_kb+output_format into
+  the CSV (seeded per test_run_id:load_profile) instead of leaving them empty for
+  the emulator to randomise at RUNTIME. CSV is reused base<->test, so base and
+  test now write IDENTICAL files -> file-op latency becomes a clean comparable
+  transaction. Size dist = uniform over the 4 brackets = emulator prior random
+  fallback (load-neutral; calibration unchanged). Op mix 68/10/20/1/1 unchanged.
+  No JMX/emulator change (already forward the columns). Single generator module
+  (db-assets), imported by both baseline_orchestrator + services/sequence_generator.
+  Verified: deterministic base==test, op mix preserved, ~25% per bracket, pyflakes
+  clean. NOTE: existing 35/36 keep random sizes; needs a NEW server-steady run.
