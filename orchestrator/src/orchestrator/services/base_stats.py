@@ -61,6 +61,41 @@ def resolve_base_stats_by_cycle(
     return {r.cycle: r.stats_data for r in rows if r.stats_data}
 
 
+def resolve_base_for_comparison(
+    session: Session,
+    run: Optional[BaselineTestRunORM],
+    target: Optional[BaselineTestRunTargetORM],
+    load_profile_id: int,
+):
+    """Base inputs for the pass/fail verdict: (pooled stats paths, single jtl).
+
+    Same policy as the charts — prefer the parent OS run's OWN execution results
+    (all cycles, pooled to match how the test side is pooled); fall back to the
+    shared snapshot base only when there is no parent_run_id. Returns
+    (list_of_stats_paths, jtl_path_or_None).
+    """
+    if run is not None and run.parent_run_id and target is not None:
+        rows = (session.query(BaselineExecutionResultORM)
+                .filter(BaselineExecutionResultORM.baseline_test_run_id == run.parent_run_id,
+                        BaselineExecutionResultORM.server_id == target.target_id,
+                        BaselineExecutionResultORM.load_profile_id == load_profile_id)
+                .order_by(BaselineExecutionResultORM.cycle).all())
+        stats = [r.stats_path for r in rows if r.stats_path]
+        jtls = [r.jtl_path for r in rows if r.jtl_path]
+        if stats:
+            return stats, (jtls[0] if jtls else None)
+
+    if target is None or not target.compare_snapshot_id:
+        return [], None
+    cd = (session.query(SnapshotProfileDataORM)
+          .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
+                  SnapshotProfileDataORM.load_profile_id == load_profile_id)
+          .first())
+    if cd and cd.stats_data:
+        return [cd.stats_data], cd.jtl_data
+    return [], None
+
+
 def resolve_base_stats_path(
     session: Session,
     run: Optional[BaselineTestRunORM],

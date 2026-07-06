@@ -2641,6 +2641,7 @@ class BaselineOrchestrator:
         lab, scenario, targets, load_profiles, _duration_overrides = self._load_context(session, test_run)
 
         from orchestrator.services.comparison import ComparisonEngine
+        from orchestrator.services.base_stats import resolve_base_for_comparison
         comparison_engine = ComparisonEngine(self._config)
 
         is_option_b = (test_run.test_type == BaselineTestType.compare_with_new_calibration)
@@ -2650,14 +2651,19 @@ class BaselineOrchestrator:
             self._set_target_state(session, target_orm, BaselineTargetState.comparing)
 
             for lp in load_profiles:
-                compare_data = session.query(SnapshotProfileDataORM).filter(
-                    SnapshotProfileDataORM.snapshot_id == compare_snapshot.id,
-                    SnapshotProfileDataORM.load_profile_id == lp.id,
-                ).first()
-                if not compare_data:
+                # Base for the verdict: prefer the parent OS run's OWN execution
+                # results (per-run, collision-free) over snapshot_profile_data,
+                # which is keyed by snapshot only and can hold a different base
+                # run's data after an overwrite. Pooled across cycles, symmetric
+                # with the test side. See services/base_stats.
+                base_stats_paths, base_jtl_path = resolve_base_for_comparison(
+                    session, test_run, target_orm, lp.id)
+                if not base_stats_paths:
                     logger.warning(
-                        "No stored profile data for snapshot '%s' / profile '%s' (server %s), skipping",
-                        compare_snapshot.name, lp.name, server.hostname,
+                        "No base data for profile '%s' (server %s) — parent run "
+                        "%s / snapshot '%s' had no stats; skipping comparison",
+                        lp.name, server.hostname, test_run.parent_run_id,
+                        compare_snapshot.name if compare_snapshot else "-",
                     )
                     continue
 
@@ -2705,8 +2711,8 @@ class BaselineOrchestrator:
                     load_profile_id=lp.id,
                     test_stats_path=cycle_stats,    # pooled
                     test_jtl_path=cycle_jtls,       # pooled
-                    baseline_stats_path=compare_data.stats_data,
-                    baseline_jtl_path=compare_data.jtl_data,
+                    baseline_stats_path=base_stats_paths,   # pooled across cycles
+                    baseline_jtl_path=base_jtl_path,
                     comparison_mode=comparison_mode,
                     results_dir=results_dir,
                     cycle=0,                        # 0 = pooled
@@ -2753,6 +2759,37 @@ class BaselineOrchestrator:
     # ------------------------------------------------------------------
     # State: STORING (all LPs x cycles)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _count_stats_samples(path: Optional[str]) -> Optional[int]:
+        """Sample count in a stats JSON, or None if unreadable/missing."""
+        if not path:
+            return None
+        try:
+            p = Path(path)
+            if not p.exists():
+                return None
+            return len(json.loads(p.read_text()).get("samples") or [])
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+
+    def _warn_base_overwrite(self, existing, exec_result, server, lp, cycle) -> None:
+        """Loudly flag when a base row is overwritten by a materially different
+        sample window (a different-duration base OS run clobbering the stored
+        one). Non-blocking — only makes the silent clobber visible."""
+        old_n = self._count_stats_samples(existing.stats_data)
+        new_n = self._count_stats_samples(exec_result.stats_path)
+        if old_n and new_n and (new_n > 1.5 * old_n or new_n < 0.67 * old_n):
+            logger.warning(
+                "BASE OVERWRITE with a DIFFERENT sample window on snapshot %s "
+                "(server %s, LP '%s', cycle %d): existing base had %d samples, "
+                "new base has %d (%.1fx). A base OS test of a different duration "
+                "is replacing the stored base; compares reading this snapshot "
+                "will now use the NEW base. Prefer per-run base via parent_run_id "
+                "(services/base_stats).",
+                existing.snapshot_id, server.hostname, lp.name, cycle,
+                old_n, new_n, (new_n / old_n) if old_n else 0.0,
+            )
+
     def _do_storing(self, session: Session, test_run: BaselineTestRunORM) -> None:
         lab, scenario, targets, load_profiles, _duration_overrides = self._load_context(session, test_run)
 
@@ -2807,6 +2844,13 @@ class BaselineOrchestrator:
                         ).first()
 
                         if existing:
+                            # Guard: base data is keyed by (snapshot, LP, cycle)
+                            # and re-running a base OS test on the SAME snapshot
+                            # overwrites it. If the new sample window differs
+                            # materially, a DIFFERENT-duration base is clobbering
+                            # the old one (the 15-min→2-hr bug) — surface it.
+                            self._warn_base_overwrite(
+                                existing, exec_result, server, lp, cycle)
                             existing.thread_count = thread_count
                             existing.jmx_test_case_data = jmx_path
                             existing.stats_data = exec_result.stats_path

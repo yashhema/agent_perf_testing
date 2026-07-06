@@ -2582,3 +2582,32 @@ DEFAULT-CHARTS EXCEL (export_default_charts.py) — agent-focused:
 Smoke-tested the exporter with synthetic data: BarChart+LineChart build, P99
 present, no openpyxl errors. pyflakes clean on new code (pre-existing F401
 noqa registration imports in export_default_charts.py left as-is).
+
+================================================================================
+2026-07-06  Base-selection Phase 2 — verdicts + overwrite guard + recompute
+================================================================================
+(1) VERDICT ENGINE now uses the correct base:
+    - services/base_stats.py: new resolve_base_for_comparison(session, run, target,
+      lp) -> (pooled stats paths across parent cycles, single jtl). Parent OS run's
+      own execution results preferred; snapshot fallback when no parent_run_id.
+    - services/comparison.py run_baseline_comparison: baseline_stats_path now accepts
+      a LIST (pool base samples across cycles, symmetric with the test side).
+    - core/baseline_orchestrator._do_comparison: resolves base via
+      resolve_base_for_comparison instead of the snapshot's SnapshotProfileData;
+      passes pooled base_stats_paths + base_jtl_path. (vs_previous/dual comparison
+      left unchanged — not affected by the base bug.)
+(2) OVERWRITE GUARD in _do_storing: new _warn_base_overwrite / _count_stats_samples.
+    When a base row (snapshot,LP,cycle) is overwritten by a materially different
+    sample window (>1.5x or <0.67x), logs a loud WARNING (the 15-min→2-hr clobber).
+    Non-blocking — makes the silent overwrite visible.
+(3) setup/recompute_comparisons.py (NEW, WRITE): recompute a compare run's
+    vs_baseline verdicts against the fixed base WITHOUT a full re-run. Deletes the
+    run's vs_baseline ComparisonResult rows, recomputes via ComparisonEngine +
+    resolve_base_for_comparison, updates run.verdict. --dry-run shows the base that
+    would be used. For fixing 35/36 without re-running.
+pyflakes clean on all new code; baseline_orchestrator imports clean; recompute
+module loads. Pre-existing F401/F841 in comparison.py/baseline_orchestrator.py
+(unused imports/vars at untouched lines) left as-is.
+Deploy: git pull + restart orchestrator (py3.11). Then optionally:
+  python setup/recompute_comparisons.py 36 --dry-run   # then without --dry-run
+  python setup/recompute_comparisons.py 35

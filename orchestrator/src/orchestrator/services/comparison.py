@@ -124,10 +124,21 @@ class ComparisonEngine:
         else:
             test_jtl_paths = []
 
+        # Baseline may be a single path (legacy) or a list — when a list, pool
+        # samples across all base cycles, symmetric with the test side. This
+        # matters for grouped/compare runs whose base now comes from the parent
+        # OS run's per-cycle execution results (see services/base_stats).
+        if isinstance(baseline_stats_path, str):
+            baseline_stats_paths = [baseline_stats_path] if baseline_stats_path else []
+        else:
+            baseline_stats_paths = list(baseline_stats_path or [])
+
         test_samples = []
         for p in test_stats_paths:
             test_samples.extend(self._load_and_trim_stats(p))
-        baseline_samples = self._load_and_trim_stats(baseline_stats_path)
+        baseline_samples = []
+        for p in baseline_stats_paths:
+            baseline_samples.extend(self._load_and_trim_stats(p))
 
         if not test_samples or not baseline_samples:
             logger.warning(
