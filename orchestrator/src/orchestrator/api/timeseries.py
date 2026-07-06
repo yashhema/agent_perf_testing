@@ -51,11 +51,11 @@ from orchestrator.models.orm import (
     BaselineTestRunTargetORM,
     LoadProfileORM,
     ServerORM,
-    SnapshotProfileDataORM,
     SubgroupAgentORM,
     TestBatchChildRunORM,
 )
 from orchestrator.services.agent_set_config import resolve_attribution_patterns
+from orchestrator.services.base_stats import resolve_base_stats_path
 from orchestrator.services.auth import get_current_user
 
 
@@ -366,23 +366,15 @@ def get_timeseries_data(
     # Resolve stats file path based on snapshot_key
     stats_path: Optional[str] = None
     if snapshot_key == "base":
-        if not target.compare_snapshot_id:
+        # Prefer the parent OS test's own execution results (per-run,
+        # collision-free) over snapshot_profile_data, which is keyed by snapshot
+        # only and can hold the wrong base run after a re-run overwrote it.
+        # See services/base_stats.
+        stats_path = resolve_base_stats_path(
+            session, run, target, load_profile_id, cycle)
+        if stats_path is None and not target.compare_snapshot_id:
             raise HTTPException(status_code=404,
-                detail="Run has no base/compare snapshot")
-        pd = (session.query(SnapshotProfileDataORM)
-              .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
-                      SnapshotProfileDataORM.load_profile_id == load_profile_id,
-                      SnapshotProfileDataORM.cycle == cycle)
-              .first())
-        if pd is None:
-            # Fall back to cycle 1 if the requested cycle wasn't stored —
-            # base data is captured once and reused.
-            pd = (session.query(SnapshotProfileDataORM)
-                  .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
-                          SnapshotProfileDataORM.load_profile_id == load_profile_id)
-                  .order_by(SnapshotProfileDataORM.cycle).first())
-        if pd:
-            stats_path = pd.stats_data
+                detail="Run has no base/compare data")
     else:
         # 'initial' or 'agent:<id>' both point to the BaselineExecutionResult
         # row for this (run, server, lp, cycle). We don't filter by agent_id

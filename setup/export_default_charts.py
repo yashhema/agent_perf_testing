@@ -39,7 +39,7 @@ sys.path.insert(0, str(SRC))
 
 try:
     from openpyxl import Workbook
-    from openpyxl.chart import LineChart, Reference
+    from openpyxl.chart import BarChart, LineChart, Reference
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 except ImportError:
@@ -255,11 +255,11 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
 
     # ---- Stats table: pooled row per series, then per-cycle rows ----
     stats_col = 1
-    pooled_keys = ["avg", "p50", "p75", "p95", "max", "worst_cycle_max", "cycles", "n"]
+    pooled_keys = ["avg", "p50", "p75", "p95", "p99", "max", "worst_cycle_max", "cycles", "n"]
     # Per-cycle rows: worst-cycle-max / cycle-count are meaningless for a
     # single cycle, so those two columns are left blank (None).
-    cycle_keys = ["avg", "p50", "p75", "p95", "max", None, None, "n"]
-    stat_labels = ["Series / cycle", "Avg", "P50", "P75", "P95", "Max",
+    cycle_keys = ["avg", "p50", "p75", "p95", "p99", "max", None, None, "n"]
+    stat_labels = ["Series / cycle", "Avg", "P50", "P75", "P95", "P99", "Max",
                    "WorstCycMax", "Cycles", "Samples"]
     header_row = start_row + 2
     for j, lbl in enumerate(stat_labels):
@@ -306,14 +306,68 @@ def _write_chart_block(ws, start_row: int, chart_data: Dict[str, Any],
         anchor_row += CHART_ROW_SPAN
         charts_added += 1
 
+    # ---- Agent-focused bar chart: the AGENT is the point of the test, but on
+    # the shared line chart its ~0.4% overhead is invisible under the ~65%
+    # System line. This clustered bar chart plots ONLY the agent series'
+    # scalar stats (Avg/P50/P95/P99/Max) on their own scale, so this-run vs
+    # compare-run is finally readable at a glance. ----
+    agent_series = [s for s in series if str(s.get("label", "")).startswith("Agent:")]
+    bar_keys = ["avg", "p50", "p95", "p99", "max"]
+    bar_key_labels = ["Avg", "P50", "P95", "P99", "Max"]
+    if agent_series:
+        blk = table_last_row + 2
+        ws.cell(row=blk, column=stats_col,
+                value=f"Agent {metric_label} — bar data (this vs compare)").font = BOLD
+        hdr = blk + 1
+        hc = ws.cell(row=hdr, column=stats_col, value="Agent series")
+        hc.font = HEADER_FONT
+        hc.fill = HEADER_FILL
+        for j, bl in enumerate(bar_key_labels, start=1):
+            c = ws.cell(row=hdr, column=stats_col + j, value=bl)
+            c.font = HEADER_FONT
+            c.fill = HEADER_FILL
+        rr = hdr
+        for s in agent_series:
+            st = s.get("stats") or {}
+            if not st.get("n"):
+                continue
+            rr += 1
+            ws.cell(row=rr, column=stats_col, value=s["label"])
+            for j, mk in enumerate(bar_keys, start=1):
+                ws.cell(row=rr, column=stats_col + j, value=st.get(mk))
+        n_agent_rows = rr - hdr
+        if n_agent_rows > 0:
+            bar = BarChart()
+            bar.type = "col"
+            bar.grouping = "clustered"
+            bar.title = f"{title} — agent {metric_label} (this vs compare)"
+            bar.height = 8
+            bar.width = 22
+            bar.y_axis.title = (f"{metric_label} ({metric_unit})"
+                                if metric_unit else metric_label)
+            bar.x_axis.delete = False
+            bar.y_axis.delete = False
+            # rows = agent series (each becomes a clustered group of bars);
+            # categories = the stat names (Avg/P50/P95/P99/Max).
+            data = Reference(ws, min_col=stats_col, max_col=stats_col + len(bar_keys),
+                             min_row=hdr + 1, max_row=hdr + n_agent_rows)
+            cats = Reference(ws, min_col=stats_col + 1, max_col=stats_col + len(bar_keys),
+                             min_row=hdr, max_row=hdr)
+            bar.add_data(data, titles_from_data=True, from_rows=True)
+            bar.set_categories(cats)
+            ws.add_chart(bar, f"{anchor_col}{anchor_row}")
+            anchor_row += CHART_ROW_SPAN
+            charts_added += 1
+        table_last_row = rr
+
     if charts_added == 0:
         ws.cell(row=table_last_row + 1, column=stats_col,
                 value="(no stats data captured for this server × LP — check "
-                      "BaselineExecutionResult.stats_path and "
-                      "SnapshotProfileData.stats_data on the compare snapshot)"
+                      "BaselineExecutionResult.stats_path and the base data "
+                      "for the parent OS run / compare snapshot)"
                 ).font = Font(italic=True, color="C00000")
 
-    charts_bottom = start_row + charts_added * CHART_ROW_SPAN
+    charts_bottom = anchor_row
     return max(table_last_row, charts_bottom) + 2
 
 
@@ -456,9 +510,38 @@ def export_default_charts(session: Session, run_id: int, out_path: Path,
         all_coverage[metric_key] = result["coverage"]
         sheets_written += 1
 
+    # Legend / definitions — what "base", "test1" and "test2" mean, so the
+    # charts are self-explanatory.
+    parent = session.get(BaselineTestRunORM, run.parent_run_id) if run.parent_run_id else None
+    cmp_run2 = (session.get(BaselineTestRunORM, compare_run_id)
+                if compare_run_id is not None else None)
+    defs_row = 7
+    cover.cell(defs_row, 1, value="Legend / definitions").font = Font(bold=True, size=12)
+    defs_row += 1
+    legend = [
+        ("System (base)",
+         "Clean-OS baseline — the parent OS test"
+         + (f" #{parent.id} '{parent.name or '-'}'" if parent else "")
+         + ", no agent installed. (Read from the parent run's own results.)"),
+        ("System (test1)",
+         f"THIS run #{run.id} '{run.name or '-'}' — the system with agents installed."),
+        ("Agent: <name>",
+         f"Per-agent overhead within THIS run #{run.id} — the point of the test."),
+    ]
+    if cmp_run2 is not None:
+        legend.append((
+            "Agent: <name> · [test2]",
+            f"The COMPARE run #{cmp_run2.id} '{cmp_run2.name or '-'}' (test2) — its "
+            "agent series shown alongside for version-to-version comparison."))
+    for name, desc in legend:
+        cover.cell(defs_row, 1, value=name).font = BOLD
+        cover.cell(defs_row, 2, value=desc)
+        defs_row += 1
+    cover.column_dimensions["B"].width = 95
+
     # Coverage diagnostic on the Cover sheet — one matrix per metric
     # showing sample_count per (server × LP). Empty cells are obvious.
-    cover_row = 7
+    cover_row = defs_row + 1
     for metric_key, coverage in all_coverage.items():
         metric = next((m for m in SYSTEM_METRICS if m["key"] == metric_key), {})
         cover.cell(row=cover_row, column=1,

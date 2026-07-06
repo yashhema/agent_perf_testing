@@ -50,12 +50,12 @@ from orchestrator.models.orm import (
     BaselineTestRunTargetORM,
     LoadProfileORM,
     ServerORM,
-    SnapshotProfileDataORM,
     SubgroupAgentORM,
     TestBatchChildRunORM,
     TestBatchServerSnapshotStatusORM,
 )
 from orchestrator.services.auth import get_current_user
+from orchestrator.services.base_stats import resolve_base_stats_by_cycle
 
 router = APIRouter(
     prefix="/api/baseline-tests",
@@ -158,7 +158,7 @@ def _pooled_stats(per_cycle: List[List[Tuple[float, float]]]) -> Dict[str, Any]:
         per_cycle_max.append(max(ys))
     if not pooled:
         return {"n": 0, "cycles": 0, "avg": None, "p50": None, "p75": None,
-                "p95": None, "max": None, "worst_cycle_max": None}
+                "p95": None, "p99": None, "max": None, "worst_cycle_max": None}
     pooled.sort()
     return {
         "n": len(pooled),
@@ -167,6 +167,7 @@ def _pooled_stats(per_cycle: List[List[Tuple[float, float]]]) -> Dict[str, Any]:
         "p50": round(_percentile(pooled, 50), 3),
         "p75": round(_percentile(pooled, 75), 3),
         "p95": round(_percentile(pooled, 95), 3),
+        "p99": round(_percentile(pooled, 99), 3),
         "max": round(pooled[-1], 3),
         "worst_cycle_max": round(max(per_cycle_max), 3) if per_cycle_max else None,
     }
@@ -271,21 +272,18 @@ def _append_compare_series(session: Session, chart: Dict[str, Any],
                             "series_added": appended}
 
 
-def _resolve_base_stats_paths(session: Session, target: BaselineTestRunTargetORM,
+def _resolve_base_stats_paths(session: Session,
+                              run: Optional[BaselineTestRunORM],
+                              target: BaselineTestRunTargetORM,
                               load_profile_id: int) -> Dict[int, str]:
-    """Cycle -> base stats_data path for one target's compare snapshot.
+    """Cycle -> base stats path for one target's base.
 
-    If the compare snapshot only stored cycle 1 (typical for a baseline that
-    captured base data once), every requested cycle resolves to that file.
+    Prefers the parent OS test's own execution results (per-run, collision-free)
+    over the shared snapshot_profile_data, which is keyed by snapshot only and
+    can hold the WRONG base run's data after a re-run overwrote it. See
+    services/base_stats.resolve_base_stats_by_cycle.
     """
-    if not target.compare_snapshot_id:
-        return {}
-    rows = (session.query(SnapshotProfileDataORM)
-            .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
-                    SnapshotProfileDataORM.load_profile_id == load_profile_id)
-            .all())
-    by_cycle: Dict[int, str] = {r.cycle: r.stats_data for r in rows if r.stats_data}
-    return by_cycle
+    return resolve_base_stats_by_cycle(session, run, target, load_profile_id)
 
 
 def _resolve_initial_stats_paths(session: Session, run_id: int, server_id: int,
@@ -319,7 +317,8 @@ def _build_chart(session: Session, run_id: int, server: ServerORM,
                  if server.hardware_profile and server.hardware_profile.cpu_count
                  else 1)
 
-    base_paths = _resolve_base_stats_paths(session, target, lp.id) if target else {}
+    run = session.get(BaselineTestRunORM, run_id)
+    base_paths = _resolve_base_stats_paths(session, run, target, lp.id) if target else {}
     initial_paths = _resolve_initial_stats_paths(session, run_id, server.id, lp.id)
 
     # Cycle list = union of cycles seen on the initial side. For the base

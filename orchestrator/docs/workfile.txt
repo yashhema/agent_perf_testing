@@ -2548,3 +2548,37 @@ results_dir (or pass --results-dir). No code path changed yet — diagnosis firs
 2026-07-05  diagnose_base_data.py: added --os-runs to cross-reference OS-level
   base runs (e.g. 17=15min, 24=2hr) and identify WHICH one the snapshot base
   matches. §3b reference section + §5 "snapshot-base matches OS run #X".
+
+================================================================================
+2026-07-05  Base-selection fix + agent-focused Default-Charts Excel
+================================================================================
+ROOT CAUSE (confirmed via diagnose_base_data.py 36 --os-runs 17,24): the compare
+read 'System (base)' from snapshot_profile_data keyed by SNAPSHOT only. OS
+baseline run 17 (15-min) and run 24 (2-hr) shared a snapshot, so 24's upsert
+overwrote 17's base data. Grouped children 35/36 (parent_run_id=17) therefore
+showed 24's 2-hr base (~1468 samples) against their own 15-min test (~206).
+
+FIX (Phase 1 — read paths, no re-run needed):
+  - NEW services/base_stats.py: resolve_base_stats_by_cycle / resolve_base_stats_path.
+    Prefer the parent OS run's OWN BaselineExecutionResult (per-run, collision-free);
+    fall back to snapshot_profile_data only when there is no parent_run_id.
+  - api/default_charts.py _resolve_base_stats_paths -> delegates to the helper
+    (fixes the Default-Charts tab AND its Excel, both flow through _build_chart).
+  - api/timeseries.py /data 'base' branch -> uses resolve_base_stats_path.
+  - Removed now-unused SnapshotProfileDataORM imports from both api modules.
+  NOT done: the stored ComparisonResult VERDICTS for 35/36 were computed against
+  the 2-hr base (baseline_orchestrator/comparison.py path) — still need recompute
+  or re-run to be correct; and an overwrite guard in _do_storing (Phase 2).
+
+DEFAULT-CHARTS EXCEL (export_default_charts.py) — agent-focused:
+  - default_charts._pooled_stats now also computes p99.
+  - Stats table gains a P99 column.
+  - NEW per-(server×LP) clustered BAR chart plotting ONLY the agent series'
+    Avg/P50/P95/P99/Max on their own scale (this run vs compare run) — the agent
+    overhead (~0.4%) was invisible under the ~65% System line on the shared line
+    chart. Categories = the stats; each agent series = a clustered group.
+  - Cover sheet gains a Legend/definitions block (System base / test1=this run /
+    Agent / test2=compare run) so base/test1/test2 are self-explanatory.
+Smoke-tested the exporter with synthetic data: BarChart+LineChart build, P99
+present, no openpyxl errors. pyflakes clean on new code (pre-existing F401
+noqa registration imports in export_default_charts.py left as-is).
