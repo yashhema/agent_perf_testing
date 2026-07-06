@@ -157,18 +157,20 @@ def print_run(data, focus: str) -> None:
         host = data["srv"].get(sid, sid)
         lp = data["lpn"].get(lpid, lpid)
         total = sum(v["n"] for v in labels.values())
-        mix = "  ".join(f"{lab}={labels[lab]['n']}"
-                        for lab in sorted(labels, key=lambda x: -labels[x]["n"]))
         print(f"\n  {host} / {lp}   (total {total} requests)")
-        print(f"    op mix: {mix or '(none)'}")
-        f = labels.get(focus)
-        if f and f["n"]:
-            print(f"    >>> '{focus}' latency (ms): n={f['n']} avg={f['avg']} "
-                  f"p50={f['p50']} p90={f['p90']} p95={f['p95']} p99={f['p99']} "
-                  f"max={f['max']} errs={f['errs']}")
-        else:
-            print(f"    >>> '{focus}' op: NONE fired here"
-                  + (" — file operations are NOT happening!" if focus == "file" else ""))
+        # Per-label latency table for EVERY op — so you can see at a glance
+        # which transactions have real data (n>0, latency non-zero) and which
+        # don't. The focus op is marked with '>>'.
+        print("    {:>2} {:<14} {:>8} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7}".format(
+            "", "op / label", "count", "err", "avg", "p50", "p95", "p99", "max"))
+        for lab in sorted(labels, key=lambda x: -labels[x]["n"]):
+            s = labels[lab]
+            mark = ">>" if lab == focus else "  "
+            print("    {:>2} {:<14} {:>8} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7}".format(
+                mark, lab, s["n"], s["errs"], s["avg"], s["p50"],
+                s["p95"], s["p99"], s["max"]))
+        if focus not in labels or not labels[focus]["n"]:
+            print(f"    >> '{focus}' op: NONE fired here — no transaction data for it")
 
 
 def print_comparison(reports: Dict[int, dict], base_id: Optional[int],
