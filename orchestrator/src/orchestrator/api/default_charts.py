@@ -243,9 +243,15 @@ def _comparable_runs(session: Session, run: BaselineTestRunORM) -> List[Baseline
 def _append_compare_series(session: Session, chart: Dict[str, Any],
                            compare_run_id: int, server: ServerORM,
                            lp: LoadProfileORM, metric: str,
-                           include_cycles: bool = False) -> None:
+                           include_cycles: bool = False,
+                           include_system: bool = False) -> None:
     """Append the compare run's AGENT series (relabeled) to an existing chart.
-    Base/system series are NOT duplicated — the base is common. Mutates chart."""
+
+    The base ('System (base)') is common, so it is never duplicated. The
+    compare run's own SYSTEM (test) series is appended only when
+    ``include_system`` is True (used by the Excel export so it can show
+    comver_system); the live UI keeps its original agent-only overlay. Mutates
+    chart."""
     cmp_run = session.get(BaselineTestRunORM, compare_run_id)
     if cmp_run is None:
         return
@@ -258,11 +264,16 @@ def _append_compare_series(session: Session, chart: Dict[str, Any],
     label = _run_label(session, cmp_run)
     appended = 0
     for s in cmp_chart["series"]:
-        if not s.get("agent_id"):
-            continue  # only the agent series; base/system are shared
+        is_cmp_system = s.get("key") == "system_test"
+        if not s.get("agent_id") and not (include_system and is_cmp_system):
+            continue  # agent series always; compare system only when asked
         s2 = dict(s)
-        s2["key"] = f"cmp{compare_run_id}_{s2['key']}"
-        s2["label"] = f"{s2['label']} · [{label}]"
+        if is_cmp_system:
+            s2["key"] = "comver_system"
+            s2["label"] = f"System · [{label}]"
+        else:
+            s2["key"] = f"cmp{compare_run_id}_{s2['key']}"
+            s2["label"] = f"{s2['label']} · [{label}]"
         s2["compare"] = True
         s2["compare_run_id"] = compare_run_id
         s2["compare_run_label"] = label

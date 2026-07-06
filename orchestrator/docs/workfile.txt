@@ -2611,3 +2611,30 @@ module loads. Pre-existing F401/F841 in comparison.py/baseline_orchestrator.py
 Deploy: git pull + restart orchestrator (py3.11). Then optionally:
   python setup/recompute_comparisons.py 36 --dry-run   # then without --dry-run
   python setup/recompute_comparisons.py 35
+
+================================================================================
+2026-07-06  Default-Charts Excel — agent-of-interest redesign
+================================================================================
+Full rebuild of setup/export_default_charts.py + api/default_charts.py tweaks:
+  - AGENT UNDER TEST comes from BaselineTestRunTargetORM.tested_agent_id (the
+    test definition, dynamic/per-target), NOT main_agent_id (which is the
+    cross-test join key, randomly backfilled). Fallback: main_agent_id -> all
+    scoped agents. Charts/table focus = SYSTEM (total) + tested agent(s) only.
+  - Short legend codes: base / curver (this run) / comver (compare run) ×
+    _system|_<agent>  => base_system, curver_system, comver_system,
+    curver_<agent>, comver_<agent>. Legend moved BELOW the plot (was overlapping
+    the lines). _append_compare_series gains include_system to also overlay the
+    compare run's SYSTEM series (comver_system); UI unchanged (default off).
+  - Per-metric sheet: TRANSPOSED stats table (series in COLUMNS, stats in rows,
+    incl P99), a clustered BAR chart (Avg/P50/P95/P99/Max) + a LINE chart over
+    time — both focused, legend below.
+  - Sheet 1 "Summary": legend; (a) system + tested-agent Avg curver-vs-comver +
+    Δ% per server/LP; (b) verdict + passed/warning/failed tallies for both runs;
+    one-line coverage note. Coverage MATRIX moved to a new LAST "Coverage" sheet.
+  - Load profiles ordered low->medium->high (by target_cpu_range_min), not
+    alphabetically.
+Smoke-tested (synthetic + mock session): focus set (single & multi tested
+agent), transposed table + bar/line with legend='b', Summary a/b, Coverage
+sheet. pyflakes clean on new code (pre-existing noqa M/Base imports left).
+No manual run needed by operators — the Download/Email buttons call this
+exporter via /default-charts/export.xlsx. Deploy = git pull + restart orchestrator.
