@@ -2673,3 +2673,13 @@ harmless module-level defs.)
   multi-base) before passing; build the work list first and ABORT WITHOUT
   deleting if nothing resolves; --results-dir added; flags any PENDING result.
   Stats files are intact (only DB rows were deleted) so re-running restores.
+
+2026-07-06  setup/diagnose_transaction_latency.py (read-only, NEW)
+  Answers "are file ops happening + what is their latency" for given runs.
+  Parses each run JTL, prints op-mix by label + per-label response-time
+  percentiles (avg/p50/p90/p95/p99 ms); focus label default "file" (the only
+  server-steady op with real, agent-sensitive latency). Auto-includes each
+  run parent (base) and prints a base-vs-versions file-latency comparison.
+  Confirmed on local run 1043: work latency pinned (p50=11 p99=14 -> wall-clock
+  burn), file latency real+wide (p50=9 p95=109 p99=155 -> random-size noise).
+  Run: python setup/diagnose_transaction_latency.py 36 35 --results-dir /data/project/orchestrator/results
