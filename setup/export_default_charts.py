@@ -92,6 +92,12 @@ TABLE_STATS = BAR_STATS + [("Samples", "n")]
 # Ordering of the focused columns/series.
 _RANK = {"base_system": 0, "current_version_system": 1, "previous_version_system": 2}
 
+# Build marker — bump on each meaningful generator change. Stamped onto Sheet 1
+# and printed at run time so you can PROVE which code produced a given report.
+# If a regenerated file does not show this exact string, it was made by old code
+# (stale checkout / cached download), not this build.
+GENERATOR_BUILD = "2026-07-08.3 · gridsnap+span+version+percycle"
+
 
 def _safe_sheet_name(name: str) -> str:
     bad = set('[]:*?/\\')
@@ -530,7 +536,8 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cover.cell(1, 1, value=f"Default Charts — Run #{run.id}").font = Font(bold=True, size=16)
     cover.cell(2, 1, value=f"Run name: {run.name or '-'}")
     cover.cell(3, 1, value=f"Test type: {run.test_type.value if run.test_type else '-'}")
-    cover.cell(4, 1, value=f"Generated: {datetime.utcnow().isoformat(timespec='seconds')}Z")
+    cover.cell(4, 1, value=(f"Generated: {datetime.utcnow().isoformat(timespec='seconds')}Z"
+                            f"   ·   generator build: {GENERATOR_BUILD}"))
     # Version of the MAIN agent (the one under test) for this run and the
     # compare run — resolved by the tested agent's id, so "what you're
     # comparing" is explicit on sheet 1.
@@ -827,6 +834,7 @@ def main() -> int:
     p.add_argument("--metrics", default=None,
                    help="comma-separated metric keys (default: all)")
     args = p.parse_args()
+    print(f"# generator build: {GENERATOR_BUILD}")
 
     if args.db_url:
         url = args.db_url
