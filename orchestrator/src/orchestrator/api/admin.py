@@ -2339,6 +2339,18 @@ def create_agent(data: AgentCreate, session: Session = Depends(get_session)):
     session.add(obj)
     session.commit()
     session.refresh(obj)
+    # A new agent with ZERO analysis rules would make every comparison pass
+    # vacuously and leave the report's Policy section empty. Give it a sensible
+    # default preset up front so "select the agent" already carries limits;
+    # operators can tune or swap the preset afterwards. Best-effort — a preset
+    # failure must never block agent creation.
+    try:
+        n = apply_preset(session, obj.id, "standard")
+        logger.info("auto-applied 'standard' rule preset (%s rules) to new agent %s", n, obj.id)
+    except Exception as e:  # noqa: BLE001 — creation must not fail on rules
+        logger.warning("could not auto-apply default rule preset to new agent %s: %s", obj.id, e)
+        session.rollback()
+    session.refresh(obj)
     return obj
 
 
