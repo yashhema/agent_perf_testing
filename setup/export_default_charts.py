@@ -2,7 +2,8 @@
 """Export Default Charts for a baseline test run as an .xlsx workbook.
 
 Agent-of-interest layout (2026-07-06):
-    Sheet 1  Summary   — run identity + legend, (a) main-agent & system value
+    Sheet 1  Summary   — run identity + MAIN-AGENT VERSION (this run vs the
+                          compared run) + legend, (a) main-agent & system value
                           table (current_version vs previous_version + Δ%), (b) verdict/rule
                           outcomes for both runs, and a one-line coverage note.
     Per-metric sheets  — for each (server × load profile): a TRANSPOSED stats
@@ -57,7 +58,6 @@ from sqlalchemy.orm import Session  # noqa: E402
 from orchestrator.api.default_charts import (  # noqa: E402
     _append_compare_series,
     _build_chart,
-    _run_label,
     _scoped_agent_ids,
 )
 from orchestrator.api.timeseries import SYSTEM_METRICS  # noqa: E402
@@ -444,6 +444,49 @@ def _pf_cell(ws, row: int, col: int, e: Optional[Dict[str, Any]]) -> None:
 
 
 # ---------------------------------------------------------------------------
+def _agent_version_for_run(session, run, agent_id) -> Optional[str]:
+    """Installed/detected version of a SPECIFIC agent (the tested / main agent)
+    for a run. Keys off ``agent_id`` — NOT run.main_agent_id, which can be a
+    randomly-backfilled cross-test join key and point at the wrong agent. Tries
+    the grouped test's install-time stamp first (most reliable), then any
+    discovered versions recorded on the run's targets. Returns None if unknown.
+    """
+    if not agent_id:
+        return None
+    from orchestrator.models.orm import (
+        BaselineTestRunTargetORM,
+        TestBatchChildRunORM,
+        TestBatchServerSnapshotStatusORM,
+    )
+    key = str(agent_id)
+    # 1) install-time stamp from the grouped test (stamped in Phase A)
+    link = (session.query(TestBatchChildRunORM)
+            .filter(TestBatchChildRunORM.baseline_test_run_id == run.id).first())
+    if link is not None:
+        rows = (session.query(TestBatchServerSnapshotStatusORM)
+                .filter(TestBatchServerSnapshotStatusORM.batch_id == link.batch_id,
+                        TestBatchServerSnapshotStatusORM.agent_set_id == link.agent_set_id)
+                .all())
+        for r in rows:
+            ipv = r.installed_package_versions or {}
+            entry = ipv.get(key) if isinstance(ipv, dict) else None
+            if entry and entry.get("version"):
+                return str(entry["version"])
+    # 2) discovered versions recorded on the run's targets, e.g.
+    #    [{agent_id, name, version}, ...]
+    tgts = (session.query(BaselineTestRunTargetORM)
+            .filter(BaselineTestRunTargetORM.baseline_test_run_id == run.id).all())
+    for t in tgts:
+        for lst in (getattr(t, "initial_agent_versions", None),
+                    getattr(t, "agent_versions", None)):
+            if isinstance(lst, list):
+                for e in lst:
+                    if (isinstance(e, dict) and str(e.get("agent_id")) == key
+                            and e.get("version")):
+                        return str(e["version"])
+    return None
+
+
 def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
                          cpu_charts, main_shorts) -> None:
     # Primary tested agent for the (a) value columns (first if several).
@@ -457,11 +500,20 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cover.cell(2, 1, value=f"Run name: {run.name or '-'}")
     cover.cell(3, 1, value=f"Test type: {run.test_type.value if run.test_type else '-'}")
     cover.cell(4, 1, value=f"Generated: {datetime.utcnow().isoformat(timespec='seconds')}Z")
-    cover.cell(5, 1, value=f"Main agent: {main_agent.name if main_agent else '(none set)'}")
+    # Version of the MAIN agent (the one under test) for this run and the
+    # compare run — resolved by the tested agent's id, so "what you're
+    # comparing" is explicit on sheet 1.
+    main_agent_id = main_agent.id if main_agent else None
+    ver_cur = _agent_version_for_run(session, run, main_agent_id)
+    ver_cmp = _agent_version_for_run(session, cmp_run, main_agent_id) if cmp_run else None
+    cover.cell(5, 1, value=(
+        f"Main agent: {main_agent.name if main_agent else '(none set)'}"
+        f"  —  version: {ver_cur or '(not recorded)'}"))
     if cmp_run is not None:
         cover.cell(6, 1,
-                   value=f"Compared against: {_run_label(session, cmp_run)} "
-                         f"(run #{cmp_run.id})").font = Font(bold=True, color="C00000")
+                   value=(f"Compared against: {cmp_run.name or ('run #' + str(cmp_run.id))} "
+                          f"(run #{cmp_run.id})  —  version: {ver_cmp or '(not recorded)'}")
+                   ).font = Font(bold=True, color="C00000")
 
     # Legend
     row = 8
@@ -486,7 +538,9 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     agent_disp = main_agent.name if main_agent else "agent"
 
     # (a) Values: base + system + tested agent, current_version vs previous_version + Δ%
-    cover.cell(row, 1, value="(a) Results — current_version vs previous_version · "
+    cur_lbl = f"current_version (v{ver_cur})" if ver_cur else "current_version"
+    cmp_lbl = f"previous_version (v{ver_cmp})" if ver_cmp else "previous_version"
+    cover.cell(row, 1, value=f"(a) Results — {cur_lbl} vs {cmp_lbl} · "
                "CPU, mean of cycles").font = Font(bold=True, size=12)
     row += 1
     cover.cell(row, 1,
