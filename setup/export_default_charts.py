@@ -158,14 +158,40 @@ def _stat_of(focus: List[Tuple[str, Dict[str, Any]]], short: str, key: str):
 # ---------------------------------------------------------------------------
 # Raw time-series block (line chart references it)
 # ---------------------------------------------------------------------------
+def _snap_step(series_xy: List[Tuple[List[float], List[float]]]) -> int:
+    """Infer the sample interval (seconds) from the median of each series' OWN
+    median gap. Samples are ~evenly spaced but at fractional elapsed times;
+    inferring from the MERGED axis would under-count (interleaved series look
+    denser than they actually sample), which is exactly what produced the
+    1-second holes / broken lines when every series was bucketed to int(x)."""
+    per: List[int] = []
+    for xs, _ in series_xy:
+        s = sorted({int(round(x)) for x in (xs or [])})
+        gaps = [b - a for a, b in zip(s, s[1:]) if b > a]
+        if gaps:
+            per.append(sorted(gaps)[len(gaps) // 2])
+    if not per:
+        return 1
+    return max(1, int(sorted(per)[len(per) // 2]))
+
+
 def _write_points_block(ws, start_row: int, title: str,
                         labels: List[str],
                         series_xy: List[Tuple[List[float], List[float]]]
                         ) -> Dict[str, Any]:
     ws.cell(row=start_row, column=1, value=title).font = BOLD
+    # Snap every series onto ONE shared time grid at the inferred sample
+    # interval. Bucketing to 1-second integers made each series/cycle land on
+    # DIFFERENT seconds, so on the merged axis every line was riddled with empty
+    # cells and Excel drew it broken. Snapping aligns them so the rows line up.
+    step = _snap_step(series_xy)
+
+    def _bucket(x: float) -> int:
+        return int(round(x / step)) * step
+
     all_x: set = set()
     for xs, _ in series_xy:
-        all_x.update(int(x) for x in xs or [])
+        all_x.update(_bucket(x) for x in xs or [])
     times = sorted(all_x)
 
     header_row = start_row + 2
@@ -179,10 +205,11 @@ def _write_points_block(ws, start_row: int, title: str,
 
     maps: List[Dict[int, float]] = []
     for xs, ys in series_xy:
-        m: Dict[int, float] = {}
+        acc: Dict[int, List[float]] = {}
         for x, y in zip(xs or [], ys or []):
-            m[int(x)] = y
-        maps.append(m)
+            acc.setdefault(_bucket(x), []).append(y)
+        # average when >1 sample snaps to the same grid point
+        maps.append({b: round(sum(v) / len(v), 3) for b, v in acc.items()})
 
     data_first = header_row + 1
     for r_off, t in enumerate(times):
@@ -238,6 +265,10 @@ def _make_line_chart(raw_ws, coords: Dict[str, Any], title: str,
     chart.title = title
     chart.height = 10
     chart.width = 22
+    # Connect the line across any empty cells (e.g. series of different lengths
+    # at the tail) instead of breaking it — belt-and-suspenders with the grid
+    # snapping in _write_points_block.
+    chart.display_blanks = "span"
     chart.y_axis.title = (f"{metric_label} ({metric_unit})"
                           if metric_unit else metric_label)
     chart.x_axis.title = "Elapsed (seconds)"
