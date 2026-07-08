@@ -23,7 +23,6 @@ Prereq: pip install openpyxl  (mailx for emailing on RHEL).
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -75,6 +74,28 @@ def verdict_fill(verdict):
     return None
 
 
+def passfail(passed):
+    """Map a rule finding's boolean `passed` flag to (text, fill).
+
+    Rule evaluations are serialized with a boolean `passed` (see
+    comparison.py); there is no per-rule "verdict"/"observed" key. Returns
+    empty text / no fill when the flag is missing so partial data still
+    renders."""
+    if passed is True:
+        return "passed", PASS_FILL
+    if passed is False:
+        return "failed", FAIL_FILL
+    return "", None
+
+
+def iter_findings(comparisons):
+    """Yield (comparison, evaluation dict) for every rule of every comparison."""
+    for c in comparisons:
+        rd = c.result_data or {}
+        for e in (rd.get("rule_evaluations") or []):
+            yield c, e
+
+
 def write_header(ws, headers: list[str], row: int = 1):
     for c, h in enumerate(headers, start=1):
         cell = ws.cell(row=row, column=c, value=h)
@@ -108,7 +129,7 @@ def _delta_pct(primary, compare):
         return None
 
 
-def build_summary(ws, run, targets, verdict_counts, compare_label=None):
+def build_summary(ws, run, targets, verdict_counts, comparisons, compare_label=None):
     ws.title = "Summary"
     rows = [
         ("Run id", run.id),
@@ -143,6 +164,34 @@ def build_summary(ws, run, targets, verdict_counts, compare_label=None):
             if f:
                 c.fill = f
                 c.font = Font(bold=True)
+
+    # Policy Findings — every rule from every comparison, with pass/fail
+    # visible here on the first sheet. Full per-rule detail (category, unit,
+    # description) also lives on the Rule Evaluations sheet.
+    r = len(rows) + 2
+    ws.cell(row=r, column=1, value="Policy Findings").font = Font(bold=True, size=12)
+    r += 1
+    fnd_headers = ["target", "load_profile", "cycle", "rule",
+                   "severity", "threshold", "observed", "pass/fail"]
+    for col, h in enumerate(fnd_headers, start=1):
+        cell = ws.cell(row=r, column=col, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    r += 1
+    for c, e in iter_findings(comparisons):
+        ws.cell(row=r, column=1, value=c.target.hostname if c.target else None)
+        ws.cell(row=r, column=2, value=c.load_profile.name if c.load_profile else None)
+        ws.cell(row=r, column=3, value=c.cycle)
+        ws.cell(row=r, column=4, value=e.get("rule_name") or e.get("template_key"))
+        ws.cell(row=r, column=5, value=e.get("severity"))
+        ws.cell(row=r, column=6, value=e.get("threshold"))
+        ws.cell(row=r, column=7, value=e.get("actual_value"))
+        text, fill = passfail(e.get("passed"))
+        pf = ws.cell(row=r, column=8, value=text)
+        if fill:
+            pf.fill = fill
+        r += 1
     autosize(ws)
 
 
@@ -184,33 +233,27 @@ def build_comparisons(ws, comparisons):
 
 def build_rule_evaluations(ws, comparisons):
     ws.title = "Rule Evaluations"
-    headers = ["target", "load_profile", "cycle", "rule",
-               "severity", "threshold", "observed", "verdict",
-               "p_value", "effect_size"]
+    headers = ["target", "load_profile", "cycle", "rule", "category",
+               "severity", "threshold", "observed", "unit", "pass/fail",
+               "description"]
     write_header(ws, headers)
     row_idx = 2
-    for c in comparisons:
-        rd = c.result_data or {}
-        evals = rd.get("rule_evaluations") or []
-        for e in evals:
-            ws.cell(row=row_idx, column=1, value=c.target.hostname if c.target else None)
-            ws.cell(row=row_idx, column=2, value=c.load_profile.name if c.load_profile else None)
-            ws.cell(row=row_idx, column=3, value=c.cycle)
-            ws.cell(row=row_idx, column=4, value=e.get("rule"))
-            ws.cell(row=row_idx, column=5, value=e.get("severity"))
-            ws.cell(row=row_idx, column=6, value=e.get("threshold"))
-            ws.cell(row=row_idx, column=7, value=e.get("observed"))
-            v_cell = ws.cell(row=row_idx, column=8, value=e.get("verdict"))
-            v = e.get("verdict")
-            if v == "passed":
-                v_cell.fill = PASS_FILL
-            elif v == "warning":
-                v_cell.fill = WARN_FILL
-            elif v == "failed":
-                v_cell.fill = FAIL_FILL
-            ws.cell(row=row_idx, column=9, value=e.get("p_value"))
-            ws.cell(row=row_idx, column=10, value=e.get("effect_size") or e.get("cliff_delta"))
-            row_idx += 1
+    for c, e in iter_findings(comparisons):
+        ws.cell(row=row_idx, column=1, value=c.target.hostname if c.target else None)
+        ws.cell(row=row_idx, column=2, value=c.load_profile.name if c.load_profile else None)
+        ws.cell(row=row_idx, column=3, value=c.cycle)
+        ws.cell(row=row_idx, column=4, value=e.get("rule_name") or e.get("template_key"))
+        ws.cell(row=row_idx, column=5, value=e.get("category"))
+        ws.cell(row=row_idx, column=6, value=e.get("severity"))
+        ws.cell(row=row_idx, column=7, value=e.get("threshold"))
+        ws.cell(row=row_idx, column=8, value=e.get("actual_value"))
+        ws.cell(row=row_idx, column=9, value=e.get("unit"))
+        text, fill = passfail(e.get("passed"))
+        v_cell = ws.cell(row=row_idx, column=10, value=text)
+        if fill:
+            v_cell.fill = fill
+        ws.cell(row=row_idx, column=11, value=e.get("description"))
+        row_idx += 1
     autosize(ws)
 
 
@@ -338,7 +381,7 @@ def export(session: Session, run_id: int, out_path: Path,
         verdict_counts[v] = verdict_counts.get(v, 0) + 1
 
     wb = Workbook()
-    build_summary(wb.active, run, targets, verdict_counts, compare_label)
+    build_summary(wb.active, run, targets, verdict_counts, comparisons, compare_label)
     build_comparisons(wb.create_sheet(), comparisons)
     build_rule_evaluations(wb.create_sheet(), comparisons)
     build_execution_stats(wb.create_sheet(), exec_results,

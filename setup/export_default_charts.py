@@ -3,7 +3,7 @@
 
 Agent-of-interest layout (2026-07-06):
     Sheet 1  Summary   — run identity + legend, (a) main-agent & system value
-                          table (curver vs comver + Δ%), (b) verdict/rule
+                          table (current_version vs previous_version + Δ%), (b) verdict/rule
                           outcomes for both runs, and a one-line coverage note.
     Per-metric sheets  — for each (server × load profile): a TRANSPOSED stats
                           table (series across columns), a clustered BAR chart
@@ -14,9 +14,10 @@ Agent-of-interest layout (2026-07-06):
     Coverage (last)    — sample-count-per-(server×LP) completeness matrix.
 
 Short series names (legend):
-    base   = clean-OS baseline (parent run) · curver = this run (current version)
-    comver = the compare run (compared version).
-    -> base_system, curver_system, comver_system, curver_<agent>, comver_<agent>.
+    base   = clean-OS baseline (parent run) · current_version = this run
+    previous_version = the compare run.
+    -> base_system, current_version_system, previous_version_system,
+       current_version_<agent>, previous_version_<agent>.
 
 Run from the repo root (agent_perf_testing/):
 
@@ -89,7 +90,7 @@ BAR_STATS = [("Avg", "avg"), ("P50", "p50"), ("P75", "p75"),
 TABLE_STATS = BAR_STATS + [("Samples", "n")]
 
 # Ordering of the focused columns/series.
-_RANK = {"base_system": 0, "curver_system": 1, "comver_system": 2}
+_RANK = {"base_system": 0, "current_version_system": 1, "previous_version_system": 2}
 
 
 def _safe_sheet_name(name: str) -> str:
@@ -113,22 +114,23 @@ def _series_tag(s: Dict[str, Any], main_shorts) -> Tuple[str, str, bool]:
     if key == "system_base":
         return ("base_system", "system", True)
     if key == "system_test":
-        return ("curver_system", "system", True)
+        return ("current_version_system", "system", True)
     if key == "comver_system":
-        return ("comver_system", "system", True)
+        return ("previous_version_system", "system", True)
     nm = _short(s.get("agent_name"))
     is_main = (not main_shorts) or (nm in main_shorts)
     if s.get("compare") and s.get("agent_id"):
-        return (f"comver_{nm}", "agent", is_main)
+        return (f"previous_version_{nm}", "agent", is_main)
     if s.get("agent_id"):
-        return (f"curver_{nm}", "agent", is_main)
+        return (f"current_version_{nm}", "agent", is_main)
     return (s.get("label", "?"), "other", False)
 
 
 def _focus_ordered(series: List[Dict[str, Any]],
                    main_shorts) -> List[Tuple[str, Dict[str, Any]]]:
     """Focused series (system runs + TESTED agent(s)) as [(short_label, series)],
-    ordered base_system, curver_system, comver_system, curver_<agent>, comver_<agent>."""
+    ordered base_system, current_version_system, previous_version_system,
+    current_version_<agent>, previous_version_<agent>."""
     tagged = [(short, s) for s in series
               for (short, _comp, is_focus) in [_series_tag(s, main_shorts)]
               if is_focus]
@@ -137,9 +139,9 @@ def _focus_ordered(series: List[Dict[str, Any]],
         short = item[0]
         if short in _RANK:
             return (_RANK[short], short)
-        if short.startswith("curver_"):
+        if short.startswith("current_version_"):
             return (3, short)
-        if short.startswith("comver_"):
+        if short.startswith("previous_version_"):
             return (4, short)
         return (5, short)
 
@@ -204,10 +206,26 @@ def _write_points_block(ws, start_row: int, title: str,
 
 def _write_raw_block(ws, start_row: int, chart_data: Dict[str, Any],
                      main_shorts) -> Dict[str, Any]:
-    """Write the focused mean-of-cycles block; returns {'mean', 'next_row'}."""
+    """Write the focused per-cycle raw block; returns {'mean', 'next_row'}.
+
+    Each series carries a ``cycles`` list (from _build_chart(include_cycles=
+    True)). We emit ONE column per cycle so each cycle is plotted as its own
+    line — a spike in a single cycle stays visible and the line chart matches
+    the pooled stats table's Max. Series with no per-cycle data fall back to
+    the mean-of-cycles line so nothing disappears.
+    """
     focus = _focus_ordered(chart_data["series"], main_shorts)
-    labels = [short for short, _ in focus]
-    series_xy = [(s.get("x") or [], s.get("y") or []) for _, s in focus]
+    labels: List[str] = []
+    series_xy: List[Tuple[List[float], List[float]]] = []
+    for short, s in focus:
+        cycles = s.get("cycles") or []
+        if cycles:
+            for cyc in cycles:
+                labels.append(f"{short} · c{cyc.get('cycle')}")
+                series_xy.append((cyc.get("x") or [], cyc.get("y") or []))
+        else:
+            labels.append(short)
+            series_xy.append((s.get("x") or [], s.get("y") or []))
     title = (f"{chart_data['server_name']} · {chart_data['load_profile_name']} · "
              f"{chart_data['metric_label']}")
     coords = _write_points_block(ws, start_row, title, labels, series_xy)
@@ -451,10 +469,10 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     row += 1
     legend = [
         ("base", "clean-OS baseline (parent OS run), no agent → base_system only"),
-        ("curver", f"current version — THIS run #{run.id}"),
-        ("comver", f"compared version — {('run #' + str(cmp_run.id)) if cmp_run else '(no compare run)'}"),
+        ("current_version", f"current version — THIS run #{run.id}"),
+        ("previous_version", f"previous version — {('run #' + str(cmp_run.id)) if cmp_run else '(no compare run)'}"),
         ("<run>_system", "total system CPU/metric for that run"),
-        ("<run>_<agent>", "the tested agent's overhead, e.g. curver_"
+        ("<run>_<agent>", "the tested agent's overhead, e.g. current_version_"
                           + (primary_short or "agent")),
     ]
     for name, desc in legend:
@@ -467,12 +485,12 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cid = cmp_run.id if cmp_run else "-"
     agent_disp = main_agent.name if main_agent else "agent"
 
-    # (a) Values: base + system + tested agent, curver vs comver + Δ%
-    cover.cell(row, 1, value="(a) Results — current (curver) vs compared (comver) · "
+    # (a) Values: base + system + tested agent, current_version vs previous_version + Δ%
+    cover.cell(row, 1, value="(a) Results — current_version vs previous_version · "
                "CPU, mean of cycles").font = Font(bold=True, size=12)
     row += 1
     cover.cell(row, 1,
-               value=("Δ% = (curver − comver) / comver × 100.  Both runs share the "
+               value=("Δ% = (current_version − previous_version) / previous_version × 100.  Both runs share the "
                       "SAME clean-OS base (base_system, common parent OS run), so the "
                       "load context is identical and the comparison is like-for-like "
                       "— no load normalisation needed.")
@@ -481,20 +499,20 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     cover.cell(row, 1).alignment = Alignment(wrap_text=True, vertical="top")
     row += 1
     heads = ["Server / LP", "base_system",
-             f"system curver #{run.id}", f"system comver #{cid}", "Δ% sys",
-             f"{agent_disp} curver #{run.id}", f"{agent_disp} comver #{cid}", "Δ% agent"]
+             f"system current_version #{run.id}", f"system previous_version #{cid}", "Δ% sys",
+             f"{agent_disp} current_version #{run.id}", f"{agent_disp} previous_version #{cid}", "Δ% agent"]
     for j, h in enumerate(heads, start=1):
         c = cover.cell(row, j, value=h)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
     row += 1
-    magent = f"curver_{primary_short}" if primary_short else None
-    cagent = f"comver_{primary_short}" if primary_short else None
+    magent = f"current_version_{primary_short}" if primary_short else None
+    cagent = f"previous_version_{primary_short}" if primary_short else None
     for ch in cpu_charts:
         focus = _focus_ordered(ch["series"], main_shorts)
         base_v = _stat_of(focus, "base_system", "avg")
-        sys_cur = _stat_of(focus, "curver_system", "avg")
-        sys_cmp = _stat_of(focus, "comver_system", "avg")
+        sys_cur = _stat_of(focus, "current_version_system", "avg")
+        sys_cmp = _stat_of(focus, "previous_version_system", "avg")
         ag_cur = _stat_of(focus, magent, "avg") if magent else None
         ag_cmp = _stat_of(focus, cagent, "avg") if cagent else None
         cover.cell(row, 1, value=f"{ch['server_name']} / {ch['load_profile_name']}")
@@ -509,8 +527,8 @@ def _build_summary_sheet(cover, session, run, cmp_run, main_agent,
     row += 1
 
     # (b) Policy detail — every analysis rule, side by side per run
-    cover.cell(row, 1, value=f"(b) Policy results — every rule, curver #{run.id} vs "
-               f"comver #{cid} (vs_baseline)").font = Font(bold=True, size=12)
+    cover.cell(row, 1, value=f"(b) Policy results — every rule, current_version #{run.id} vs "
+               f"previous_version #{cid} (vs_baseline)").font = Font(bold=True, size=12)
     row += 1
     srv_name = {s.id: s.hostname for s in session.query(ServerORM).all()}
     lp_name = {lp.id: lp.name for lp in session.query(LoadProfileORM).all()}
@@ -718,7 +736,7 @@ def main() -> int:
     p.add_argument("--db-url", default=None)
     p.add_argument("--output", type=Path, default=None)
     p.add_argument("--compare-run", type=int, default=None,
-                   help="2nd run id to overlay (comver)")
+                   help="2nd run id to overlay (previous_version)")
     p.add_argument("--email-to", default=None,
                    help="recipient for mailx (omit to skip emailing)")
     p.add_argument("--metrics", default=None,
