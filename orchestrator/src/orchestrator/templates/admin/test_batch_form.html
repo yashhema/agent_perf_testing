@@ -88,7 +88,7 @@
     join key for version-to-version comparison.</small>
   </div>
   <div class="card-body">
-    <select class="form-select" id="inp-main-agent" style="max-width:420px">
+    <select class="form-select" id="inp-main-agent" style="max-width:420px" onchange="renderPrimaryAgentVersions()">
       <option value="">— pick agent set(s) first —</option>
     </select>
     <small class="text-muted">Options are the agents in the selected sets.</small>
@@ -101,6 +101,17 @@
   <div class="card-body" id="installer-summary-body">
     <div class="text-muted small">Pick servers and agent sets above to see installer coverage.</div>
   </div>
+</div>
+
+<!-- Primary Agent installer version editor -->
+<div class="card shadow-sm mb-3" id="primary-version-card" style="display:none;">
+  <div class="card-header py-2">
+    <strong>Primary Agent — Installer Version</strong>
+    <small class="text-muted ms-2">Add a new download version, or pick an existing one, for the
+    <em>primary agent's</em> installer. The chosen version becomes active and is what this test installs.
+    Other installer settings (steps, extraction, etc.) are admin-managed.</small>
+  </div>
+  <div class="card-body" id="primary-version-body"></div>
 </div>
 
 <!-- Actions -->
@@ -312,6 +323,9 @@ function updateInstallerSummary() {
     if (g) for (const a of (g.agents || [])) setAgentIds.add(a.agent_id || a.id);
   }
   refreshMainAgentOptions(setAgentIds);
+  // Server/agent-set changes can change which installer matches the primary
+  // agent (OS-dependent), so refresh the version editor too.
+  renderPrimaryAgentVersions();
 
   const body = document.getElementById('installer-summary-body');
   if (serverIds.length === 0 || setIds.length === 0) {
@@ -411,6 +425,207 @@ async function submitBatch() {
   } catch (e) {
     btn.disabled = false;
     showToast(e.message, 'danger');
+  }
+}
+
+// =========================================================================
+// Primary Agent installer version editor
+// -------------------------------------------------------------------------
+// Scoped to the PRIMARY agent's matching installer(s). Lets the operator add
+// a new download version (or pick an existing one) and save it — persisting
+// to the installer via the same PUT the admin form uses (partial update:
+// only the version/package fields; steps/live-action/etc. are untouched).
+//
+// VERSION_FIELDS.editable drives which fields the operator can change. For now
+// only `version` + `agent_package_url` are editable; flip `editable: true` on
+// any other field to expose it (renderer + save honor the flag automatically).
+// =========================================================================
+const VERSION_FIELDS = [
+  { key: 'version',                          label: 'Version label',      editable: true,  required: true },
+  { key: 'agent_package_url',                label: 'Package URL',        editable: true,  required: true },
+  { key: 'agent_package_download_command',   label: 'Download Command',   editable: false },
+  { key: 'agent_package_extraction_path',    label: 'Extraction Path',    editable: false },
+  { key: 'agent_package_extraction_command', label: 'Extraction Command', editable: false },
+];
+
+// installerId -> { versions: [entry...], activeIndex }. entry mirrors a
+// package_version_history row. Preserved across re-renders so unsaved edits
+// survive server/agent-set toggles; cleared after a successful save.
+let _pvState = {};
+
+function pvSafeRegexTest(pattern, s) {
+  try { return new RegExp(pattern).test(s); } catch { return false; }
+}
+
+function pvSeedEntry(inst) {
+  return {
+    version: inst.package_version || '',
+    agent_package_url: inst.agent_package_url || '',
+    agent_package_download_command: inst.agent_package_download_command || '',
+    agent_package_extraction_path: inst.agent_package_extraction_path || '',
+    agent_package_extraction_command: inst.agent_package_extraction_command || '',
+    date_of_move: null,
+  };
+}
+
+function pvInitState(inst) {
+  const hist = Array.isArray(inst.package_version_history) ? inst.package_version_history : [];
+  if (hist.length) {
+    const versions = hist.map(e => Object.assign({}, e));
+    const idx = versions.findIndex(e => e.version === inst.package_version);
+    _pvState[inst.id] = { versions, activeIndex: idx >= 0 ? idx : 0 };
+  } else {
+    _pvState[inst.id] = { versions: [pvSeedEntry(inst)], activeIndex: 0 };
+  }
+}
+
+// Distinct installers for the primary agent that match any selected server OS.
+function pvMatchedInstallers() {
+  const raw = document.getElementById('inp-main-agent').value;
+  const serverIds = getSelectedServerIds();
+  if (!raw || serverIds.length === 0) return [];
+  const primaryId = parseInt(raw, 10);
+  const ids = new Set();
+  for (const sid of serverIds) {
+    const srv = _servers.find(s => s.id === sid);
+    const osStr = serverOsString(srv);
+    const inst = _installers.find(i => i.agent_id === primaryId && pvSafeRegexTest(i.os_match_regex, osStr));
+    if (inst) ids.add(inst.id);
+  }
+  return Array.from(ids).map(id => _installers.find(i => i.id === id)).filter(Boolean);
+}
+
+function renderPrimaryAgentVersions() {
+  const card = document.getElementById('primary-version-card');
+  const body = document.getElementById('primary-version-body');
+  const raw = document.getElementById('inp-main-agent').value;
+  const serverIds = getSelectedServerIds();
+  if (!raw || serverIds.length === 0) { card.style.display = 'none'; body.innerHTML = ''; return; }
+
+  card.style.display = '';
+  const matched = pvMatchedInstallers();
+  if (matched.length === 0) {
+    body.innerHTML = '<div class="text-warning small"><i class="bi bi-exclamation-triangle me-1"></i>'
+      + 'No installer for the primary agent matches the selected servers\' OS. '
+      + 'An admin must create one on the Agent Installers page.</div>';
+    return;
+  }
+  matched.forEach(inst => { if (!_pvState[inst.id]) pvInitState(inst); });
+  body.innerHTML = matched.map(inst => pvInstallerHtml(inst)).join('');
+  matched.forEach(inst => pvRenderFields(inst.id));
+}
+
+function pvVersionOptions(id) {
+  const st = _pvState[id];
+  return st.versions.map((e, i) => {
+    const lbl = (e.version || '(unnamed)') + (e.date_of_move ? ' — ' + String(e.date_of_move).slice(0, 10) : ' — new');
+    return `<option value="${i}" ${i === st.activeIndex ? 'selected' : ''}>${escHtml(lbl)}</option>`;
+  }).join('');
+}
+
+function pvInstallerHtml(inst) {
+  return `
+    <div class="border rounded p-3 mb-3" id="pv-${inst.id}">
+      <div class="mb-2"><strong>Installer #${inst.id}</strong>
+        <code class="ms-1">${escHtml(inst.os_match_regex)}</code></div>
+      <div class="row g-2 align-items-end mb-3">
+        <div class="col-md-6">
+          <label class="form-label small mb-1">Version <span class="text-muted">(pick existing)</span></label>
+          <select class="form-select form-select-sm" id="pv-sel-${inst.id}" onchange="pvOnSelect(${inst.id})">${pvVersionOptions(inst.id)}</select>
+        </div>
+        <div class="col-md-3">
+          <button type="button" class="btn btn-outline-primary btn-sm w-100" onclick="pvAddVersion(${inst.id})">
+            <i class="bi bi-plus-lg"></i> Add new version</button>
+        </div>
+        <div class="col-md-3">
+          <button type="button" class="btn btn-primary btn-sm w-100" onclick="pvSave(${inst.id})">
+            <i class="bi bi-save me-1"></i>Save version</button>
+        </div>
+      </div>
+      <div class="row g-3" id="pv-fields-${inst.id}"></div>
+    </div>`;
+}
+
+function pvRenderFields(id) {
+  const st = _pvState[id];
+  const e = st.versions[st.activeIndex] || {};
+  const rows = VERSION_FIELDS.map(f => {
+    const val = e[f.key] || '';
+    const isCmd = f.key.indexOf('command') !== -1;
+    const ro = f.editable ? '' : 'readonly';
+    const bg = f.editable ? '' : 'bg-light';
+    const onchg = f.editable ? `onchange="pvOnField(${id},'${f.key}',this.value)"` : '';
+    const tag = f.editable ? ' <span class="text-danger">*</span>' : ' <span class="text-muted">(admin-managed)</span>';
+    const control = isCmd
+      ? `<textarea class="form-control form-control-sm font-monospace ${bg}" rows="2" ${ro} ${onchg}>${escHtml(val)}</textarea>`
+      : `<input type="text" class="form-control form-control-sm ${bg}" value="${escHtml(val)}" ${ro} ${onchg}>`;
+    return `<div class="col-md-${isCmd ? 12 : 6}">
+      <label class="form-label small mb-1">${escHtml(f.label)}${tag}</label>
+      ${control}
+    </div>`;
+  }).join('');
+  const dom = e.date_of_move ? String(e.date_of_move) : '(stamped automatically on save)';
+  document.getElementById('pv-fields-' + id).innerHTML = rows +
+    `<div class="col-12"><small class="text-muted">date_of_move: ${escHtml(dom)}</small></div>`;
+}
+
+function pvRefreshSelect(id) {
+  const sel = document.getElementById('pv-sel-' + id);
+  if (!sel) return;
+  sel.innerHTML = pvVersionOptions(id);
+  sel.value = String(_pvState[id].activeIndex);
+}
+
+function pvOnSelect(id) {
+  const st = _pvState[id];
+  st.activeIndex = parseInt(document.getElementById('pv-sel-' + id).value, 10) || 0;
+  pvRenderFields(id);
+}
+
+function pvAddVersion(id) {
+  const st = _pvState[id];
+  const cur = st.versions[st.activeIndex] || {};
+  // Clone the current version's fields; only label + URL are meant to change.
+  const clone = Object.assign({}, cur, { version: '', date_of_move: null });
+  st.versions.push(clone);
+  st.activeIndex = st.versions.length - 1;
+  pvRefreshSelect(id);
+  pvRenderFields(id);
+  const first = document.querySelector('#pv-fields-' + id + ' input');
+  if (first) first.focus();
+}
+
+function pvOnField(id, key, val) {
+  const st = _pvState[id];
+  const e = st.versions[st.activeIndex];
+  if (!e) return;
+  e[key] = val;
+  if (key === 'version') pvRefreshSelect(id);
+}
+
+async function pvSave(id) {
+  const st = _pvState[id];
+  for (let i = 0; i < st.versions.length; i++) {
+    const e = st.versions[i];
+    if (!e.version || !e.version.trim()) { showToast(`Version #${i + 1}: a version label is required`, 'warning'); return; }
+    if (!e.agent_package_url || !e.agent_package_url.trim()) { showToast(`Version "${e.version}": Package URL is required`, 'warning'); return; }
+  }
+  const labels = st.versions.map(e => e.version.trim());
+  if (new Set(labels).size !== labels.length) { showToast('Version labels must be unique', 'warning'); return; }
+
+  const active = st.versions[st.activeIndex] || {};
+  // Partial update: only the version fields. exclude_unset on the server leaves
+  // OS regex, install/uninstall steps, live-action, etc. untouched.
+  const body = { package_version_history: st.versions, package_version: active.version };
+  try {
+    const updated = await API.put('/api/admin/agent-installers/' + id, body);
+    showToast('Installer #' + id + ' version saved — active: ' + (updated.package_version || active.version));
+    const ix = _installers.findIndex(i => i.id === id);
+    if (ix >= 0) _installers[ix] = updated;
+    delete _pvState[id];        // re-seed from the freshly-saved record
+    renderPrimaryAgentVersions();
+  } catch (e) {
+    showToast('Save failed: ' + e.message, 'danger');
   }
 }
 </script>

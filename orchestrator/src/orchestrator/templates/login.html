@@ -60,7 +60,19 @@
         }
         const data = await resp.json();
         localStorage.setItem('auth_token', data.access_token);
-        window.location.href = '/admin/dashboard';
+        // Land admins on the admin dashboard; non-admin "user" role goes
+        // straight to the Tests list (their create/view-test home).
+        let dest = '/admin/dashboard';
+        try {
+          const meResp = await fetch('/api/auth/me', {
+            headers: { 'Authorization': 'Bearer ' + data.access_token },
+          });
+          if (meResp.ok) {
+            const me = await meResp.json();
+            if (me.role !== 'admin') dest = '/os-level-tests';
+          }
+        } catch (_) { /* fall back to admin dashboard on any lookup error */ }
+        window.location.href = dest;
       } catch (err) {
         errDiv.textContent = err.message;
         errDiv.classList.remove('d-none');
