@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Interactive load-generator / target health diagnostic.
+
+Read-only. Logs into a chosen server over SSH/WinRM and checks everything the
+orchestrator needs for a test to run. Built specifically to explain failures
+like:
+
+    "JMeter process <pid> is not running 5s after start.
+     It may have crashed during initialization."
+
+That error (orchestrator/infra/jmeter_controller.py) means JMeter launched and
+got a PID, but the JVM died within 5 seconds. The usual causes are all on the
+load generator: Java missing / broken, a bad JMX, JMX-referenced CSV/ops files
+not deployed, disk full, no write permission on the runs dir, or a stale
+process. This script probes every one of those and tails the newest JMeter log
+so you can see the real stack trace.
+
+Flow (matches the request):
+  1. Pick a role:  target  or  load generator
+  2. Pick which server (by number, or --host 0019, or --server <id>)
+  3. Run all role-specific checks and print an OK / WARN / FAIL report.
+
+Config + credentials come from REPO/orchestrator/config (same convention as
+troubleshoot_credentials.py / cleanup_targets.py).
+
+Run from the repo root (agent_perf_testing/):
+
+    python setup/diagnose_loadgen_target.py                 # fully interactive
+    python setup/diagnose_loadgen_target.py --role loadgen --host 0019
+    python setup/diagnose_loadgen_target.py --role loadgen --server 3
+    python setup/diagnose_loadgen_target.py --role target  --host web01
+"""
+from __future__ import annotations
+
+import argparse
+import socket
+import sys
+import traceback
+from pathlib import Path
+from typing import List, Optional
+
+REPO = Path(__file__).resolve().parents[1]
+SRC = REPO / "orchestrator" / "src"
+sys.path.insert(0, str(SRC))
+
+from sqlalchemy import create_engine                        # noqa: E402
+from sqlalchemy.orm import Session                          # noqa: E402
+
+from orchestrator.config.credentials import CredentialsStore  # noqa: E402
+from orchestrator.config.settings import load_config          # noqa: E402
+from orchestrator.infra.remote_executor import create_executor  # noqa: E402
+from orchestrator.models.enums import ServerRole              # noqa: E402
+from orchestrator.models.orm import ServerORM                 # noqa: E402
+
+WINRM_PORT = 5985
+SSH_PORT = 22
+TCP_TIMEOUT_SEC = 5
+
+# Candidate JMeter install roots on the loadgen, most-likely first.
+# /data/jmeter is where jmeter_kill.py is deployed (see jmeter_controller.py).
+LINUX_JMETER_ROOTS = ["/data/jmeter", "/opt/jmeter"]
+WIN_JMETER_ROOTS = [r"C:\jmeter", r"C:\data\jmeter", r"D:\jmeter"]
+
+
+# ---------------------------------------------------------------------------
+# Pretty printing
+# ---------------------------------------------------------------------------
+def _section(title: str) -> None:
+    bar = "=" * 78
+    print(f"\n{bar}\n{title}\n{bar}")
+
+
+def _check(label: str, status: str, detail: str = "") -> None:
+    tag = {
+        "ok": "[ OK ]",
+        "fail": "[FAIL]",
+        "warn": "[WARN]",
+        "info": "[INFO]",
+    }.get(status, "[ ?? ]")
+    print(f"  {tag}  {label}")
+    if detail:
+        for line in str(detail).rstrip().splitlines():
+            print(f"          {line}")
+
+
+# ---------------------------------------------------------------------------
+# Remote command helper
+# ---------------------------------------------------------------------------
+def run(executor, command: str, timeout: int = 30):
+    """Execute a remote command, tolerating exceptions. Returns CommandResult
+    or None on transport error."""
+    try:
+        return executor.execute(command, timeout_sec=timeout)
+    except Exception as e:  # noqa: BLE001
+        _check(f"command errored: {command[:60]}", "warn", str(e))
+        return None
+
+
+def _out(res) -> str:
+    if res is None:
+        return ""
+    return (res.stdout or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# Connectivity (shared by both roles)
+# ---------------------------------------------------------------------------
+def check_connectivity(executor, host: str, os_family: str) -> bool:
+    port = WINRM_PORT if os_family == "windows" else SSH_PORT
+    print("\n  -- Connectivity --")
+    try:
+        with socket.create_connection((host, port), timeout=TCP_TIMEOUT_SEC):
+            _check(f"TCP {host}:{port} reachable", "ok")
+    except (socket.timeout, OSError) as e:
+        _check(f"TCP {host}:{port} unreachable", "fail", str(e))
+        _check("Cannot continue -- fix network / power / firewall first.", "warn")
+        return False
+
+    res = run(executor, "hostname")
+    if res is not None and res.success and _out(res):
+        _check("authenticated shell (hostname)", "ok", f"remote hostname: {_out(res)}")
+        return True
+    _check("authenticated shell (hostname)", "fail",
+           f"exit={getattr(res, 'exit_code', '?')} "
+           f"stderr={getattr(res, 'stderr', '')!r}")
+    _check("Credentials or WinRM/SSH service problem. "
+           "Run troubleshoot_credentials.py for detail.", "warn")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Load-generator checks
+# ---------------------------------------------------------------------------
+def check_loadgen_linux(executor) -> None:
+    print("\n  -- Java --")
+    res = run(executor, "java -version 2>&1")
+    if res is not None and res.success and "version" in _out(res).lower():
+        _check("java present", "ok", _out(res))
+    else:
+        _check("java NOT usable", "fail",
+               "JMeter cannot start without Java. Install a JRE/JDK or fix "
+               f"PATH/JAVA_HOME. Output:\n{_out(res)}")
+    jh = _out(run(executor, "echo JAVA_HOME=$JAVA_HOME"))
+    _check(jh or "JAVA_HOME=(unset)", "info")
+
+    print("\n  -- JMeter binary --")
+    jmeter_bin = None
+    # explicit candidate paths first
+    for root in LINUX_JMETER_ROOTS:
+        cand = f"{root}/bin/jmeter"
+        r = run(executor, f"test -x {cand} && echo FOUND || echo NO")
+        if "FOUND" in _out(r):
+            jmeter_bin = cand
+            _check(f"found executable: {cand}", "ok")
+            break
+    if not jmeter_bin:
+        r = run(executor, "command -v jmeter || true")
+        if _out(r):
+            jmeter_bin = _out(r).splitlines()[0]
+            _check(f"found on PATH: {jmeter_bin}", "ok")
+    if not jmeter_bin:
+        _check("jmeter binary NOT found", "fail",
+               f"Looked in {LINUX_JMETER_ROOTS} and PATH. Deployment/package "
+               "group may not have installed JMeter on this loadgen.")
+    else:
+        r = run(executor, f"{jmeter_bin} --version 2>&1 | head -5", timeout=45)
+        txt = _out(r)
+        if r is not None and ("Apache JMeter" in txt or "Copyright" in txt):
+            _check("jmeter --version runs", "ok", txt)
+        else:
+            _check("jmeter --version FAILED to run", "fail",
+                   "The binary exists but won't execute (Java/perm/corrupt "
+                   f"install). This is a top cause of the 5s crash.\n{txt}")
+
+    print("\n  -- python3 + kill script (used to stop JMeter) --")
+    r = run(executor, "python3 --version 2>&1")
+    _check("python3", "ok" if (r and r.success) else "warn", _out(r))
+    r = run(executor, "test -f /data/jmeter/bin/jmeter_kill.py && echo YES || echo NO")
+    _check("/data/jmeter/bin/jmeter_kill.py deployed",
+           "ok" if "YES" in _out(r) else "warn",
+           "" if "YES" in _out(r) else "stop() will fail to reap the JVM.")
+
+    print("\n  -- Disk space (full disk => JVM/JTL write fails at startup) --")
+    r = run(executor, "df -h /data /opt /tmp / 2>/dev/null | sort -u")
+    _check("df -h", "info", _out(r))
+    r = run(executor, "df -P /data 2>/dev/null || df -P /opt 2>/dev/null")
+    for line in _out(r).splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 5:
+            usep = cols[4].rstrip("%")
+            if usep.isdigit() and int(usep) >= 95:
+                _check(f"{cols[5] if len(cols) > 5 else cols[0]} is {cols[4]} full",
+                       "fail", "Very likely the cause. Free space and retry.")
+
+    print("\n  -- Memory (JVM can die instantly on OOM at heap alloc) --")
+    r = run(executor, "free -m 2>/dev/null || cat /proc/meminfo | head -3")
+    _check("free -m", "info", _out(r))
+
+    print("\n  -- Runs dir writable --")
+    for root in LINUX_JMETER_ROOTS:
+        r = run(executor,
+                f"test -d {root} && touch {root}/.diag_write_test 2>/dev/null "
+                f"&& echo WRITABLE && rm -f {root}/.diag_write_test || echo NO")
+        if "WRITABLE" in _out(r):
+            _check(f"{root} writable", "ok")
+        elif "NO" in _out(r):
+            _check(f"{root} exists but NOT writable (or missing)", "warn",
+                   "JMeter -l/-j paths under here will fail if not writable.")
+
+    print("\n  -- Live JMeter / java processes (stale leftovers) --")
+    r = run(executor, "pgrep -af '[j]meter' || echo none")
+    _check("running jmeter", "info", _out(r))
+    r = run(executor, "pgrep -af '[j]ava' || echo none")
+    _check("running java", "info", _out(r))
+
+    print("\n  -- Newest JMeter log (THE actual crash reason) --")
+    find_cmd = (
+        "ls -t /data/jmeter/*/*.log /data/jmeter/**/*.log "
+        "/opt/jmeter/*/*.log /tmp/*jmeter*.log 2>/dev/null | head -1"
+    )
+    r = run(executor, find_cmd)
+    latest = _out(r)
+    if latest:
+        _check(f"latest log: {latest}", "info")
+        r = run(executor, f"tail -40 {latest}")
+        _check("log tail (last 40 lines)", "info", _out(r) or "(empty)")
+        # Surface obvious error signatures
+        low = (_out(r) or "").lower()
+        for sig, msg in [
+            ("outofmemory", "JVM OutOfMemoryError -- raise heap (HEAP env) or reduce threads."),
+            ("no such file", "JMX references a file that was not deployed (CSV/ops sequence)."),
+            ("could not find or load main class", "Broken JMeter install / classpath."),
+            ("address already in use", "Port conflict -- a stale JMeter is still bound."),
+            ("permission denied", "Write/exec permission problem on the loadgen."),
+            ("connection refused", "Target emulator host:port not reachable from loadgen."),
+        ]:
+            if sig in low:
+                _check(f"signature detected: '{sig}'", "fail", msg)
+    else:
+        _check("no JMeter log found", "warn",
+               "None written yet, or logs live elsewhere. If a run just failed, "
+               "check the orchestrator's collected jmeter log for that run.")
+
+
+def check_loadgen_windows(executor) -> None:
+    print("\n  -- Java --")
+    r = run(executor, "java -version 2>&1")
+    txt = _out(r)
+    _check("java present", "ok" if "version" in txt.lower() else "fail",
+           txt or "Java not on PATH -- JMeter cannot start.")
+
+    print("\n  -- JMeter binary --")
+    jmeter_bin = None
+    for root in WIN_JMETER_ROOTS:
+        cand = f"{root}\\bin\\jmeter.bat"
+        r = run(executor, f'if exist "{cand}" (echo FOUND) else (echo NO)')
+        if "FOUND" in _out(r):
+            jmeter_bin = cand
+            _check(f"found: {cand}", "ok")
+            break
+    if not jmeter_bin:
+        _check("jmeter.bat NOT found", "fail",
+               f"Looked in {WIN_JMETER_ROOTS}.")
+    else:
+        r = run(executor, f'"{jmeter_bin}" --version', timeout=45)
+        t = _out(r)
+        _check("jmeter --version runs",
+               "ok" if ("Apache JMeter" in t or "Copyright" in t) else "fail", t)
+
+    print("\n  -- Disk space --")
+    r = run(executor,
+            'powershell -Command "Get-PSDrive -PSProvider FileSystem | '
+            'Select-Object Name,@{n=\'FreeGB\';e={[math]::Round($_.Free/1GB,1)}},'
+            '@{n=\'UsedGB\';e={[math]::Round($_.Used/1GB,1)}} | Format-Table -Auto | Out-String"')
+    _check("drives", "info", _out(r))
+
+    print("\n  -- Live java / jmeter processes --")
+    r = run(executor, 'tasklist /FI "IMAGENAME eq java.exe" /NH')
+    _check("java.exe", "info", _out(r) or "(none)")
+
+    print("\n  -- Newest JMeter log --")
+    ps = ('powershell -Command "Get-ChildItem -Path %s -Recurse -Filter *.log '
+          '-ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Desc | '
+          'Select-Object -First 1 -Expand FullName"')
+    roots = ",".join(f"'{r}'" for r in WIN_JMETER_ROOTS)
+    r = run(executor, ps % roots)
+    latest = _out(r)
+    if latest:
+        _check(f"latest log: {latest}", "info")
+        r = run(executor, f'powershell -Command "Get-Content -Tail 40 \'{latest}\'"')
+        _check("log tail", "info", _out(r) or "(empty)")
+    else:
+        _check("no JMeter log found", "warn")
+
+
+# ---------------------------------------------------------------------------
+# Target checks
+# ---------------------------------------------------------------------------
+def check_target_linux(executor) -> None:
+    print("\n  -- Emulator install --")
+    r = run(executor, "test -d /opt/emulator && echo YES || echo NO")
+    _check("/opt/emulator present", "ok" if "YES" in _out(r) else "warn", _out(r))
+    r = run(executor, "pgrep -af '[e]mulator' || echo none")
+    _check("emulator process", "info", _out(r))
+
+    print("\n  -- Output / stats dirs writable --")
+    for d in ["/opt/emulator/output", "/opt/emulator/stats"]:
+        r = run(executor,
+                f"test -d {d} && touch {d}/.diag 2>/dev/null && echo W && rm -f {d}/.diag || echo NO")
+        _check(f"{d}", "ok" if "W" in _out(r) else "warn", _out(r))
+
+    print("\n  -- Disk space --")
+    _check("df -h", "info", _out(run(executor, "df -h /opt / /tmp 2>/dev/null | sort -u")))
+
+    print("\n  -- python3 --")
+    r = run(executor, "python3 --version 2>&1")
+    _check("python3", "ok" if (r and r.success) else "warn", _out(r))
+
+
+def check_target_windows(executor) -> None:
+    print("\n  -- Emulator install --")
+    r = run(executor, 'if exist "C:\\emulator" (echo YES) else (echo NO)')
+    _check("C:\\emulator present", "ok" if "YES" in _out(r) else "warn", _out(r))
+    r = run(executor, 'tasklist /FI "IMAGENAME eq *emulator*" /NH 2>NUL')
+    _check("emulator process", "info", _out(r) or "(none)")
+
+    print("\n  -- Disk space --")
+    r = run(executor,
+            'powershell -Command "Get-PSDrive -PSProvider FileSystem | '
+            'Select Name,@{n=\'FreeGB\';e={[math]::Round($_.Free/1GB,1)}} | '
+            'Format-Table -Auto | Out-String"')
+    _check("drives", "info", _out(r))
+
+
+# ---------------------------------------------------------------------------
+# Selection
+# ---------------------------------------------------------------------------
+def pick_role(cli_role: Optional[str]) -> ServerRole:
+    if cli_role:
+        return ServerRole.loadgen if cli_role == "loadgen" else ServerRole.target
+    print("\nWhat do you want to check?")
+    print("  1. Target server")
+    print("  2. Load generator")
+    while True:
+        raw = input("Pick 1 or 2: ").strip()
+        if raw == "1":
+            return ServerRole.target
+        if raw == "2":
+            return ServerRole.loadgen
+
+
+def pick_server(servers: List[ServerORM],
+                cli_server: Optional[int],
+                cli_host: Optional[str]) -> Optional[ServerORM]:
+    if cli_server is not None:
+        for s in servers:
+            if s.id == cli_server:
+                return s
+        print(f"No {servers[0].role.value if servers else ''} server with id={cli_server}.")
+        return None
+    if cli_host:
+        matches = [s for s in servers if cli_host.lower() in (s.hostname or "").lower()
+                   or cli_host in (s.ip_address or "")]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            print(f"No server hostname/ip contains '{cli_host}'.")
+            return None
+        print(f"'{cli_host}' matched several; be more specific:")
+        servers = matches  # fall through to interactive over the narrowed set
+
+    print("\nServers:")
+    for i, s in enumerate(servers, start=1):
+        osf = s.os_family.value if s.os_family else "?"
+        print(f"  {i}. id={s.id:<4} {s.hostname:30s} {s.ip_address:16s} ({osf})")
+    raw = input("\nPick a server number: ").strip()
+    if not raw.isdigit():
+        return None
+    idx = int(raw) - 1
+    return servers[idx] if 0 <= idx < len(servers) else None
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main() -> int:
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--config",
+                   default=str(REPO / "orchestrator" / "config" / "orchestrator.yaml"))
+    p.add_argument("--db-url", default=None)
+    p.add_argument("--credentials", default=None,
+                   help="path to credentials.json "
+                        "(default: REPO/orchestrator/config/credentials.json)")
+    p.add_argument("--role", choices=["target", "loadgen"], default=None)
+    p.add_argument("--server", type=int, default=None, help="server id")
+    p.add_argument("--host", default=None,
+                   help="hostname/ip substring, e.g. 0019")
+    args = p.parse_args()
+
+    cfg = load_config(args.config)
+    db_url = args.db_url or cfg.database.url
+    cred_path = args.credentials or str(REPO / "orchestrator" / "config" / "credentials.json")
+    print(f"# config:      {Path(args.config).resolve()}")
+    print(f"# db url:      {db_url}")
+    print(f"# credentials: {Path(cred_path).resolve()} (exists={Path(cred_path).exists()})")
+    credentials = CredentialsStore(cred_path)
+
+    role = pick_role(args.role)
+
+    engine = create_engine(db_url)
+    with Session(engine) as session:
+        servers = (session.query(ServerORM)
+                   .filter(ServerORM.role == role)
+                   .order_by(ServerORM.hostname).all())
+        if not servers:
+            print(f"No {role.value}-role servers found in DB.")
+            return 1
+
+        server = pick_server(servers, args.server, args.host)
+        if server is None:
+            print("No server selected. Exiting.")
+            return 1
+
+        os_family = server.os_family.value if server.os_family else "linux"
+        _section(f"{role.value.upper()} check -- {server.hostname} "
+                 f"(id={server.id}, {server.ip_address}, {os_family})")
+
+        cred = credentials.get_server_credential(server.id, os_family)
+        if cred is None:
+            _check("No credentials resolved for this server", "fail",
+                   "Fix credentials.json (by_server_id / by_os_type).")
+            return 1
+
+        executor = create_executor(
+            os_family=os_family,
+            host=server.ip_address,
+            username=cred.username,
+            password=cred.password,
+        )
+        try:
+            if not check_connectivity(executor, server.ip_address, os_family):
+                return 1
+            if role == ServerRole.loadgen:
+                if os_family == "windows":
+                    check_loadgen_windows(executor)
+                else:
+                    check_loadgen_linux(executor)
+            else:
+                if os_family == "windows":
+                    check_target_windows(executor)
+                else:
+                    check_target_linux(executor)
+        except Exception:
+            _section("UNEXPECTED ERROR")
+            print(traceback.format_exc())
+            return 1
+        finally:
+            try:
+                executor.close()
+            except Exception:
+                pass
+
+    print("\nDone.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
