@@ -148,7 +148,7 @@ def check_connectivity(executor, host: str, os_family: str) -> bool:
 # ---------------------------------------------------------------------------
 # Load-generator checks
 # ---------------------------------------------------------------------------
-def check_loadgen_linux(executor) -> None:
+def check_loadgen_linux(executor, run_id: Optional[int] = None) -> None:
     print("\n  -- Java --")
     res = run(executor, "java -version 2>&1")
     if res is not None and res.success and "version" in _out(res).lower():
@@ -253,18 +253,25 @@ def check_loadgen_linux(executor) -> None:
     # instantly (no log). If an earlier cycle worked, THIS is where to look.
     print("\n  -- Cross-cycle degradation (run 2 fails after run 1 passed) --")
 
-    # (a) leaked java/jmeter still alive from a prior cycle (age + RSS)
+    # (a) leaked JMETER still alive from a prior cycle (age + RSS).
+    #     Match JMeter specifically (ApacheJMeter / jmeter path) -- a bare
+    #     "java" is usually the emulator and is EXPECTED to be long-running.
     r = run(executor,
-            "ps -eo pid,etimes,rss,args | grep -iE '[j]meter|[j]ava' | grep -v grep || echo none")
+            "ps -eo pid,etimes,rss,args | grep -iE 'ApacheJMeter|/jmeter/bin|[j]meter -n' "
+            "| grep -v grep || echo none")
     leftovers = _out(r)
     stale = [ln for ln in leftovers.splitlines()
              if ln.strip() and ln.strip() != "none" and (ln.split() and ln.split()[1].isdigit()
              and int(ln.split()[1]) > 120)]
-    _check("leftover java/jmeter (pid etimes rss cmd)",
-           "fail" if stale else "info",
-           leftovers + ("\n>> processes older than 120s are almost certainly "
-                        "cycle-1 leftovers not reaped by jmeter_kill.py; they "
-                        "hold RAM/PIDs and starve cycle 2." if stale else ""))
+    _check("leftover JMeter (pid etimes rss cmd)",
+           "fail" if stale else "ok",
+           (leftovers if leftovers.strip() != "none" else "none") +
+           ("\n>> JMeter processes older than 120s are cycle-1 leftovers not "
+            "reaped by jmeter_kill.py; they hold RAM/PIDs and starve cycle 2."
+            if stale else ""))
+    # any other long-lived java (emulator etc) -- informational only
+    r = run(executor, "ps -eo pid,etimes,args | grep -i '[j]ava' | grep -iv jmeter || echo none")
+    _check("other java (emulator etc -- expected)", "info", _out(r))
 
     # (b) OOM killer firing on the new JVM
     r = run(executor,
@@ -298,10 +305,27 @@ def check_loadgen_linux(executor) -> None:
     r = run(executor, "echo procs=$(ps -eLf 2>/dev/null | wc -l) open_fds=$(lsof 2>/dev/null | wc -l)")
     _check("current thread / fd counts", "info", _out(r))
 
-    print("\n  -- Newest JMeter log (THE actual crash reason) --")
+    # If we know the run id, inspect that exact run dir. Real layout is
+    # /data/jmeter/runs/baseline_<run>/lg_<lg>/target_<srv>/{test.jmx,results.jtl,jmeter.log}
+    if run_id is not None:
+        print(f"\n  -- Run dir for baseline_{run_id} --")
+        base = f"/data/jmeter/runs/baseline_{run_id}"
+        _check(f"ls -laR {base}", "info",
+               _out(run(executor, f"ls -laR {base} 2>/dev/null")) or "(missing -- JMX may never have deployed)")
+        # flag empty / missing JMX or ops CSV (a common 5s-crash cause)
+        r = run(executor, f"find {base} -name test.jmx -size 0 2>/dev/null")
+        if _out(r):
+            _check("test.jmx is EMPTY (0 bytes)", "fail",
+                   "JMeter exits immediately on an empty/invalid JMX -- redeploy.")
+        r = run(executor, f"find {base} -name 'ops_sequence_*.csv' -size 0 2>/dev/null")
+        if _out(r):
+            _check("ops_sequence CSV is EMPTY (0 bytes)", "warn", _out(r))
+
+    print("\n  -- Newest jmeter.log (THE actual crash reason) --")
+    # Recursive find -- logs live several levels deep under runs/.
     find_cmd = (
-        "ls -t /data/jmeter/*/*.log /data/jmeter/**/*.log "
-        "/opt/jmeter/*/*.log /tmp/*jmeter*.log 2>/dev/null | head -1"
+        "find /data/jmeter/runs /opt/jmeter /tmp -name '*.log' "
+        "-printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-"
     )
     r = run(executor, find_cmd)
     latest = _out(r)
@@ -482,7 +506,7 @@ def resolve_loadgen(session, target: ServerORM) -> Optional[ServerORM]:
 
 
 def diagnose_server(credentials: CredentialsStore, server: ServerORM,
-                    role: ServerRole) -> bool:
+                    role: ServerRole, run_id: Optional[int] = None) -> bool:
     """Connect to one server and run its role-specific checks.
 
     Returns True if connectivity succeeded (checks ran), False otherwise.
@@ -507,7 +531,10 @@ def diagnose_server(credentials: CredentialsStore, server: ServerORM,
         if not check_connectivity(executor, server.ip_address, os_family):
             return False
         if role == ServerRole.loadgen:
-            (check_loadgen_windows if os_family == "windows" else check_loadgen_linux)(executor)
+            if os_family == "windows":
+                check_loadgen_windows(executor)
+            else:
+                check_loadgen_linux(executor, run_id=run_id)
         else:
             (check_target_windows if os_family == "windows" else check_target_linux)(executor)
         return True
@@ -542,6 +569,9 @@ def main() -> int:
                    help="hostname/ip substring, e.g. 0019")
     p.add_argument("--no-loadgen", action="store_true",
                    help="when checking a target, do NOT also check its load generator")
+    p.add_argument("--run-id", type=int, default=None,
+                   help="baseline test_run id of the failed run; inspects "
+                        "/data/jmeter/runs/baseline_<id>/ and tails its jmeter.log")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -569,7 +599,7 @@ def main() -> int:
             return 1
 
         # 1) Check the selected server.
-        diagnose_server(credentials, server, role)
+        diagnose_server(credentials, server, role, run_id=args.run_id)
 
         # 2) If it's a target, also check the load generator that serves it --
         #    that's where JMeter actually runs, and where the
@@ -585,7 +615,7 @@ def main() -> int:
             else:
                 print(f"\n>>> Target {server.hostname} is served by load generator "
                       f"'{loadgen.hostname}' (id={loadgen.id}) -- checking it now.")
-                diagnose_server(credentials, loadgen, ServerRole.loadgen)
+                diagnose_server(credentials, loadgen, ServerRole.loadgen, run_id=args.run_id)
 
     print("\nDone.")
     return 0
