@@ -5,23 +5,34 @@ Idempotent: if the username already exists, its password/role/active flag are
 updated in place. Password is bcrypt-hashed via the app's auth service, so this
 is the correct way to create a login (a raw SQL INSERT cannot).
 
-Usage (run from the orchestrator/ dir, or pass --config):
-    python ../setup/create_app_user.py
-    python ../setup/create_app_user.py --username appuser --password appuser123 --role user
-    python ../setup/create_app_user.py --config config/orchestrator.yaml
+Run from the repo root (agent_perf_testing/) OR anywhere — the config path
+defaults to orchestrator/config/orchestrator.yaml relative to this script:
+
+    python setup/create_app_user.py
+    python setup/create_app_user.py --username appuser --password appuser123 --role user
+    python setup/create_app_user.py --config /path/to/orchestrator.yaml
 """
+from __future__ import annotations
+
 import argparse
 import sys
+from pathlib import Path
 
-from orchestrator.config.settings import load_config
-from orchestrator.models.database import init_db, get_session
-from orchestrator.models.orm import UserORM
-from orchestrator.services.auth import hash_password
+REPO = Path(__file__).resolve().parents[1]
+SRC = REPO / "orchestrator" / "src"
+sys.path.insert(0, str(SRC))
+
+from orchestrator.config.settings import load_config  # noqa: E402
+from orchestrator.models.database import init_db, get_session  # noqa: E402
+from orchestrator.models.orm import UserORM  # noqa: E402
+from orchestrator.services.auth import hash_password  # noqa: E402
+
+DEFAULT_CONFIG = REPO / "orchestrator" / "config" / "orchestrator.yaml"
 
 
 def main():
     ap = argparse.ArgumentParser(description="Create/reset an app login")
-    ap.add_argument("--config", default="config/orchestrator.yaml")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--username", default="appuser")
     ap.add_argument("--password", default="appuser123")
     ap.add_argument("--role", default="user", choices=["user", "admin"])
