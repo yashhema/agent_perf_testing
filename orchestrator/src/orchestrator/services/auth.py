@@ -1,10 +1,11 @@
 """Authentication service: password hashing, JWT tokens, FastAPI dependencies."""
 
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 
 import bcrypt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
@@ -88,3 +89,58 @@ def require_admin(current_user: UserORM = Depends(get_current_user)) -> UserORM:
             detail="Admin access required",
         )
     return current_user
+
+
+# ---------------------------------------------------------------------------
+# Scoped access for the non-admin "user" role.
+#
+# The whole /api/admin router is admin-only by default. The "user" role needs a
+# narrow slice of it to create/execute tests and update the primary agent's
+# installer download version. This allowlist grants exactly that and nothing
+# more — every other /api/admin endpoint stays admin-only. Paths are matched
+# without query string and with any trailing slash removed.
+# ---------------------------------------------------------------------------
+
+# GET-only reads the create-test forms (baseline + grouped) need for their
+# dropdowns / coverage tables.
+_USER_GET = [re.compile(p) for p in (
+    r"/api/admin/servers",
+    r"/api/admin/labs",
+    r"/api/admin/subgroup-definitions",
+    r"/api/admin/agents",
+    r"/api/admin/agent-installers(/\d+)?",
+    r"/api/admin/load-profiles",
+)]
+# The whole grouped-test lifecycle the user creates and runs (create, view,
+# Phase B/C actions, recovery). Any method.
+_USER_ANY = [re.compile(r"/api/admin/test-batches(/.*)?")]
+# Editing an EXISTING installer (the version editor). Create/delete stay
+# admin-only, so the user can only update a version, never add/remove installers.
+_USER_PUT = [re.compile(r"/api/admin/agent-installers/\d+")]
+
+
+def _user_scope_allows(method: str, path: str) -> bool:
+    path = path.rstrip("/")
+    if any(p.fullmatch(path) for p in _USER_ANY):
+        return True
+    if method == "GET" and any(p.fullmatch(path) for p in _USER_GET):
+        return True
+    if method == "PUT" and any(p.fullmatch(path) for p in _USER_PUT):
+        return True
+    return False
+
+
+def require_admin_or_user_scope(
+    request: Request,
+    current_user: UserORM = Depends(get_current_user),
+) -> UserORM:
+    """Router dependency for /api/admin: admins get everything; the "user" role
+    gets only the allowlisted create/execute-test + version-update endpoints."""
+    if current_user.role == "admin":
+        return current_user
+    if current_user.role == "user" and _user_scope_allows(request.method, request.url.path):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Admin access required",
+    )

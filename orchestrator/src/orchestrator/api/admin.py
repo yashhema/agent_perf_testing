@@ -69,11 +69,20 @@ logger = logging.getLogger(__name__)
 
 # In-memory status tracking for prepare-snapshot operations
 _prepare_status: Dict[int, Dict[str, Any]] = {}
-from orchestrator.services.auth import hash_password, require_admin
+from orchestrator.services.auth import (
+    hash_password,
+    require_admin_or_user_scope,
+)
 from orchestrator.services.rule_engine import apply_preset
 from orchestrator.services.rule_templates import RULE_PRESETS, RULE_TEMPLATES
 
-router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
+# Admin-only by default; the non-admin "user" role is allowed a narrow slice
+# (create/execute tests + update installer version) via the scoped dependency.
+router = APIRouter(
+    prefix="/api/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_admin_or_user_scope)],
+)
 
 
 # ---------------------------------------------------------------------------
