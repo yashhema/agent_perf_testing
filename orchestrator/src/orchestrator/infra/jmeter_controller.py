@@ -84,43 +84,101 @@ class JMeterController:
 
         command = " ".join(cmd_parts)
 
+        # JMeter prints its real startup failures (Could not open <jmx>,
+        # NonGUIDriver stack traces, bad -J args, missing Java) to stdout/stderr
+        # -- many never reach the -j log. Capture the console to a file next to
+        # the log instead of discarding it to /dev/null, so we can diagnose the
+        # "not running 5s after start" crash.
+        console_path = f"{log_path}.console"
+
+        # Pre-launch sanity: a missing/empty JMX or ops-sequence CSV is the most
+        # common reason JMeter dies within 5s. Log it before we even launch.
+        if self._os_family == "linux":
+            for label, path in (("jmx", jmx_path), ("ops_sequence", ops_sequence_path)):
+                if not path:
+                    continue
+                try:
+                    chk = self._executor.execute(
+                        f"test -s {path} && echo OK || echo MISSING_OR_EMPTY", timeout_sec=10)
+                    if "OK" not in (chk.stdout or ""):
+                        logger.error(
+                            "JMeter pre-launch check FAILED: %s file missing or empty on loadgen: %s",
+                            label, path)
+                except Exception as exc:
+                    logger.warning("JMeter pre-launch check for %s (%s) errored: %s", label, path, exc)
+
+        logger.info(
+            "Starting JMeter for target %s (threads=%d, ramp=%ds, duration=%ds)\n"
+            "  loadgen command: %s\n  console -> %s",
+            target_host, thread_count, ramp_up_sec, duration_sec, command, console_path)
+
         if self._os_family == "linux":
             # Run in background, capture PID
             # < /dev/null detaches stdin so the SSH channel closes immediately
             # (without it, recv_exit_status blocks until JMeter exits or SSH times out)
-            full_cmd = f"nohup {command} > /dev/null 2>&1 < /dev/null & echo $!"
+            full_cmd = f"nohup {command} > {console_path} 2>&1 < /dev/null & echo $!"
         else:
             # Windows: use start /B and get PID via WMI
-            full_cmd = f'start /B {command} & for /F "tokens=2" %i in (\'tasklist /FI "IMAGENAME eq java.exe" /NH\') do @echo %i'
+            full_cmd = (
+                f'start /B cmd /c "{command} > {console_path} 2>&1" & '
+                f'for /F "tokens=2" %i in (\'tasklist /FI "IMAGENAME eq java.exe" /NH\') do @echo %i'
+            )
 
-        logger.info("Starting JMeter on %s: threads=%d, duration=%ds", target_host, thread_count, duration_sec)
         result = self._executor.execute_background(full_cmd)
 
         if not result.success:
-            raise RuntimeError(f"JMeter start failed: {result.stderr}")
+            logger.error("JMeter launch command failed: stdout=%r stderr=%r",
+                         result.stdout, result.stderr)
+            raise RuntimeError(f"JMeter start failed (launch): {result.stderr or result.stdout}")
 
         pid = int(result.stdout.strip().split("\n")[-1].strip())
-        logger.info("JMeter started with PID %d, verifying...", pid)
+        logger.info("JMeter started with PID %d, verifying it survives init (5s)...", pid)
 
         # Wait for JVM to initialize, then verify the process is alive.
         # JMeter can fail immediately (bad JMX, missing Java, port conflict)
         # and the background launch still returns exit code 0 + a PID.
         time.sleep(5)
         if not self.is_running(pid):
-            diag = ""
-            try:
-                log_result = self._executor.execute(f"tail -20 {log_path}", timeout_sec=10)
-                if log_result.success:
-                    diag = f"\nJMeter log tail:\n{log_result.stdout}"
-            except Exception:
-                pass
+            diag = self._collect_start_failure_diag(pid, command, jmx_path, jtl_path,
+                                                    log_path, console_path)
+            logger.error("JMeter PID %d died within 5s on target %s.\n%s",
+                         pid, target_host, diag)
             raise RuntimeError(
-                f"JMeter process {pid} is not running 5s after start. "
-                f"It may have crashed during initialization.{diag}"
+                f"JMeter process {pid} is not running 5s after start "
+                f"(crashed during initialization).\n{diag}"
             )
 
         logger.info("JMeter PID %d verified running", pid)
         return pid
+
+    def _collect_start_failure_diag(self, pid, command, jmx_path, jtl_path,
+                                    log_path, console_path):
+        """Gather everything useful about a JMeter that died during startup:
+        the launch command, the captured console (stdout/stderr), the -j log,
+        and a listing of the run files (to spot a missing/empty JMX)."""
+        parts = [f"Launch command: {command}"]
+        if self._os_family == "linux":
+            tail = lambda p: f"tail -40 {p} 2>/dev/null"        # noqa: E731
+            listing = f"ls -l {jmx_path} {jtl_path} {log_path} {console_path} 2>&1"
+        else:
+            tail = lambda p: f'powershell -Command "Get-Content -Tail 40 \'{p}\'"'  # noqa: E731
+            listing = (f'powershell -Command "Get-ChildItem '
+                       f"'{jmx_path}','{log_path}','{console_path}' -ErrorAction SilentlyContinue | "
+                       f'Format-List FullName,Length"')
+        for label, path in (("console (stdout+stderr)", console_path),
+                            ("jmeter -j log", log_path)):
+            try:
+                r = self._executor.execute(tail(path), timeout_sec=10)
+                body = (r.stdout or "").strip()
+                parts.append(f"--- {label}: {path} ---\n{body if body else '(empty or absent)'}")
+            except Exception as exc:
+                parts.append(f"--- {label}: {path} --- (could not read: {exc})")
+        try:
+            r = self._executor.execute(listing, timeout_sec=10)
+            parts.append(f"--- run files ---\n{(r.stdout or '').strip()}")
+        except Exception:
+            pass
+        return "\n".join(parts)
 
     def is_running(self, pid: int) -> bool:
         """Check if JMeter process is still running."""
