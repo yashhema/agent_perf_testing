@@ -16,9 +16,15 @@ process. This script probes every one of those and tails the newest JMeter log
 so you can see the real stack trace.
 
 Flow (matches the request):
-  1. Pick a role:  target  or  load generator
+  1. Pick a role:  target  (default)  or  load generator
   2. Pick which server (by number, or --host 0019, or --server <id>)
   3. Run all role-specific checks and print an OK / WARN / FAIL report.
+
+When you pick a TARGET, the script ALSO resolves that target's load generator
+(via default_loadgen_id) and runs the loadgen checks on it automatically -- so
+one selection validates both boxes. JMeter runs on the loadgen, not the target,
+so the "JMeter not running 5s after start" crash is found there even though the
+error names the target. Use --no-loadgen to check only the target.
 
 Config + credentials come from REPO/orchestrator/config (same convention as
 troubleshoot_credentials.py / cleanup_targets.py).
@@ -26,9 +32,10 @@ troubleshoot_credentials.py / cleanup_targets.py).
 Run from the repo root (agent_perf_testing/):
 
     python setup/diagnose_loadgen_target.py                 # fully interactive
-    python setup/diagnose_loadgen_target.py --role loadgen --host 0019
+    python setup/diagnose_loadgen_target.py --role target  --host 0019   # target + its loadgen
+    python setup/diagnose_loadgen_target.py --role target  --host 0019 --no-loadgen
+    python setup/diagnose_loadgen_target.py --role loadgen --host lg01    # loadgen only
     python setup/diagnose_loadgen_target.py --role loadgen --server 3
-    python setup/diagnose_loadgen_target.py --role target  --host web01
 """
 from __future__ import annotations
 
@@ -339,8 +346,8 @@ def pick_role(cli_role: Optional[str]) -> ServerRole:
     if cli_role:
         return ServerRole.loadgen if cli_role == "loadgen" else ServerRole.target
     print("\nWhat do you want to check?")
-    print("  1. Target server")
-    print("  2. Load generator")
+    print("  1. Target server  (also auto-checks its load generator)")
+    print("  2. Load generator only")
     while True:
         raw = input("Pick 1 or 2: ").strip()
         if raw == "1":
@@ -381,6 +388,63 @@ def pick_server(servers: List[ServerORM],
 
 
 # ---------------------------------------------------------------------------
+# Loadgen resolution + reusable per-server diagnostic
+# ---------------------------------------------------------------------------
+def resolve_loadgen(session, target: ServerORM) -> Optional[ServerORM]:
+    """Find the load generator that serves a target.
+
+    Uses ServerORM.default_loadgen_id (the same field the orchestrator falls
+    back to when a run has no per-test loadgenerator_id override -- see
+    baseline_test_runs.py). A specific test run may override this, but the
+    default is the right answer for a standalone probe.
+    """
+    if not target.default_loadgen_id:
+        return None
+    return session.get(ServerORM, target.default_loadgen_id)
+
+
+def diagnose_server(credentials: CredentialsStore, server: ServerORM,
+                    role: ServerRole) -> bool:
+    """Connect to one server and run its role-specific checks.
+
+    Returns True if connectivity succeeded (checks ran), False otherwise.
+    """
+    os_family = server.os_family.value if server.os_family else "linux"
+    _section(f"{role.value.upper()} check -- {server.hostname} "
+             f"(id={server.id}, {server.ip_address}, {os_family})")
+
+    cred = credentials.get_server_credential(server.id, os_family)
+    if cred is None:
+        _check("No credentials resolved for this server", "fail",
+               "Fix credentials.json (by_server_id / by_os_type).")
+        return False
+
+    executor = create_executor(
+        os_family=os_family,
+        host=server.ip_address,
+        username=cred.username,
+        password=cred.password,
+    )
+    try:
+        if not check_connectivity(executor, server.ip_address, os_family):
+            return False
+        if role == ServerRole.loadgen:
+            (check_loadgen_windows if os_family == "windows" else check_loadgen_linux)(executor)
+        else:
+            (check_target_windows if os_family == "windows" else check_target_linux)(executor)
+        return True
+    except Exception:
+        _section("UNEXPECTED ERROR")
+        print(traceback.format_exc())
+        return False
+    finally:
+        try:
+            executor.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
@@ -398,6 +462,8 @@ def main() -> int:
     p.add_argument("--server", type=int, default=None, help="server id")
     p.add_argument("--host", default=None,
                    help="hostname/ip substring, e.g. 0019")
+    p.add_argument("--no-loadgen", action="store_true",
+                   help="when checking a target, do NOT also check its load generator")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -424,44 +490,24 @@ def main() -> int:
             print("No server selected. Exiting.")
             return 1
 
-        os_family = server.os_family.value if server.os_family else "linux"
-        _section(f"{role.value.upper()} check -- {server.hostname} "
-                 f"(id={server.id}, {server.ip_address}, {os_family})")
+        # 1) Check the selected server.
+        diagnose_server(credentials, server, role)
 
-        cred = credentials.get_server_credential(server.id, os_family)
-        if cred is None:
-            _check("No credentials resolved for this server", "fail",
-                   "Fix credentials.json (by_server_id / by_os_type).")
-            return 1
-
-        executor = create_executor(
-            os_family=os_family,
-            host=server.ip_address,
-            username=cred.username,
-            password=cred.password,
-        )
-        try:
-            if not check_connectivity(executor, server.ip_address, os_family):
-                return 1
-            if role == ServerRole.loadgen:
-                if os_family == "windows":
-                    check_loadgen_windows(executor)
-                else:
-                    check_loadgen_linux(executor)
+        # 2) If it's a target, also check the load generator that serves it --
+        #    that's where JMeter actually runs, and where the
+        #    "JMeter not running 5s after start" crash lives.
+        if role == ServerRole.target and not args.no_loadgen:
+            loadgen = resolve_loadgen(session, server)
+            if loadgen is None:
+                _section(f"LOAD GENERATOR for {server.hostname}")
+                _check("No default_loadgen_id set on this target", "warn",
+                       "Cannot auto-resolve the loadgen. A specific test run may "
+                       "pass a loadgenerator_id override; set default_loadgen_id "
+                       "or re-run with --role loadgen --host <loadgen>.")
             else:
-                if os_family == "windows":
-                    check_target_windows(executor)
-                else:
-                    check_target_linux(executor)
-        except Exception:
-            _section("UNEXPECTED ERROR")
-            print(traceback.format_exc())
-            return 1
-        finally:
-            try:
-                executor.close()
-            except Exception:
-                pass
+                print(f"\n>>> Target {server.hostname} is served by load generator "
+                      f"'{loadgen.hostname}' (id={loadgen.id}) -- checking it now.")
+                diagnose_server(credentials, loadgen, ServerRole.loadgen)
 
     print("\nDone.")
     return 0
