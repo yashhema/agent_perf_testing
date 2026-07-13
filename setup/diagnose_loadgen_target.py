@@ -15,6 +15,16 @@ not deployed, disk full, no write permission on the runs dir, or a stale
 process. This script probes every one of those and tails the newest JMeter log
 so you can see the real stack trace.
 
+IMPORTANT -- "worked in cycle 1, failed in cycle 2" and "no log written":
+the loadgen is NOT snapshot-reverted between cycles, so state accumulates. A
+JVM that dies in <5s with NO log almost always means it never initialised --
+leaked java from the prior cycle holding RAM/PIDs, the OOM killer, a full /tmp
+(no hsperfdata), or exhausted ulimits. A static problem (Java/CRLF/perms) would
+have broken cycle 1 too, so if an earlier cycle passed, skip those and read the
+"Cross-cycle degradation" section. This script checks all of that and, when the
+jmeter binary won't run, auto-traces the launcher (file type, CRLF, bash -x,
+standalone JVM smoke test).
+
 Flow (matches the request):
   1. Pick a role:  target  (default)  or  load generator
   2. Pick which server (by number, or --host 0019, or --server <id>)
@@ -170,14 +180,31 @@ def check_loadgen_linux(executor) -> None:
                f"Looked in {LINUX_JMETER_ROOTS} and PATH. Deployment/package "
                "group may not have installed JMeter on this loadgen.")
     else:
-        r = run(executor, f"{jmeter_bin} --version 2>&1 | head -5", timeout=45)
+        r = run(executor, f"{jmeter_bin} --version 2>&1 | head -20", timeout=45)
         txt = _out(r)
         if r is not None and ("Apache JMeter" in txt or "Copyright" in txt):
             _check("jmeter --version runs", "ok", txt)
         else:
             _check("jmeter --version FAILED to run", "fail",
-                   "The binary exists but won't execute (Java/perm/corrupt "
-                   f"install). This is a top cause of the 5s crash.\n{txt}")
+                   "Binary exists but won't execute. NOTE: if an earlier cycle "
+                   "ran fine, this is almost never a static install issue (Java/"
+                   "CRLF/perms) -- look at the Cross-cycle section below.\n" + txt)
+            # --- auto deep-trace (was the manual follow-up; now inline) ---
+            print("\n     .. deep trace of the failing launcher ..")
+            _check("shebang (head -1)", "info", _out(run(executor, f"head -1 {jmeter_bin}")))
+            _check("file type", "info", _out(run(executor, f"file {jmeter_bin}")))
+            crlf = _out(run(executor, f"head -3 {jmeter_bin} | grep -c $'\\r' || echo 0"))
+            if crlf and crlf.strip() not in ("0", ""):
+                _check("CRLF line endings detected", "fail",
+                       "Windows line endings -- run: dos2unix " + jmeter_bin)
+            _check("bash -x trace (last 25 lines = failing step)", "info",
+                   _out(run(executor, f"bash -x {jmeter_bin} --version 2>&1 | tail -25", timeout=45)))
+            # Can the JVM even start standalone with a small heap right now?
+            jv = _out(run(executor, "java -Xmx512m -version 2>&1"))
+            _check("java -Xmx512m -version (JVM alloc smoke test)",
+                   "ok" if "version" in jv.lower() else "fail",
+                   jv or "JVM cannot start even standalone -- resource exhaustion "
+                   "(RAM/threads) or broken Java. See Cross-cycle section.")
 
     print("\n  -- python3 + kill script (used to stop JMeter) --")
     r = run(executor, "python3 --version 2>&1")
@@ -219,6 +246,57 @@ def check_loadgen_linux(executor) -> None:
     _check("running jmeter", "info", _out(r))
     r = run(executor, "pgrep -af '[j]ava' || echo none")
     _check("running java", "info", _out(r))
+
+    # ---- Cross-cycle degradation: why run 2/2 dies after run 1/2 passed ----
+    # The loadgen is NOT snapshot-reverted between cycles, so leaked processes,
+    # OOM, full /tmp, or exhausted ulimits from cycle 1 make cycle 2's JVM die
+    # instantly (no log). If an earlier cycle worked, THIS is where to look.
+    print("\n  -- Cross-cycle degradation (run 2 fails after run 1 passed) --")
+
+    # (a) leaked java/jmeter still alive from a prior cycle (age + RSS)
+    r = run(executor,
+            "ps -eo pid,etimes,rss,args | grep -iE '[j]meter|[j]ava' | grep -v grep || echo none")
+    leftovers = _out(r)
+    stale = [ln for ln in leftovers.splitlines()
+             if ln.strip() and ln.strip() != "none" and (ln.split() and ln.split()[1].isdigit()
+             and int(ln.split()[1]) > 120)]
+    _check("leftover java/jmeter (pid etimes rss cmd)",
+           "fail" if stale else "info",
+           leftovers + ("\n>> processes older than 120s are almost certainly "
+                        "cycle-1 leftovers not reaped by jmeter_kill.py; they "
+                        "hold RAM/PIDs and starve cycle 2." if stale else ""))
+
+    # (b) OOM killer firing on the new JVM
+    r = run(executor,
+            "dmesg -T 2>/dev/null | grep -iE 'out of memory|killed process|oom' | tail -8 "
+            "|| journalctl -k --no-pager 2>/dev/null | grep -iE 'out of memory|killed process' | tail -8 "
+            "|| echo unavailable")
+    oom = _out(r)
+    if oom and oom != "unavailable" and oom.strip():
+        _check("OOM killer activity found", "fail",
+               oom + "\n>> the kernel is killing the JVM at startup -- reduce heap/"
+               "threads, reap leftovers, or add RAM.")
+    else:
+        _check("OOM killer scan", "info",
+               "no OOM entries (or dmesg restricted -- try as root)")
+
+    # (c) /tmp full -> JVM cannot create hsperfdata/temp -> dies fast, no log
+    r = run(executor, "df -Ph /tmp 2>/dev/null | tail -1")
+    _check("/tmp usage", "info", _out(r))
+    r = run(executor, "df -P /tmp 2>/dev/null | tail -1")
+    cols = _out(r).split()
+    if len(cols) >= 5 and cols[4].rstrip("%").isdigit() and int(cols[4].rstrip("%")) >= 95:
+        _check(f"/tmp is {cols[4]} full", "fail", "JVM temp writes fail -> instant death, no log.")
+
+    # (d) accumulated run artifacts eating the disk
+    r = run(executor, "du -sh /data/jmeter/runs 2>/dev/null || echo '?'")
+    _check("size of /data/jmeter/runs (accumulates every cycle)", "info", _out(r))
+
+    # (e) ulimits vs current usage (leaked threads/fds -> 'cannot create thread')
+    r = run(executor, "bash -lc 'ulimit -u; ulimit -n' 2>/dev/null")
+    _check("ulimit  max-user-procs / open-files", "info", _out(r))
+    r = run(executor, "echo procs=$(ps -eLf 2>/dev/null | wc -l) open_fds=$(lsof 2>/dev/null | wc -l)")
+    _check("current thread / fd counts", "info", _out(r))
 
     print("\n  -- Newest JMeter log (THE actual crash reason) --")
     find_cmd = (
