@@ -119,6 +119,47 @@ def _out(res) -> str:
     return (res.stdout or "").strip()
 
 
+_LOG_SIGNATURES = [
+    ("outofmemory", "JVM OutOfMemoryError -- raise heap (HEAP env) or reduce threads."),
+    ("cannot create native thread", "Thread/ulimit exhaustion on the loadgen."),
+    ("no such file", "JMX references a file that was not deployed (CSV / ops sequence)."),
+    ("could not find file", "JMX or a referenced file is missing on the loadgen."),
+    ("illegalargumentexception", "Bad -J property or malformed JMX argument."),
+    ("could not find or load main class", "Broken JMeter install / classpath."),
+    ("address already in use", "Port conflict -- a stale JMeter is still bound."),
+    ("permission denied", "Write/exec permission problem on the loadgen."),
+    ("connection refused", "Target emulator host:port not reachable from the loadgen."),
+    ("end of stream", "Emulator dropped the connection (target side)."),
+]
+
+
+def _tail_and_scan(executor, logpath: str, lines: int = 40) -> None:
+    """Tail a JMeter log and flag known crash signatures.
+
+    A healthy log ends with a Summariser summary + clean shutdown hook; if the
+    tail shows that and no error, the run actually SUCCEEDED (look elsewhere)."""
+    _check(f"log: {logpath}", "info")
+    txt = _out(run(executor, f"tail -{lines} {logpath}"))
+    _check(f"tail (last {lines} lines)", "info", txt or "(empty)")
+    low = txt.lower()
+    hit = False
+    for sig, msg in _LOG_SIGNATURES:
+        if sig in low:
+            _check(f"signature detected: '{sig}'", "fail", msg)
+            hit = True
+    if not hit:
+        if "summariser" in low and "err:" in low and "err:     0" not in low.replace(",", ""):
+            _check("Summariser shows request ERRORS", "warn",
+                   "JMeter ran but requests failed -- inspect Err counts above.")
+        elif "shutdown hook ended" in low or "summariser" in low:
+            _check("this log looks like a SUCCESSFUL run", "ok",
+                   "No startup error here. If this run id failed, the failing "
+                   "target's log is a DIFFERENT file -- use --run-id.")
+        else:
+            _check("no known crash signature in tail", "warn",
+                   "Read the full log; the error may be earlier than the tail.")
+
+
 # ---------------------------------------------------------------------------
 # Connectivity (shared by both roles)
 # ---------------------------------------------------------------------------
@@ -321,34 +362,35 @@ def check_loadgen_linux(executor, run_id: Optional[int] = None) -> None:
         if _out(r):
             _check("ops_sequence CSV is EMPTY (0 bytes)", "warn", _out(r))
 
-    print("\n  -- Newest jmeter.log (THE actual crash reason) --")
-    # Recursive find -- logs live several levels deep under runs/.
-    find_cmd = (
-        "find /data/jmeter/runs /opt/jmeter /tmp -name '*.log' "
-        "-printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-"
-    )
-    r = run(executor, find_cmd)
-    latest = _out(r)
-    if latest:
-        _check(f"latest log: {latest}", "info")
-        r = run(executor, f"tail -40 {latest}")
-        _check("log tail (last 40 lines)", "info", _out(r) or "(empty)")
-        # Surface obvious error signatures
-        low = (_out(r) or "").lower()
-        for sig, msg in [
-            ("outofmemory", "JVM OutOfMemoryError -- raise heap (HEAP env) or reduce threads."),
-            ("no such file", "JMX references a file that was not deployed (CSV/ops sequence)."),
-            ("could not find or load main class", "Broken JMeter install / classpath."),
-            ("address already in use", "Port conflict -- a stale JMeter is still bound."),
-            ("permission denied", "Write/exec permission problem on the loadgen."),
-            ("connection refused", "Target emulator host:port not reachable from loadgen."),
-        ]:
-            if sig in low:
-                _check(f"signature detected: '{sig}'", "fail", msg)
+    # When a run id is given, tail THAT run's own log(s) -- the loadgen is
+    # shared, so the globally-newest log may belong to a later, successful run.
+    if run_id is not None:
+        print(f"\n  -- jmeter.log(s) for baseline_{run_id} (THE actual crash reason) --")
+        base = f"/data/jmeter/runs/baseline_{run_id}"
+        logs = _out(run(executor, f"find {base} -name jmeter.log 2>/dev/null"))
+        if logs.strip():
+            for lf in logs.splitlines():
+                _tail_and_scan(executor, lf, lines=60)
+        else:
+            _check(f"NO jmeter.log under {base}", "fail",
+                   "JMeter died before it could open its log -- almost always a "
+                   "missing/empty test.jmx or ops CSV (see run-dir listing above), "
+                   "or the process never launched. Check orchestrator stderr for "
+                   "that run too.")
     else:
-        _check("no JMeter log found", "warn",
-               "None written yet, or logs live elsewhere. If a run just failed, "
-               "check the orchestrator's collected jmeter log for that run.")
+        print("\n  -- Newest jmeter.log (may be a LATER run on this shared loadgen) --")
+        find_cmd = (
+            "find /data/jmeter/runs /opt/jmeter /tmp -name '*.log' "
+            "-printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-"
+        )
+        latest = _out(run(executor, find_cmd))
+        if latest:
+            _check("tip: pass --run-id <N> to see the FAILED run's log, not the newest",
+                   "info")
+            _tail_and_scan(executor, latest, lines=40)
+        else:
+            _check("no JMeter log found", "warn",
+                   "None written yet, or logs live elsewhere. Pass --run-id <N>.")
 
 
 def check_loadgen_windows(executor) -> None:
