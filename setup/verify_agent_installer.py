@@ -1535,6 +1535,55 @@ def main():
         else:
             _info("Installer has no singletime_setup - skipping.")
 
+        # -------- (g.7b) Agent Startup — validate the startup command --------
+        # Run the installer's Agent Startup steps on the target (the SAME steps
+        # the real run executes after each snapshot revert) so the operator can
+        # validate the command SYNTAX actually executes and the agent ends up
+        # running. No revert here — this is a live validation.
+        # NOTE: Windows command steps run in cmd.exe (use `sc start` / `net
+        # start`), Linux in bash (`systemctl start`). A non-zero exit is often
+        # just "service already running" after a fresh install; the real gate is
+        # the agent-running re-check below.
+        su_cfg = installer.agent_startup or {}
+        su_steps = su_cfg.get("steps") if isinstance(su_cfg, dict) else None
+        if su_steps:
+            _section("Stage: agent_startup (validate startup command; no revert)")
+            su_dir = run_root / "08b_agent_startup"
+            su_dir.mkdir(parents=True, exist_ok=True)
+            su_result = run_step_list(
+                su_steps, executor=executor, os_family=os_family,
+                env=la_env, param_types=la_ptypes, redact_values=la_redact,
+                log_dir=su_dir, timeout_sec=timeout,
+                target_credential=(cred.username, cred.password),
+                target_host=server.ip_address,
+                monitored_directories=monitored_dirs,
+                file_archive_url=make_file_archive_url(),
+            )
+            _render_step_executions(su_result.executions, "agent_startup")
+            from orchestrator.services.agent_presence import detect_agent as _detect
+            su_pres = _detect(session, executor, server, agent)
+            if su_pres.running:
+                if not su_result.success:
+                    _warn("An Agent Startup step returned non-zero (likely "
+                          "'service already running') but the agent IS running.")
+                _ok(f"Agent running after Agent Startup ({su_pres.evidence}).")
+            else:
+                _fail(
+                    "Agent is NOT running after Agent Startup — the startup "
+                    "command did not bring the service up.",
+                    detail=(su_result.failure_reason or "see step output above"),
+                    hint="Check the command + shell: Windows command steps run in "
+                         "cmd.exe (use `sc start \"Tanium Client\"` / `net start "
+                         "csagent`), NOT PowerShell; Linux uses bash "
+                         "(`systemctl start ...`, add sudo if the SSH account "
+                         "isn't privileged). Use a script step with "
+                         "language=powershell if you need PowerShell.",
+                )
+        else:
+            _info("Installer has no agent_startup - skipping (a run would then "
+                  "require the agent service to auto-start after revert, or it "
+                  "will fail the new pre-flight presence gate).")
+
         # -------- stats-collection readiness (BEFORE Live Action) --------
         # Both gates (collection + attribution) via the SAME functions the real
         # run/report use. Records a verdict (does not abort) so the final
