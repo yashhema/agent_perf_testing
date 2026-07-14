@@ -252,6 +252,21 @@
           </div>
         </div>
 
+        <!-- Section 7b: Agent Startup (runs on target after each revert, before the load test) -->
+        <div class="card mb-3">
+          <div class="card-header py-2 d-flex justify-content-between align-items-center">
+            <span><strong>Agent Startup</strong>
+              <small class="text-muted">— runs on the target after each snapshot revert to start the agent, before the load test</small></span>
+            <button class="btn btn-sm btn-outline-primary" onclick="addNStep('agentstartup')">
+              <i class="bi bi-plus"></i> Add Step</button>
+          </div>
+          <div class="card-body">
+            <div class="small text-muted mb-2">The test snapshot is disk-only, so an agent whose service isn't set to auto-start comes back stopped after revert. These steps start/enable it (e.g. <code>systemctl enable --now taniumclient</code> / <code>Start-Service 'Tanium Client'</code>) before stats capture.</div>
+            <div id="agentstartup-steps"></div>
+            <div id="agentstartup-steps-empty" class="text-muted small">No steps (stored as null).</div>
+          </div>
+        </div>
+
         <!-- Section 8: Live Action (runs concurrently with the load test) -->
         <div class="card mb-3">
           <div class="card-header py-2 d-flex justify-content-between align-items-center">
@@ -431,6 +446,7 @@ async function showEditInstaller(id) {
     renderSteps('install', r.install_command || []);
     renderSteps('uninstall', r.uninstall_command || []);
     renderNSteps('singletime', (r.singletime_setup && r.singletime_setup.steps) || []);
+    renderNSteps('agentstartup', (r.agent_startup && r.agent_startup.steps) || []);
     const la = r.live_action || {};
     document.getElementById('la-cycles').value = la.number_of_cycles != null ? la.number_of_cycles : '';
     document.getElementById('la-wait').value = la.wait_time_sec != null ? la.wait_time_sec : '';
@@ -464,6 +480,7 @@ function resetForm() {
   document.getElementById('la-cycles').value = '';
   document.getElementById('la-wait').value = '';
   renderNSteps('singletime', []);
+  renderNSteps('agentstartup', []);
   renderNSteps('liveaction', []);
   renderNSteps('postrun', []);
 }
@@ -776,12 +793,16 @@ async function saveInstaller() {
   const stSteps = getNSteps('singletime');
   const stErr = validateNStepList(stSteps, 'SingleTime');
   if (stErr) { showToast(stErr, 'warning'); return; }
+  const suSteps = getNSteps('agentstartup');
+  const suErr = validateNStepList(suSteps, 'Agent Startup');
+  if (suErr) { showToast(suErr, 'warning'); return; }
   const laSteps = getNSteps('liveaction');
   const laErr = validateNStepList(laSteps, 'Live Action');
   if (laErr) { showToast(laErr, 'warning'); return; }
   const laCyclesRaw = document.getElementById('la-cycles').value;
   const laWaitRaw = document.getElementById('la-wait').value;
   const singletime_setup = stSteps.length ? { steps: stSteps.map(cleanNStep) } : null;
+  const agent_startup = suSteps.length ? { steps: suSteps.map(cleanNStep) } : null;
   let live_action = null;
   if (laSteps.length) {
     const cycles = laCyclesRaw ? parseInt(laCyclesRaw, 10) : 1;
@@ -851,6 +872,7 @@ async function saveInstaller() {
     status_command: document.getElementById('installer-status-cmd').value,
     command_timeout_sec: tmo ? parseInt(tmo, 10) : null,
     singletime_setup: singletime_setup,
+    agent_startup: agent_startup,
     live_action: live_action,
     post_run_step: post_run_step,
   };

@@ -964,6 +964,12 @@ class AgentInstallerORM(Base):
     # AGENT_SETUP_AND_LIVE_ACTION_DESIGN.md.
     singletime_setup = Column(JSON, nullable=True)
     live_action = Column(JSON, nullable=True)
+    # Agent Startup (runs on the target AFTER EACH snapshot revert, before every
+    # load-test cycle, to start/enable the agent service). The test snapshot is
+    # disk-only (memory=False) so a service that isn't set to auto-start comes
+    # back dead after revert; these steps bring it up before capture. Same
+    # {"steps": [<step>...]} shape as singletime_setup.
+    agent_startup = Column(JSON, nullable=True)
     # Post-Test Report: one optional step (command or pasted script) that runs
     # ON THE ORCHESTRATOR after the load test, prints a JSON object on stdout.
     # Single <step> dict, where forced to 'orchestrator'. The captured JSON is

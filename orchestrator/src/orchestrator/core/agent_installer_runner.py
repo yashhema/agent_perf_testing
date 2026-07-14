@@ -1178,6 +1178,20 @@ def validate_singletime_setup(cfg: Any) -> None:
     validate_steps(cfg.get("steps"))
 
 
+def validate_agent_startup(cfg: Any) -> None:
+    """Validate the Agent Startup section. Same shape as singletime_setup
+    ({"steps": [<step>...]}); its steps run on the target after each snapshot
+    revert to start the agent before the load test."""
+    if cfg is None:
+        return
+    if not isinstance(cfg, dict):
+        raise CommandValidationError("agent_startup must be an object")
+    extra = set(cfg) - {"steps"}
+    if extra:
+        raise CommandValidationError(f"agent_startup has unknown keys: {sorted(extra)}")
+    validate_steps(cfg.get("steps"))
+
+
 def validate_post_run_step(cfg: Any) -> dict:
     """Validate the Post-Test Report step. It is a SINGLE step dict (command or
     pasted script) that runs on the orchestrator after the load test and prints

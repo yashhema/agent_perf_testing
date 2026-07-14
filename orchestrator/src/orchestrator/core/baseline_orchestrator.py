@@ -2290,6 +2290,16 @@ class BaselineOrchestrator:
         for target_orm, server, loadgen, test_snapshot, compare_snapshot in targets:
             self._set_target_state(session, target_orm, BaselineTargetState.executing)
 
+        # Monitored agents under test in this run (folds child-run agent sets +
+        # per-target tested_agent). Empty for a plain base/OS run -> the Agent
+        # Startup + presence gate below is skipped for base captures.
+        from orchestrator.core.live_action import resolve_run_agent_ids
+        from orchestrator.core.agent_startup import run_agent_startup
+        from orchestrator.services.agent_presence import detect_agent
+        from orchestrator.models.orm import AgentORM
+        run_agent_ids = resolve_run_agent_ids(
+            session, test_run.id, [t[0] for t in targets])
+
         # ── Phase A: Configure emulators + start stats ──
         target_resources = []
         for target_orm, server, loadgen, test_snapshot, compare_snapshot in targets:
@@ -2302,6 +2312,38 @@ class BaselineOrchestrator:
                 orchestrator_url=self._get_orchestrator_url(),
             )
             em_client = EmulatorClient(host=server.ip_address, port=emulator_port)
+
+            # ── Agent Startup + presence gate (agent captures only) ──
+            # The test snapshot is disk-only (memory=False), so after revert an
+            # agent whose service isn't auto-start comes back DEAD. Run each
+            # monitored agent's Agent Startup steps, then hard-verify presence:
+            # a target that should have the agent but doesn't is failed FAST
+            # rather than silently recording 0 stats. Base/OS captures
+            # (tested_agent_id NULL) are skipped.
+            if target_orm.tested_agent_id is not None and run_agent_ids:
+                for aid in run_agent_ids:
+                    ok, reason = run_agent_startup(session, target_exec, server, aid, target_cred)
+                    if not ok:
+                        raise RuntimeError(
+                            f"Agent Startup failed on {server.hostname} for agent "
+                            f"id={aid}: {reason}")
+                for aid in run_agent_ids:
+                    agent_obj = session.get(AgentORM, aid)
+                    if agent_obj is None:
+                        continue
+                    pres = detect_agent(session, target_exec, server, agent_obj)
+                    # matched_rule_ids empty => agent has no detection rule for
+                    # this OS (not expected on this target) => don't gate on it.
+                    if pres.matched_rule_ids and not pres.running:
+                        raise RuntimeError(
+                            f"Agent '{agent_obj.name}' is NOT running on "
+                            f"{server.hostname} after revert to '{test_snapshot.name}' "
+                            f"(and Agent Startup). The snapshot is disk-only — set the "
+                            f"service to auto-start or add Agent Startup steps, then "
+                            f"re-snapshot. Aborting to avoid 0-stat results.\n"
+                            f"{pres.diagnostics}")
+                logger.info("Pre-flight OK on %s: monitored agents running (%s)",
+                            server.hostname, run_agent_ids)
 
             # Configure emulator
             partner_fqdn = "localhost"

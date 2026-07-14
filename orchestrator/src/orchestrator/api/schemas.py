@@ -1163,6 +1163,7 @@ class AgentInstallerCreate(BaseModel):
     status_command: str
     command_timeout_sec: Optional[int] = None
     singletime_setup: Optional[Dict[str, Any]] = None
+    agent_startup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
     # Active version label + the full version history (the list-driven form
@@ -1188,6 +1189,7 @@ class AgentInstallerUpdate(BaseModel):
     status_command: Optional[str] = None
     command_timeout_sec: Optional[int] = None
     singletime_setup: Optional[Dict[str, Any]] = None
+    agent_startup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
     package_version: Optional[str] = Field(default=None, max_length=100)
@@ -1217,6 +1219,7 @@ class AgentInstallerResponse(BaseModel):
     status_command: str
     command_timeout_sec: Optional[int]
     singletime_setup: Optional[Dict[str, Any]] = None
+    agent_startup: Optional[Dict[str, Any]] = None
     live_action: Optional[Dict[str, Any]] = None
     post_run_step: Optional[Dict[str, Any]] = None
     package_version: Optional[str] = None

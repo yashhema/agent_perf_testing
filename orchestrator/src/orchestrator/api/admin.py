@@ -2737,19 +2737,22 @@ def delete_test_draft(draft_id: int, session: Session = Depends(get_session)):
 # ---------------------------------------------------------------------------
 
 def _validate_installer_sections(singletime_setup, live_action, post_run_step=None,
-                                 install_command=None, uninstall_command=None) -> None:
-    """Validate install/uninstall command lists + SingleTime Setup / Live Action
-    / Post-Test Report configs; 400 on bad shape. install_command/uninstall_command
-    are validated only when supplied (None = leave existing unchanged on update)."""
+                                 install_command=None, uninstall_command=None,
+                                 agent_startup=None) -> None:
+    """Validate install/uninstall command lists + SingleTime Setup / Agent Startup
+    / Live Action / Post-Test Report configs; 400 on bad shape.
+    install_command/uninstall_command are validated only when supplied
+    (None = leave existing unchanged on update)."""
     from orchestrator.core.agent_installer_runner import (
         CommandValidationError, validate_live_action, validate_singletime_setup,
-        validate_post_run_step, validate_command_list,
+        validate_post_run_step, validate_command_list, validate_agent_startup,
     )
     try:
         if install_command is not None:
             validate_command_list(install_command)
         validate_command_list(uninstall_command)
         validate_singletime_setup(singletime_setup)
+        validate_agent_startup(agent_startup)
         validate_live_action(live_action)
         validate_post_run_step(post_run_step)
     except CommandValidationError as e:
@@ -2875,7 +2878,8 @@ def create_agent_installer(
 ):
     _validate_installer_sections(data.singletime_setup, data.live_action, data.post_run_step,
                                  install_command=data.install_command,
-                                 uninstall_command=data.uninstall_command)
+                                 uninstall_command=data.uninstall_command,
+                                 agent_startup=data.agent_startup)
     payload = data.model_dump()
     history = payload.pop("package_version_history", None)
     active_label = payload.pop("package_version", None)
@@ -2921,7 +2925,9 @@ def update_agent_installer(
     pr = data.post_run_step if data.post_run_step is not None else obj.post_run_step
     ic = data.install_command if data.install_command is not None else obj.install_command
     uc = data.uninstall_command if data.uninstall_command is not None else obj.uninstall_command
-    _validate_installer_sections(st, la, pr, install_command=ic, uninstall_command=uc)
+    su = data.agent_startup if data.agent_startup is not None else obj.agent_startup
+    _validate_installer_sections(st, la, pr, install_command=ic, uninstall_command=uc,
+                                 agent_startup=su)
     # Version fields are handled separately (date stamping + active sync + JSON
     # serialization), so keep them out of the generic field copy.
     data_dict = data.model_dump(exclude_unset=True)
