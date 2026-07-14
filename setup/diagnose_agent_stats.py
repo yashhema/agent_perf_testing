@@ -38,6 +38,8 @@ Run from the repo root (agent_perf_testing/):
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -54,10 +56,11 @@ from orchestrator.config.settings import load_config                    # noqa: 
 from orchestrator.infra.remote_executor import create_executor         # noqa: E402
 from orchestrator.models.enums import ServerRole                        # noqa: E402
 from orchestrator.models.orm import (                                   # noqa: E402
-    AgentORM, ServerORM, BaselineTestRunTargetORM,
+    AgentORM, ServerORM, BaselineTestRunTargetORM, BaselineExecutionResultORM,
 )
 from orchestrator.services.agent_presence import (                      # noqa: E402
     detect_agent, check_stats_monitoring_ready, capture_agent_process_metrics,
+    resolve_stat_patterns,
 )
 
 
@@ -213,6 +216,89 @@ def diagnose_one(session, credentials, server, agent, show_procs: bool) -> dict:
             pass
 
 
+def _peek_stats_file(path: str, patterns: List[str]) -> dict:
+    """Open a run's stats JSON and count how many process_stats entries match
+    the agent's patterns. This is what the report actually sums per agent."""
+    compiled = []
+    for p in patterns:
+        try:
+            compiled.append(re.compile(p))
+        except re.error:
+            pass
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except Exception as e:
+        return {"error": str(e)}
+    samples = data.get("samples") or []
+    names = {}
+    agent_hits = 0
+    for s in samples:
+        for ps in s.get("process_stats", []) or []:
+            nm = ps.get("name", "")
+            names[nm] = names.get(nm, 0) + 1
+            if any(c.search(nm) for c in compiled):
+                agent_hits += 1
+    return {"samples": len(samples), "distinct_names": names,
+            "agent_procstat_rows": agent_hits}
+
+
+def inspect_run_capture(session, run_id: int, server, agent) -> dict:
+    """What did THIS run actually record for this target/agent? Reads the stored
+    per-target monitor patterns + execution-result rows + stats files -- the
+    ground truth behind the report (distinct from the live check above)."""
+    print(f"\n  -- Step 4: what run {run_id} ACTUALLY captured (stored data) --")
+    tgt = (session.query(BaselineTestRunTargetORM)
+           .filter(BaselineTestRunTargetORM.baseline_test_run_id == run_id,
+                   BaselineTestRunTargetORM.target_id == server.id).first())
+    if tgt is None:
+        _check("target not part of this run", "warn",
+               f"no BaselineTestRunTarget row for run {run_id} / server {server.id}")
+        return {"run_captured": None, "note": "not in run"}
+
+    ta = session.get(AgentORM, tgt.tested_agent_id) if tgt.tested_agent_id else None
+    _check("run's tested_agent for this target",
+           "ok" if (ta and ta.id == agent.id) else "warn",
+           f"tested_agent_id={tgt.tested_agent_id} "
+           f"({ta.name if ta else 'NULL'}); checking against '{agent.name}'"
+           + ("" if (ta and ta.id == agent.id)
+              else "  <-- MISMATCH: run attributes stats to a DIFFERENT agent"))
+    _check("stored service_monitor_patterns (sent to emulator at run time)",
+           "ok" if tgt.service_monitor_patterns else "fail",
+           str(tgt.service_monitor_patterns) if tgt.service_monitor_patterns
+           else "EMPTY -> emulator recorded NOTHING for this target in the run")
+
+    patterns, _src = resolve_stat_patterns(session, agent, server)
+    rows = (session.query(BaselineExecutionResultORM)
+            .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id,
+                    BaselineExecutionResultORM.server_id == server.id)
+            .order_by(BaselineExecutionResultORM.load_profile_id,
+                      BaselineExecutionResultORM.cycle).all())
+    if not rows:
+        _check("execution-result rows for this target", "fail",
+               "NONE -> this target produced no results in the run.")
+        return {"run_captured": False, "note": "no exec rows"}
+
+    any_capture = False
+    for er in rows:
+        tag = "ok" if (er.cpu_avg or 0) > 0 else "fail"
+        peek = _peek_stats_file(er.stats_path, patterns) if er.stats_path else {"error": "no stats_path"}
+        if "error" in peek:
+            peekstr = f"stats file: {peek['error']}"
+        else:
+            hits = peek["agent_procstat_rows"]
+            any_capture = any_capture or hits > 0
+            top = sorted(peek["distinct_names"].items(), key=lambda kv: -kv[1])[:6]
+            peekstr = (f"stats file: {peek['samples']} samples, "
+                       f"{hits} process_stats rows match {patterns}; "
+                       f"names seen: {', '.join(n for n, _ in top) or '(none)'}")
+        _check(f"LP={er.load_profile_id} cycle={er.cycle} status={er.status} "
+               f"cpu_avg={er.cpu_avg} mem_avg={er.mem_avg}", tag, peekstr)
+
+    return {"run_captured": any_capture,
+            "note": "" if any_capture else "run recorded 0 agent process_stats"}
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -257,17 +343,32 @@ def main() -> int:
                                  "nprocs": 0, "captured": False, "note": "no agent"})
                 continue
             try:
-                verdicts.append(diagnose_one(session, credentials, server, agent, args.show_procs))
+                v = diagnose_one(session, credentials, server, agent, args.show_procs)
             except Exception as e:
                 _check("UNEXPECTED ERROR", "fail", str(e))
-                verdicts.append({"server": server.hostname, "present": None,
-                                 "collection": None, "attribution": None,
-                                 "nprocs": 0, "captured": False, "note": f"error: {e}"})
+                v = {"server": server.hostname, "present": None,
+                     "collection": None, "attribution": None,
+                     "nprocs": 0, "captured": False, "note": f"error: {e}"}
+            # Ground truth from the run's stored data (independent of live box).
+            if args.run_id is not None:
+                try:
+                    rc = inspect_run_capture(session, args.run_id, server, agent)
+                    v["run_captured"] = rc.get("run_captured")
+                    if rc.get("note") and not v.get("note"):
+                        v["note"] = rc["note"]
+                except Exception as e:
+                    _check("run-capture inspection error", "warn", str(e))
+            verdicts.append(v)
 
     # ---- summary ----
+    show_run = args.run_id is not None
     _section("SUMMARY  (why only some targets capture)")
-    print(f"  {'server':32s} {'present':8s} {'collect':8s} {'attrib':8s} {'#proc':6s} verdict")
-    print(f"  {'-'*32:32s} {'-'*8:8s} {'-'*8:8s} {'-'*8:8s} {'-'*6:6s} -------")
+    hdr = f"  {'server':32s} {'present':8s} {'collect':8s} {'attrib':8s} {'#proc':6s}"
+    if show_run:
+        hdr += f" {'run_cap':8s}"
+    print(hdr + " verdict (LIVE)")
+    print(f"  {'-'*32:32s} {'-'*8:8s} {'-'*8:8s} {'-'*8:8s} {'-'*6:6s}"
+          + (f" {'-'*8:8s}" if show_run else "") + " -------")
 
     def _b(v):
         return "-" if v is None else ("yes" if v else "NO")
@@ -276,11 +377,19 @@ def main() -> int:
     for v in verdicts:
         if v["captured"]:
             ncap += 1
-        print(f"  {v['server'][:32]:32s} {_b(v['present']):8s} {_b(v['collection']):8s} "
-              f"{_b(v['attribution']):8s} {str(v['nprocs']):6s} "
-              f"{'CAPTURED' if v['captured'] else 'NOT CAPTURED'}"
-              + (f"  ({v['note']})" if v['note'] else ""))
-    print(f"\n  {ncap}/{len(verdicts)} target(s) will capture stats for this agent.")
+        line = (f"  {v['server'][:32]:32s} {_b(v['present']):8s} {_b(v['collection']):8s} "
+                f"{_b(v['attribution']):8s} {str(v['nprocs']):6s}")
+        if show_run:
+            line += f" {_b(v.get('run_captured')):8s}"
+        line += (f" {'CAPTURED' if v['captured'] else 'NOT CAPTURED'}"
+                 + (f"  ({v['note']})" if v.get('note') else ""))
+        print(line)
+    print(f"\n  {ncap}/{len(verdicts)} target(s) would capture LIVE for this agent.")
+    if show_run:
+        print("  run_cap = what run actually recorded (stored process_stats). LIVE=yes")
+        print("  but run_cap=NO means the box is fine NOW but the run's snapshot/config")
+        print("  (stored service_monitor_patterns, tested_agent, or a Tanium-less snapshot)")
+        print("  was not -> re-snapshot with the agent running, or fix the run config.")
     print("  A 'NO' in collect = emulator records nothing (fix the agent's "
           "detection-rule service_regex/os_regex to match this box).")
     return 0
