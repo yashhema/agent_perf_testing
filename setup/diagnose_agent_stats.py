@@ -34,6 +34,7 @@ Run from the repo root (agent_perf_testing/):
     python setup/diagnose_agent_stats.py --run-id 44
     python setup/diagnose_agent_stats.py --hosts 0019,0015,0006,0007
     python setup/diagnose_agent_stats.py --agent falcon --show-procs
+    python setup/diagnose_agent_stats.py --hosts 0008 --run-startup   # live-test Agent Startup, no revert
 """
 from __future__ import annotations
 
@@ -127,7 +128,8 @@ def select_targets(session, args) -> List[tuple]:
             .order_by(ServerORM.hostname).all()]
 
 
-def diagnose_one(session, credentials, server, agent, show_procs: bool) -> dict:
+def diagnose_one(session, credentials, server, agent, show_procs: bool,
+                 run_startup: bool = False) -> dict:
     os_family = server.os_family.value if server.os_family else "linux"
     _section(f"{server.hostname}  (id={server.id}, {server.ip_address}, {os_family})  "
              f"agent='{agent.name}' (id={agent.id})")
@@ -167,6 +169,34 @@ def diagnose_one(session, credentials, server, agent, show_procs: bool) -> dict:
         if not pres.running:
             # the diagnostics trace explains WHY (no rule / os_regex miss / not running)
             _check("presence diagnostics", "info", pres.diagnostics)
+
+        # ---- Step 1b: run Agent Startup steps LIVE (no revert) + re-check ----
+        # Lets an operator validate the installer's Agent Startup command starts
+        # the agent, exactly as the run would after a revert -- but on the live
+        # box, no snapshot revert. Windows command steps run in cmd.exe (use
+        # sc/net start), Linux in bash (systemctl start).
+        if run_startup:
+            print("\n  -- Step 1b: run Agent Startup steps (no revert) + re-check --")
+            from orchestrator.core.agent_startup import run_agent_startup, _pick_installer
+            inst = _pick_installer(session, agent.id, server)
+            steps = ((inst.agent_startup or {}).get("steps")
+                     if (inst and isinstance(inst.agent_startup, dict)) else None)
+            if not steps:
+                _check("Agent Startup steps defined", "warn",
+                       "none for this agent/OS — add them in the installer's "
+                       "'Agent Startup' section (or start the service manually).")
+            else:
+                _check(f"Agent Startup steps defined: {len(steps)}", "info")
+                ok, reason = run_agent_startup(session, executor, server, agent.id, cred)
+                _check("ran Agent Startup steps", "ok" if ok else "fail",
+                       reason or "steps executed (exit 0)")
+                pres = detect_agent(session, executor, server, agent)
+                verdict["present"] = pres.running
+                _check(f"{agent.name} running AFTER startup",
+                       "ok" if pres.running else "fail",
+                       f"evidence: {pres.evidence}" if pres.running
+                       else "still NOT running — check the command/shell (Windows "
+                            "command steps run in cmd.exe, NOT PowerShell) and creds.")
 
         # ---- Step 2: STATS CAPTURE (two gates) ----
         print("\n  -- Step 2: will stats be captured + attributed? --")
@@ -311,6 +341,10 @@ def main() -> int:
     p.add_argument("--servers", default=None, help="explicit server ids, comma-separated")
     p.add_argument("--hosts", default=None, help="hostname/ip substrings, comma-separated")
     p.add_argument("--show-procs", action="store_true", help="always dump the raw process table")
+    p.add_argument("--run-startup", action="store_true",
+                   help="LIVE-TEST the installer's Agent Startup steps on the target "
+                        "(no revert): run them, then re-check the agent is running. "
+                        "This RUNS the startup commands on the box.")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -343,7 +377,8 @@ def main() -> int:
                                  "nprocs": 0, "captured": False, "note": "no agent"})
                 continue
             try:
-                v = diagnose_one(session, credentials, server, agent, args.show_procs)
+                v = diagnose_one(session, credentials, server, agent, args.show_procs,
+                                 run_startup=args.run_startup)
             except Exception as e:
                 _check("UNEXPECTED ERROR", "fail", str(e))
                 v = {"server": server.hostname, "present": None,
