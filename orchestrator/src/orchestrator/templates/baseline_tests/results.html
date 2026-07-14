@@ -47,6 +47,13 @@
       <i class="bi bi-cpu me-1"></i>Captured Processes
     </button>
   </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="tab-logs-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-logs" type="button" role="tab"
+            onclick="loadLogsTab()">
+      <i class="bi bi-file-earmark-text me-1"></i>Logs
+    </button>
+  </li>
 </ul>
 
 <div class="tab-content">
@@ -330,6 +337,33 @@
     </div>
   </div>
 </div><!-- /tab-captured -->
+
+<!-- ====================================================================== -->
+<!-- TAB 5 — Logs (download install & execution logs; no SSH needed)          -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade" id="tab-logs" role="tabpanel">
+  <div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+      <h6 class="mb-0"><i class="bi bi-file-earmark-text me-1"></i>Run logs</h6>
+      <div class="d-flex gap-2">
+        <input type="text" id="logs-filter" class="form-control form-control-sm"
+               style="width:220px" placeholder="filter (step, server, file…)"
+               oninput="renderLogsTab()">
+        <button type="button" id="logs-reload" class="btn btn-sm btn-outline-secondary"
+                onclick="loadLogsTab(true)"><i class="bi bi-arrow-clockwise"></i> Reload</button>
+      </div>
+    </div>
+    <div class="card-body">
+      <p class="text-muted small mb-2">
+        Every log this run produced, grouped into <strong>Install &amp; Setup</strong>
+        (download / install / status / SingleTime / Agent Startup / verify-running)
+        and <strong>Execution</strong> (JMeter log, JTL, emulator stats). Download any
+        file directly — no need to log in to the machine.
+      </p>
+      <div id="logs-content"><div class="text-muted">Click the Logs tab to load…</div></div>
+    </div>
+  </div>
+</div><!-- /tab-logs -->
 
 </div><!-- /tab-content -->
 
@@ -1246,6 +1280,97 @@ async function loadCapturedProcesses() {
     renderCapturedProcesses(data);
   } catch (e) {
     box.innerHTML = `<div class="text-danger">${escHtml(e.message)}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Logs tab — list + download install & execution logs (no SSH).
+// ---------------------------------------------------------------------------
+let _logsData = null;
+const _LOGS_CAT_ORDER = ['Install & Setup', 'Execution'];
+
+function _fmtBytes(n) {
+  if (n == null) return '-';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+async function loadLogsTab(force) {
+  if (_logsData && !force) { renderLogsTab(); return; }
+  const el = document.getElementById('logs-content');
+  el.innerHTML = '<div class="text-muted">Loading…</div>';
+  try {
+    const d = await API.get('/api/baseline-tests/' + RUN_ID + '/logs');
+    _logsData = d.logs || [];
+    renderLogsTab();
+  } catch (e) {
+    el.innerHTML = '<div class="text-danger">Failed to load logs: ' + escHtml(e.message) + '</div>';
+  }
+}
+
+function renderLogsTab() {
+  const el = document.getElementById('logs-content');
+  if (!_logsData) return;
+  const q = (document.getElementById('logs-filter').value || '').toLowerCase();
+  const rows = _logsData.filter(r => !q ||
+    [r.step, r.label, r.filename, r.server, r.agent].some(
+      v => v && String(v).toLowerCase().includes(q)));
+  if (!rows.length) {
+    el.innerHTML = '<div class="text-muted">No logs' + (q ? ' match the filter.' :
+      ' found on disk for this run yet.') + '</div>';
+    return;
+  }
+  let html = '';
+  for (const cat of _LOGS_CAT_ORDER) {
+    const inCat = rows.filter(r => r.category === cat);
+    if (!inCat.length) continue;
+    // group by step within the category
+    const steps = {};
+    inCat.forEach(r => { (steps[r.step] = steps[r.step] || []).push(r); });
+    html += `<h6 class="mt-3 mb-2"><i class="bi bi-folder2-open me-1"></i>${escHtml(cat)}
+             <span class="badge bg-secondary">${inCat.length}</span></h6>`;
+    for (const step of Object.keys(steps)) {
+      const grp = steps[step];
+      html += `<div class="fw-semibold small text-muted mt-2 mb-1">${escHtml(grp[0].label || step)}</div>`;
+      html += '<div class="table-responsive"><table class="table table-sm table-hover mb-2"><thead class="table-light">'
+        + '<tr><th>File</th><th>Server</th><th>Agent</th><th>LP/Cycle</th><th>Size</th><th>Modified (UTC)</th><th></th></tr></thead><tbody>';
+      grp.forEach(r => {
+        const lpc = (r.lp != null ? ('LP' + r.lp) : '') + (r.cycle != null ? (' / c' + r.cycle) : '');
+        html += `<tr>
+          <td class="font-monospace small">${escHtml(r.filename)}</td>
+          <td class="small">${escHtml(r.server || (r.server_id != null ? ('#' + r.server_id) : '-'))}</td>
+          <td class="small">${escHtml(r.agent || '-')}</td>
+          <td class="small">${escHtml(lpc || '-')}</td>
+          <td class="small">${_fmtBytes(r.size_bytes)}</td>
+          <td class="small">${escHtml((r.modified || '').replace('T', ' ').replace('Z', ''))}</td>
+          <td><button class="btn btn-sm btn-outline-primary py-0"
+                onclick="downloadLog('${r.ref}')">
+                <i class="bi bi-download"></i></button></td>
+        </tr>`;
+      });
+      html += '</tbody></table></div>';
+    }
+  }
+  el.innerHTML = html;
+}
+
+async function downloadLog(ref) {
+  const entry = (_logsData || []).find(x => x.ref === ref);
+  const filename = entry ? entry.filename : 'log.txt';
+  try {
+    const tok = localStorage.getItem('auth_token');
+    const resp = await fetch(`/api/baseline-tests/${RUN_ID}/logs/download?ref=${encodeURIComponent(ref)}`,
+      { headers: tok ? { 'Authorization': 'Bearer ' + tok } : {} });
+    if (!resp.ok) { alert('Download failed (' + resp.status + ')'); return; }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert('Download error: ' + e.message);
   }
 }
 

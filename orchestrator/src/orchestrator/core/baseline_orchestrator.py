@@ -2321,8 +2321,15 @@ class BaselineOrchestrator:
             # rather than silently recording 0 stats. Base/OS captures
             # (tested_agent_id NULL) are skipped.
             if target_orm.tested_agent_id is not None and run_agent_ids:
+                # Persist Agent Startup step output + presence-gate diagnostics
+                # under results/<run>/preflight/ so they show in the Logs tab.
+                preflight_dir = (Path(self._config.results_dir) / str(test_run.id)
+                                 / "preflight" / f"server_{server.id}")
+                preflight_dir.mkdir(parents=True, exist_ok=True)
                 for aid in run_agent_ids:
-                    ok, reason = run_agent_startup(session, target_exec, server, aid, target_cred)
+                    ok, reason = run_agent_startup(
+                        session, target_exec, server, aid, target_cred,
+                        log_dir=preflight_dir / f"agent_startup_{aid}")
                     if not ok:
                         raise RuntimeError(
                             f"Agent Startup failed on {server.hostname} for agent "
@@ -2332,6 +2339,11 @@ class BaselineOrchestrator:
                     if agent_obj is None:
                         continue
                     pres = detect_agent(session, target_exec, server, agent_obj)
+                    try:
+                        (preflight_dir / f"presence_{aid}_{agent_obj.name}.txt").write_text(
+                            pres.diagnostics or "", encoding="utf-8", errors="replace")
+                    except Exception:
+                        pass
                     # matched_rule_ids empty => agent has no detection rule for
                     # this OS (not expected on this target) => don't gate on it.
                     if pres.matched_rule_ids and not pres.running:

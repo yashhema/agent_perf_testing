@@ -4,10 +4,14 @@ Create, list, get, start baseline-compare test runs.
 Also provides snapshot management endpoints for servers.
 """
 
+import base64
+import os
 import threading
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from orchestrator.api.schemas import (
@@ -446,6 +450,146 @@ def get_baseline_comparison_results(run_id: int, session: Session = Depends(get_
         ComparisonResultORM.baseline_test_run_id == run_id,
     ).all()
     return results
+
+
+# ===========================================================================
+# Logs browser — list + download every log for a run without SSHing to a box.
+# Two categories: "Install & Setup" (artifacts/batch_logs from the grouped-test
+# install phase) and "Execution" (results_dir/<run>/... jmeter/jtl/stats).
+# ===========================================================================
+
+# install-step dir name -> friendly label
+_INSTALL_STEP_LABELS = {
+    "download_agent": "Download agent package",
+    "extract_agent": "Extract agent package",
+    "download_script": "Download script package",
+    "extract_script": "Extract script package",
+    "install": "Install steps",
+    "status_check": "Status command (post-install)",
+    "singletime_setup": "SingleTime Setup",
+    "agent_startup": "Agent Startup",
+    "verify_running": "Verify agent running (pre-snapshot)",
+    "uninstall": "Uninstall steps",
+}
+_INSTALL_STEP_KEYS = list(_INSTALL_STEP_LABELS.keys())
+
+
+def _run_log_roots(session, run_id: int):
+    """{root_key: Path} of the log roots for this run. 'exec' = execution logs;
+    'install:<batch_id>' = the grouped-test install logs it descends from."""
+    from orchestrator.app import app_config
+    roots = {"exec": Path(app_config.results_dir) / str(run_id)}
+    from orchestrator.models.orm import TestBatchChildRunORM
+    for link in (session.query(TestBatchChildRunORM)
+                 .filter(TestBatchChildRunORM.baseline_test_run_id == run_id).all()):
+        roots[f"install:{link.batch_id}"] = Path("artifacts") / "batch_logs" / str(link.batch_id)
+    return roots
+
+
+def _classify(root_key: str, rel: str, hostmap, agentmap) -> dict:
+    """Build a log entry (category/step/label + parsed server/agent/lp/cycle)."""
+    import re
+    parts = rel.replace("\\", "/").split("/")
+    name = parts[-1]
+    server = agent = lp = cycle = None
+    if root_key == "exec":
+        category = "Execution"
+        m = re.search(r"server[_-](\d+)", rel)
+        if m:
+            server = int(m.group(1))
+        m = re.search(r"lp(\d+)_cycle(\d+)", name)
+        if m:
+            lp, cycle = int(m.group(1)), int(m.group(2))
+        low = name.lower()
+        if low.endswith("_jmeter.log") or low == "jmeter.log":
+            step, label = "jmeter", "JMeter log"
+        elif low.endswith(".jtl"):
+            step, label = "jtl", "JMeter results (JTL)"
+        elif "stats" in low and low.endswith(".json"):
+            step, label = "stats", "Emulator stats (per-agent CPU/mem)"
+        elif "ops_sequence" in low or "ops_sequences" in rel:
+            step, label = "ops", "Ops sequence (JMeter input)"
+        elif "preflight" in rel.lower() or "agent_startup" in low:
+            step, label = "agent_startup", "Agent Startup / pre-flight (this run)"
+        else:
+            step, label = "other", name
+    else:
+        category = "Install & Setup"
+        # batch_logs/<batch>/<server>/<agent_set>/<agent>/<step>/<attempt>/file
+        if len(parts) >= 1 and parts[0].isdigit():
+            server = int(parts[0])
+        if len(parts) >= 3 and parts[2].isdigit():
+            agent = int(parts[2])
+        step = next((p for p in parts if p in _INSTALL_STEP_LABELS), None)
+        if step is None:
+            step = "other"
+            label = name
+        else:
+            label = _INSTALL_STEP_LABELS[step]
+    return {
+        "category": category, "step": step, "label": label, "filename": name,
+        "server_id": server, "server": hostmap.get(server) if server else None,
+        "agent_id": agent, "agent": agentmap.get(agent) if agent else None,
+        "lp": lp, "cycle": cycle,
+    }
+
+
+@router.get("/{run_id}/logs")
+def list_run_logs(run_id: int, session: Session = Depends(get_session)):
+    """Categorized list of every on-disk log for the run (Install & Setup +
+    Execution), each with an opaque `ref` to download via /logs/download."""
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Test run not found")
+    from datetime import datetime
+    hostmap = {s.id: s.hostname for s in session.query(ServerORM).all()}
+    agentmap = {a.id: a.name for a in session.query(AgentORM).all()}
+    roots = _run_log_roots(session, run_id)
+    logs = []
+    for root_key, root in roots.items():
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(root))
+            entry = _classify(root_key, rel, hostmap, agentmap)
+            st = path.stat()
+            entry["size_bytes"] = st.st_size
+            entry["modified"] = datetime.utcfromtimestamp(st.st_mtime).isoformat() + "Z"
+            entry["ref"] = base64.urlsafe_b64encode(
+                f"{root_key}|{rel}".encode("utf-8")).decode("ascii")
+            logs.append(entry)
+    logs.sort(key=lambda e: (e["category"], e["step"], e.get("server_id") or 0,
+                             e.get("lp") or 0, e.get("cycle") or 0, e["filename"]))
+    return {"run_id": run_id, "count": len(logs), "logs": logs}
+
+
+@router.get("/{run_id}/logs/download")
+def download_run_log(run_id: int, ref: str, session: Session = Depends(get_session)):
+    """Stream a single log file. `ref` is the opaque token from /logs; the
+    resolved path is verified to stay inside this run's log roots (no traversal)."""
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Test run not found")
+    try:
+        decoded = base64.urlsafe_b64decode(ref.encode("ascii")).decode("utf-8")
+        root_key, rel = decoded.split("|", 1)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Bad log ref")
+    roots = _run_log_roots(session, run_id)
+    root = roots.get(root_key)
+    if root is None:
+        raise HTTPException(status_code=404, detail="Unknown log root for this run")
+    # Path-containment: resolved file must live under the (resolved) root.
+    root_real = os.path.realpath(str(root))
+    target_real = os.path.realpath(os.path.join(root_real, rel))
+    if os.path.commonpath([root_real, target_real]) != root_real:
+        raise HTTPException(status_code=400, detail="Invalid log path")
+    if not os.path.isfile(target_real):
+        raise HTTPException(status_code=404, detail="Log file not found")
+    return FileResponse(target_real, filename=os.path.basename(target_real),
+                        media_type="application/octet-stream")
 
 
 # ===========================================================================
