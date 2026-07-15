@@ -534,16 +534,19 @@ def snapshot_revert_check(session, credentials, server, agent, installer, cred,
     snap_name = f"verify-revertcheck-{server.hostname}-{ts}"
     _info(f"Taking snapshot '{snap_name}' of the current installed state "
           "(disk-only / memory=False -- identical to the real test)...")
-    result = provider.create_snapshot(
+    # create_snapshot returns the provider ref DICT (snapshot_name /
+    # snapshot_moref_id / snapshot_id) — restore_snapshot & delete_snapshot both
+    # expect that dict, NOT the extracted id string.
+    snap_ref = provider.create_snapshot(
         server.server_infra_ref, snapshot_name=snap_name,
         description="verify_agent_installer snapshot-revert-check (temporary)")
-    provider_ref = (result.get("snapshot_moref_id") or result.get("snapshot_id")
-                    or result.get("snapshot_name"))
-    _ok(f"snapshot created (provider_ref={provider_ref!r})")
+    ref_disp = (snap_ref.get("snapshot_moref_id") or snap_ref.get("snapshot_id")
+                or snap_ref.get("snapshot_name"))
+    _ok(f"snapshot created (ref={ref_disp!r})")
 
     try:
         _info("Reverting to that snapshot -- exactly what baseline_orchestrator does...")
-        new_ip = provider.restore_snapshot(server.server_infra_ref, provider_ref)
+        new_ip = provider.restore_snapshot(server.server_infra_ref, snap_ref)
         provider.wait_for_vm_ready(server.server_infra_ref)
         if new_ip and new_ip != server.ip_address:
             _info(f"IP changed on revert: {server.ip_address} -> {new_ip}")
@@ -600,11 +603,11 @@ def snapshot_revert_check(session, credentials, server, agent, installer, cred,
                   "section (or set the service to auto-start + re-snapshot).")
     finally:
         if keep_snapshot:
-            _info(f"--keep-snapshot: leaving '{snap_name}' (provider_ref={provider_ref!r}) "
+            _info(f"--keep-snapshot: leaving '{snap_name}' (ref={ref_disp!r}) "
                   "on the hypervisor; delete it manually when done.")
         else:
             try:
-                provider.delete_snapshot(server.server_infra_ref, provider_ref)
+                provider.delete_snapshot(server.server_infra_ref, snap_ref)
                 _ok(f"cleanup: deleted temporary snapshot '{snap_name}'")
             except Exception as e:
                 _warn(f"could not delete snapshot '{snap_name}': {e} -- delete it manually")
