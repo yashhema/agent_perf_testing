@@ -1713,7 +1713,12 @@ def main():
         if srevert_check:
             snapshot_revert_check(session, credentials, server, agent, installer,
                                   cred, cred_path, executor_box, os_family, keep_snapshot)
-            executor = executor_box[0]  # rebuilt inside after the revert
+            _section("RESULT")
+            _ok("snapshot-revert-check complete. Remaining stages (stats readiness, "
+                "Live Action, and UNINSTALL) are SKIPPED for this mode — the box is "
+                "left in the REVERTED state so you can inspect the agent yourself.")
+            _info(f"Transcript: {run_root / 'transcript.log'}")
+            return 0
 
         # -------- stats-collection readiness (BEFORE Live Action) --------
         # Both gates (collection + attribution) via the SAME functions the real
