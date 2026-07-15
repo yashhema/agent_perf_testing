@@ -2319,14 +2319,17 @@ class BaselineOrchestrator:
             # monitored agent's Agent Startup steps, then hard-verify presence:
             # a target that should have the agent but doesn't is failed FAST
             # rather than silently recording 0 stats. Base/OS captures
-            # (tested_agent_id NULL) are skipped.
+            # captures have run_agent_ids empty and are skipped. NOTE: in
+            # baseline-compare the per-target tested_agent_id is None — the
+            # agents come from the run's subgroup (run_agent_ids), so we gate on
+            # run_agent_ids, NOT tested_agent_id (which was wrong and skipped).
             logger.info(
-                "PREFLIGHT GATE [build=agent_startup] reached for %s: "
+                "PREFLIGHT GATE [build=agent_startup2] reached for %s: "
                 "tested_agent_id=%s run_agent_ids=%s -> %s",
                 server.hostname, target_orm.tested_agent_id, run_agent_ids,
-                "RUN startup+presence" if (target_orm.tested_agent_id is not None and run_agent_ids)
-                else "SKIP (base/OS capture, or run has no agents)")
-            if target_orm.tested_agent_id is not None and run_agent_ids:
+                "RUN startup+presence" if run_agent_ids
+                else "SKIP (run has no agents -> base/OS capture)")
+            if run_agent_ids:
                 # Persist Agent Startup step output + presence-gate diagnostics
                 # under results/<run>/preflight/ so they show in the Logs tab.
                 preflight_dir = (Path(self._config.results_dir) / str(test_run.id)
