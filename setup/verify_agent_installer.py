@@ -586,7 +586,8 @@ def snapshot_revert_check(session, credentials, server, agent, installer, cred,
         if su:
             _info("Running the installer's Agent Startup steps to see if they recover it...")
             r = run_step_list(
-                su, log_dir=None, timeout_sec=installer.command_timeout_sec or 120,
+                su, executor=ex, log_dir=None,
+                timeout_sec=installer.command_timeout_sec or 120,
                 **_param_injection_kwargs(session, server, agent, cred, cred_path))
             _render_step_executions(r.executions, "agent_startup (recover)")
             pres2 = detect_agent(session, ex, server, agent)
