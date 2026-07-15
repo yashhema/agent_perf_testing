@@ -52,8 +52,18 @@ verdict. A full transcript plus per-step log artifacts are persisted
 under ~/.verify_agent_installer_runs/<timestamp>/ (per-user home, so
 sudo runs don't leave root-owned dirs in the repo).
 
+Flags (this script is interactive; these are read from argv):
+    --snapshot-revert-check   after install+verify, snapshot the installed state,
+                              REVERT to it, and re-check the agent -- reproduces
+                              the real test's disk-only revert and catches
+                              "installed but not auto-start" (e.g. Tanium comes
+                              back stopped) before a real run. Temporary snapshot
+                              is deleted afterwards.
+    --keep-snapshot           keep that temporary snapshot instead of deleting it.
+
 Usage:
     python verify_agent_installer.py
+    python verify_agent_installer.py --snapshot-revert-check   # mode 1/2/4
 """
 
 from __future__ import annotations
@@ -494,6 +504,110 @@ def revert_to_os(session, credentials, server, snap):
         )
     _ok("Revert complete, server reachable.")
     return provider
+
+
+def snapshot_revert_check(session, credentials, server, agent, installer, cred,
+                          cred_path, executor_box, os_family, keep_snapshot):
+    """Reproduce the REAL test's disk-only-snapshot round trip on the installed
+    box: snapshot the current (installed+running) state, REVERT to it, then
+    re-check whether the agent is still running -- catching "installed but not
+    set to auto-start" (e.g. Tanium comes back stopped while CrowdStrike, which
+    is Automatic, comes back running) BEFORE a real run ever does. Cleans up the
+    snapshot afterwards (unless keep_snapshot)."""
+    from datetime import datetime
+    from orchestrator.core.baseline_execution import wait_for_ssh
+    from orchestrator.infra.hypervisor import create_hypervisor_provider
+    from orchestrator.infra.remote_executor import create_executor
+    from orchestrator.models.orm import LabORM
+    from orchestrator.core.agent_installer_runner import run_step_list
+    from orchestrator.services.agent_presence import detect_agent, enumerate_processes
+
+    _section("Stage: snapshot-revert-check (reproduce the real test's disk-only revert)")
+    lab = session.get(LabORM, server.lab_id)
+    hyp_cred = credentials.get_hypervisor_credential(lab.hypervisor_type.value)
+    provider = create_hypervisor_provider(
+        hypervisor_type=lab.hypervisor_type.value,
+        url=lab.hypervisor_manager_url, port=lab.hypervisor_manager_port,
+        credential=hyp_cred)
+
+    ts = datetime.now().strftime("%Y%m%d%H%M%S")
+    snap_name = f"verify-revertcheck-{server.hostname}-{ts}"
+    _info(f"Taking snapshot '{snap_name}' of the current installed state "
+          "(disk-only / memory=False -- identical to the real test)...")
+    result = provider.create_snapshot(
+        server.server_infra_ref, snapshot_name=snap_name,
+        description="verify_agent_installer snapshot-revert-check (temporary)")
+    provider_ref = (result.get("snapshot_moref_id") or result.get("snapshot_id")
+                    or result.get("snapshot_name"))
+    _ok(f"snapshot created (provider_ref={provider_ref!r})")
+
+    try:
+        _info("Reverting to that snapshot -- exactly what baseline_orchestrator does...")
+        new_ip = provider.restore_snapshot(server.server_infra_ref, provider_ref)
+        provider.wait_for_vm_ready(server.server_infra_ref)
+        if new_ip and new_ip != server.ip_address:
+            _info(f"IP changed on revert: {server.ip_address} -> {new_ip}")
+            server.ip_address = new_ip
+        wait_for_ssh(server.ip_address, os_family=os_family, timeout_sec=180)
+        _ok("reverted + reachable.")
+        try:
+            executor_box[0].close()
+        except Exception:
+            pass
+        executor_box[0] = create_executor(
+            os_family=os_family, host=server.ip_address,
+            username=cred.username, password=cred.password)
+        ex = executor_box[0]
+
+        # THE KEY CHECK — is the agent running AFTER the revert?
+        pres = detect_agent(session, ex, server, agent)
+        if pres.running:
+            _ok(f"AFTER REVERT: {agent.name} is RUNNING ({pres.evidence}) -> it survives "
+                "a disk-only revert; a real run WILL capture it.")
+            return
+        _fail(
+            f"AFTER REVERT: {agent.name} is NOT running -- the real-test failure "
+            "reproduced right here.",
+            detail="A disk-only snapshot doesn't preserve the running process; the "
+                   "service isn't set to auto-start. (A peer agent that comes back "
+                   "running has its service = Automatic.)",
+            hint="fill this installer's 'Agent Startup' section with the start command, "
+                 "or set the service to auto-start at install and re-snapshot.")
+        _emit("  process table after revert (is it installed-but-stopped?):")
+        for ln in (enumerate_processes(ex, os_family) or "").splitlines()[:40]:
+            _emit(f"    {ln}")
+
+        # If Agent Startup steps exist, prove whether they recover it.
+        su = ((installer.agent_startup or {}).get("steps")
+              if isinstance(installer.agent_startup, dict) else None)
+        if su:
+            _info("Running the installer's Agent Startup steps to see if they recover it...")
+            r = run_step_list(
+                su, log_dir=None, timeout_sec=installer.command_timeout_sec or 120,
+                **_param_injection_kwargs(session, server, agent, cred, cred_path))
+            _render_step_executions(r.executions, "agent_startup (recover)")
+            pres2 = detect_agent(session, ex, server, agent)
+            if pres2.running:
+                _ok(f"After Agent Startup: {agent.name} is now RUNNING -> that command "
+                    "FIXES it. Make sure the Agent Startup section is filled for real runs.")
+            else:
+                _fail(f"After Agent Startup: {agent.name} STILL not running -- the startup "
+                      "command didn't work (check shell: Windows uses cmd.exe / sc start; "
+                      "Linux uses systemctl start) or the service name.")
+        else:
+            _warn("No Agent Startup steps defined -> a real run would fail the presence "
+                  "gate here. Add the start command in the installer's Agent Startup "
+                  "section (or set the service to auto-start + re-snapshot).")
+    finally:
+        if keep_snapshot:
+            _info(f"--keep-snapshot: leaving '{snap_name}' (provider_ref={provider_ref!r}) "
+                  "on the hypervisor; delete it manually when done.")
+        else:
+            try:
+                provider.delete_snapshot(server.server_infra_ref, provider_ref)
+                _ok(f"cleanup: deleted temporary snapshot '{snap_name}'")
+            except Exception as e:
+                _warn(f"could not delete snapshot '{snap_name}': {e} -- delete it manually")
 
 
 # ---------------------------------------------------------------------------
@@ -1163,6 +1277,14 @@ def main():
         prepare_only = (mode == 4)
         live_iterate = (mode == 5)
         stats_iterate = (mode == 6)
+        # Optional: after install+verify, snapshot -> revert -> re-check the agent
+        # (reproduces the real test's disk-only revert; catches "installed but
+        # not auto-start"). CLI flags since this script is interactive.
+        srevert_check = "--snapshot-revert-check" in sys.argv
+        keep_snapshot = "--keep-snapshot" in sys.argv
+        if srevert_check:
+            _info("--snapshot-revert-check ON: after install+verify it will snapshot, "
+                  "revert to it, and re-check the agent (reproduces the real run).")
 
         server = choose_server(session)
         agent = choose_agent(session)
@@ -1583,6 +1705,15 @@ def main():
             _info("Installer has no agent_startup - skipping (a run would then "
                   "require the agent service to auto-start after revert, or it "
                   "will fail the new pre-flight presence gate).")
+
+        # -------- (g.7c) snapshot-revert-check (optional; --snapshot-revert-check) --------
+        # Reproduce the real test's disk-only-snapshot round trip: snapshot the
+        # installed state, revert to it, and re-check the agent. Catches
+        # "installed but not auto-start" (Tanium comes back stopped) BEFORE a run.
+        if srevert_check:
+            snapshot_revert_check(session, credentials, server, agent, installer,
+                                  cred, cred_path, executor_box, os_family, keep_snapshot)
+            executor = executor_box[0]  # rebuilt inside after the revert
 
         # -------- stats-collection readiness (BEFORE Live Action) --------
         # Both gates (collection + attribution) via the SAME functions the real
