@@ -34,11 +34,25 @@ _wizard_*.db
 _wizard_*.db-shm
 _wizard_*.db-wal
 
+# Local test/dev SQLite fixtures and backup files (never commit)
+local_test.db
+runbook_test.db
+*.db-shm
+*.db-wal
+*.bak
+
 # Credentials and environment-specific config (keep local only)
 orchestrator/config/credentials.json
 orchestrator/config/agent_parameters.json
 orchestrator/config/orchestrator.yaml
 orchestrator/config/orchestrator_local.yaml
+
+# GCS export/collector secrets and live config (examples ARE tracked)
+orchestrator/config/gcs_export.json
+orchestrator/config/gcp-sa.json
+standalone_collector/config.json
+standalone_collector/agents.json
+standalone_collector/gcp-sa.json
 
 # Generated/temporary output
 !orchestrator/artifacts/jmx/

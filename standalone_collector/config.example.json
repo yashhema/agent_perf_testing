@@ -1,0 +1,30 @@
+{
+  "lab": "euc",
+
+  "test_case": "OfficeProductivity",
+
+  "base_dir": "C:/perf/collected",
+
+  "processes": [
+    "CSFalconService",
+    "CSFalconContainer",
+    "TaniumClient",
+    "vmtoolsd"
+  ],
+
+  "agents_file": "agents.example.json",
+
+  "interval_sec": 5,
+
+  "procyon_dir": "C:/Users/Public/Documents/UL/Procyon/results",
+  "procyon_grace_sec": 900,
+
+  "base_id": null,
+
+  "gcp": {
+    "project_id": "your-project",
+    "bucket": "abc",
+    "prefix": "agentperformancemanagement",
+    "key_file": "gcp-sa.json"
+  }
+}

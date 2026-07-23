@@ -662,14 +662,50 @@ def check_member(executor, server, member, group_name):
             start = member.run_command
         else:
             start = f"nohup bash -lc {member.run_command!r} >/tmp/_vpg_run.log 2>&1 &"
-        executor.execute(start, timeout_sec=30)
+        _info(f"run_command launch: {start}")
+        launch = executor.execute(start, timeout_sec=30)
+        if launch.stdout.strip():
+            for line in launch.stdout.strip().splitlines()[-20:]:
+                print(f"         out| {line}")
+        if launch.stderr.strip():
+            for line in launch.stderr.strip().splitlines()[-20:]:
+                print(f"         err| {line}")
+        if not launch.success:
+            raise CheckFailed(
+                f"run_command launch failed (exit={launch.exit_code}). "
+                f"stderr={launch.stderr.strip()!r}. Fix run_command, or the "
+                f"file/path it references (e.g. extraction placed files in a "
+                f"nested subdir)."
+            )
+        _ok(f"run_command launched (exit={launch.exit_code})")
+
+        # Post-launch visibility probe — dump recently-started processes so the
+        # user can see whether their target binary actually came up, without
+        # needing a hardcoded process-name field on PackageGroupMember.
+        if server.os_family.value == "windows":
+            probe = (
+                'powershell -Command "Get-Process | Where-Object '
+                "{$_.StartTime -gt (Get-Date).AddSeconds(-60)} | "
+                'Sort-Object StartTime | Format-Table Name,Id,StartTime -AutoSize | Out-String"'
+            )
+        else:
+            probe = "ps -eo pid,etime,cmd --sort=-start_time | head -15"
+        proc_result = executor.execute(probe, timeout_sec=15)
+        if proc_result.stdout.strip():
+            _info("Recently-started processes on target:")
+            for line in proc_result.stdout.strip().splitlines()[-20:]:
+                print(f"         ps | {line}")
 
         if member.status_command:
-            liveness_budget_sec = 30
+            liveness_budget_sec = 180
             poll_every_sec = 3
             deadline = time.time() + liveness_budget_sec
             last_result = None
             attempts = 0
+            _info(
+                f"Polling status_command every {poll_every_sec}s for up to "
+                f"{liveness_budget_sec}s: {member.status_command}"
+            )
             while time.time() < deadline:
                 attempts += 1
                 last_result = executor.execute(member.status_command)
@@ -679,6 +715,13 @@ def check_member(executor, server, member, group_name):
                         f"(after ~{attempts * poll_every_sec}s)"
                     )
                     break
+                # Compact per-attempt line so a long silent poll stops being silent.
+                err_snip = (last_result.stderr or "").strip().splitlines()
+                err_tail = err_snip[-1] if err_snip else ""
+                print(
+                    f"         poll#{attempts} exit={last_result.exit_code} "
+                    f"err={err_tail[:120]!r}"
+                )
                 time.sleep(poll_every_sec)
             else:
                 stdout = (last_result.stdout if last_result else "").strip()

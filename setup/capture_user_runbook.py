@@ -6,6 +6,10 @@ Prereqs: orchestrator running on --base-url, a completed OS baseline
 (--parent-id), an agent set containing the primary agent, and an installer
 that matches the baseline servers' OS. A `user`-role account (--username).
 
+For 12_logs_tab.png to be useful, --results-run-id must be a run whose log
+files are STILL ON DISK (the logs list is read from disk, not the DB) —
+otherwise the shot is an empty "No logs found" panel and the script warns.
+
     python setup/capture_user_runbook.py \
         --base-url http://127.0.0.1:8000 \
         --username appuser --password appuser123 \
@@ -160,6 +164,42 @@ def main():
             shot("11_default_charts.png")
         except Exception as e:
             print("  default charts skipped:", e)
+
+        # 12) Logs tab (per-file download buttons; no SSH needed)
+        try:
+            page.click("#tab-logs-btn")
+            # loadLogsTab() fetches /logs on click; wait for the table (or the
+            # "no logs" notice) to replace the placeholder before shooting.
+            page.wait_for_function(
+                "!document.querySelector('#logs-content')"
+                ".textContent.includes('Click the Logs tab')",
+                timeout=15000,
+            )
+            page.wait_for_timeout(1200)
+            shot("12_logs_tab.png")
+            if "No logs" in (page.query_selector("#logs-content").inner_text() or ""):
+                print("  WARNING: 12_logs_tab.png shows an EMPTY logs list — pick a"
+                      " --results-run-id whose logs are still on disk.")
+        except Exception as e:
+            print("  logs tab skipped:", e)
+
+        # 13) Data Export page (Baseline -> Batch -> Individual tree + chips).
+        #     Expand the first baseline so a batch and its individuals show.
+        try:
+            page.goto(f"{base}/data-export")
+            page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(1200)
+            first = page.query_selector("#tree [id^='chev-b-']")
+            if first:
+                first.click()
+                page.wait_for_timeout(500)
+                bt = page.query_selector("#tree [id^='chev-bt-']")
+                if bt:
+                    bt.click()
+                    page.wait_for_timeout(500)
+            shot("13_data_export.png")
+        except Exception as e:
+            print("  data export skipped:", e)
 
         browser.close()
     print("DONE ->", OUT)

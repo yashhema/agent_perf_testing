@@ -366,6 +366,12 @@ async def agent_set_tests(request: Request):
     return templates.TemplateResponse("baseline_tests/agent_set_tests.html", {"request": request})
 
 
+@router.get("/data-export", response_class=HTMLResponse)
+async def data_export(request: Request):
+    """Data Export page — Baseline → Batch → Individual GCS export + status."""
+    return templates.TemplateResponse("baseline_tests/data_export.html", {"request": request})
+
+
 @router.get("/baseline-tests/create", response_class=HTMLResponse)
 async def baseline_test_create(request: Request):
     return templates.TemplateResponse("baseline_tests/create.html", {"request": request})

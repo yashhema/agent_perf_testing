@@ -2701,3 +2701,219 @@ harmless module-level defs.)
   (db-assets), imported by both baseline_orchestrator + services/sequence_generator.
   Verified: deterministic base==test, op mix preserved, ~25% per bracket, pyflakes
   clean. NOTE: existing 35/36 keep random sizes; needs a NEW server-steady run.
+
+2026-07-16  RUNBOOK_User.md: Logs tab + corrected recovery (Resume vs Retry)
+  Docs + capture script only. No app source touched.
+  (1) Verified the Grouped Test version editor end-to-end (no change needed):
+      pvSave (test_batch_form.html:606-630) PUTs package_version_history +
+      package_version -> admin.py:2913 update_agent_installer -> declared in
+      AgentInstallerUpdate (schemas.py:1195-1196, not dropped) ->
+      _apply_version_history/_set_active_from_entry (admin.py:2825-2868) mirror
+      the picked entry into the live ACTIVE columns -> commit. Batch consumes it
+      at run time via _pick_installer (test_batch_worker.py:306) + records at
+      :337-341. So "save -> becomes current -> used by the batch" ALREADY works.
+      Two known gaps left UNFIXED (need approval): (a) Submit without clicking
+      Save version silently drops edits (_pvState is JS-only; batch POST body at
+      test_batch_form.html:407-417 carries no version fields); (b) the batch
+      resolves the installer at RUN time, so a concurrent edit to that installer
+      leaks into an already-submitted batch (no pin-at-submit).
+  (2) FIXED A DOC BUG: old line 166 claimed "Resume - restart a failed run from
+      its last state". FALSE. Batch /resume (admin.py:3327-3336) requires the
+      first non-completed child to be dealt with already and picks up Phase C
+      from the NEXT child; it does not rerun the failed run. The button that
+      restarts a failed run is child-level Retry (baseline_tests/dashboard.html
+      :317 -> POST /{run_id}/retry, baseline_test_runs.py:252) driven by
+      RETRY_RESUME_STATE (baseline_state_machine.py:93). New sections 6.1
+      (button matrix + visibility rules from test_batch_detail.html:238-239) and
+      6.2 (what Retry does: resume point by failed_at_state, LP/cycle preserved,
+      ALL targets reset to pending = per-cycle clean slate; no mid-run fixes).
+  (3) NEW section 8.3 documenting the Logs tab (results.html:51-54,342-366,
+      1287-1375; API baseline_test_runs.py:537 list + :568 download). It was a
+      real, user-facing feature with ZERO documentation. Explicitly states there
+      is NO download-all/zip - single-file only (/api/file-bundle.zip is the
+      emulator source-file pool, unrelated). Also added capability bullets in s1,
+      a Logs/Charts tab pointer in s7, and 8 new troubleshooting rows.
+  (4) capture_user_runbook.py: new step 12 -> 12_logs_tab.png (clicks
+      #tab-logs-btn, waits out the lazy loadLogsTab() fetch, warns when the run
+      has no logs on disk since the list is read from DISK not the DB).
+      pyflakes clean.
+  (5) CAPTURED + REBUILT. 12_logs_tab.png shot from the LIVE app as appuser
+      (real UI, trimmed nav, Logs tab, 17 real files w/ download buttons).
+      docs/RUNBOOK_User.docx rebuilt = 2.85 MB, 12 images, 3 tables, no
+      missing-image warnings; verified via python-docx (headings 6.1/6.2/8.3
+      present, recovery matrix rows intact, H1 clean ASCII).
+      CAVEAT on the screenshot: this local DB has runs 17/20/21/22 but
+      results/ holds dirs from an OLDER DB generation (1043,1044,...), so NO
+      run had logs on disk and the tab rendered empty. To shoot it I copied
+      results/1043 -> results/20, captured, then DELETED results/20 (source
+      1043 intact, 17 files). So the shot is the real UI + real log files, but
+      run-20-page-paired-with-1043-files. Re-shoot on prod if you want a
+      natively-matched run. Also: it shows the "Execution" group only —
+      "Install & Setup" needs a run linked to a batch w/ artifacts/batch_logs.
+      GOTCHA for next time: capture_user_runbook.py writes to
+      agent_perf_testing/docs/runbook_user_screenshots (parents[1]), NOT
+      orchestrator/docs/... — building the docx against the wrong dir silently
+      drops the other 11 images and yields a 372 KB docx instead of 2.85 MB.
+      Build cmd: python setup/build_runbook_docx.py --input
+      orchestrator/docs/RUNBOOK_User.md --output docs/RUNBOOK_User.docx
+      --images-dir docs/runbook_user_screenshots --no-email
+      (docs/ is gitignored -> docx not committed.)
+
+2026-07-22  standalone_collector platform docs (docs-only, no logic change)
+    - standalone_collector/README.md: new section "How the numbers are
+      captured — same as the server lab, per platform": collector mirrors the
+      emulator's psutil mechanics exactly; Linux = run with sudo (emulator runs
+      as root under systemd; /proc/<pid>/io is root-only, else per-agent disk
+      IO reads 0.0; /proc stat|status world-readable so per-agent CPU/mem real
+      even for anti-tamper agents); Windows = run elevated, PPL gap stands;
+      macOS = degraded (no Process.io_counters -> per-agent disk always 0.0,
+      sudo needed, no Procyon) — not a supported lab platform; network is
+      system-wide only on every platform.
+    - standalone_collector/collect_stats.py: same content condensed into a
+      "Platform notes" block in the module docstring. Docstring-only edit;
+      pyflakes + py_compile clean.
+
+2026-07-22  setup/export_to_gcs.py -- server-side GCS exporter (NEW files only)
+    - NEW setup/export_to_gcs.py: exports results/<run>/server_<id>/{stats,jtl}
+      to the common bucket layout (COMMON_STORAGE_DECISIONS 2.1):
+      server/<template>/<baseline/<runid> | <agent>/<version>>/<host>/
+      {stats,transactions}/ + generated _run_manifest.json + _EXPORT_COMPLETE
+      per host. Dry run by default (--execute to upload); collector-parity
+      guards: baseline never overwritten without --force, agent run refused
+      without parent_run_id, host refused when version unresolvable.
+      Version resolved per (run,server): test_batch_child_runs.agent_set_id ->
+      test_batch_server_snapshot_status.installed_package_versions[main_agent_id]
+      (truth), fallback = discovered target.agent_versions probe (source
+      recorded in manifest). Calibration JTLs excluded BY PATH (only flat
+      jtl/ + stats/ read; logs/ components refused).
+      EXPORT TRACKING (new requirement): every --execute appends
+      {exported_at_utc, bucket, roots, files, bytes} to
+      results/<run>/_gcs_export.json (full history + last_exported_at_utc);
+      `list` subcommand shows every run with its last-export time; re-export
+      prints the prior timestamp. ASCII-only console output (cp1252).
+    - NEW orchestrator/config/gcs_export.example.json (bucket/prefix/
+      project_id/key_file template; key resolves next to the file).
+      Real gcs_export.json + gcp-sa.json still need .gitignore entries
+      (pending approval, same as standalone_collector secrets).
+    - Verified against a throwaway SQLite fixture + fake results tree:
+      baseline path, grouped-child version resolution from
+      installed_package_versions, no-parent refusal (exit 1), calibration-jtl
+      exclusion, marker history append, list view, re-export note.
+      pyflakes + py_compile clean. Live-compare layout (runs 1,2,7) is
+      detected and skipped with a warning (unsupported by decision).
+
+2026-07-22  Export work finished: retention script + secret .gitignore
+    - NEW setup/gcs_retention.py: prunes old agent-version datasets in the
+      common bucket. Keeps last N versions per (lab, template, agent), ranked
+      by newest object update time; BASELINES EXEMPT (never listed as a
+      version); deletion unit = whole <agent>/<version>/ subtree. Listing-only
+      (no DB/manifest reads), matching COMMON_STORAGE_DECISIONS 4. N from
+      --keep or config retention_keep (default 5). Dry run by default
+      (--execute to delete); --lab/--template narrow the listing. Ranking is a
+      pure function plan_retention(objects, prefix, keep) -- unit-tested
+      offline (baseline exemption, per-agent scope, newest-N by max object
+      update time, whole-subtree delete, malformed-path skip). pyflakes +
+      py_compile clean.
+    - .gitignore: added GCS secrets block (gcs_export.json, gcp-sa.json,
+      standalone_collector/{config,agents,gcp-sa}.json) beside the existing
+      credentials block. Verified: all 5 secrets git-check-ignore=ignored;
+      all 3 *.example.json still tracked.
+    - gcs_export.example.json: added "retention_keep": 5 (default N source).
+    Export feature now complete: collector (upload) + server exporter
+    (export_to_gcs.py, with per-run _gcs_export.json tracking) + retention
+    (gcs_retention.py). Remaining before real use: real bucket + service
+    accounts; validate psutil vs protected EDR (still blocking for EUC only).
+
+2026-07-23  Data Export page (Baseline->Batch->Individual) + DB export tracking
+    APPROVED build. Dedicated page + DB-backed audit/error log. Forward model:
+    Individual only exists under a Batch; nothing added to the Tests accordion
+    or Grouped Test detail page.
+  NEW TABLE gcs_export_events (append-only, success+failure):
+    - models/orm.py: GcsExportEventORM (target_kind baseline|individual|batch;
+      baseline_test_run_id / batch_id; status success|partial|failed|dry_run;
+      bucket/prefix/object_roots/files/bytes/dry_run/forced; error_message +
+      error_detail JSON [{run_id,host,stage,message}]; covered_run_ids;
+      triggered_by; started/completed_at).
+    - migrations/add_gcs_export_events.sql (+ _postgres.sql): VARCHAR+CHECK not
+      native enum (dual-dialect, widenable in a txn); indexes on
+      (run_id,completed_at DESC) and (batch_id,completed_at DESC). ADDITIVE new
+      table, no backfill. NOT run on prod yet.
+  NEW services/gcs_export.py: the shared core (moved out of the CLI). plan_run,
+    resolve_version_for_server (tbss.installed_package_versions truth, GT_ORM_MAP
+    6.3), execute_plan (per-host error capture, NEVER raises for refusals),
+    record_event, export_run (baseline|individual), export_batch (parent
+    baseline + each child + one 'batch' summary event), latest_events,
+    build_overview_tree. Calibration JTLs excluded BY PATH.
+  NEW api/export.py (/api/export, get_current_user gated, NOT under /api/admin):
+    GET /overview (tree+status+bucket-configured), POST /baseline/{run_id},
+    /individual/{run_id}, /batch/{batch_id} (body execute/force). Explicit
+    session.commit (get_session doesn't auto-commit); rollback+500 on error.
+  NEW templates/baseline_tests/data_export.html: Baseline->Batch->Individual
+    drill-down, per-node status chip (grey none / green success / yellow partial
+    / red failed w/ error tooltip) + Export buttons; baseline "shared" label;
+    baseline-exists -> confirm -> force re-export. Uses global API/showToast/
+    fmtDate/escHtml.
+  WIRING: app.py include_router(export_router); web/views.py GET /data-export;
+    base.html nav "Data Export" (bi-cloud-arrow-up) under Testing after Tests.
+  REFACTOR setup/export_to_gcs.py: thin CLI over the service (list reads DB
+    events not the JSON marker; export/batch subcommands; dry-run writes nothing).
+    JSON marker _gcs_export.json RETIRED for the server exporter (DB is source of
+    truth); standalone EUC collector keeps its own bucket _UPLOAD_COMPLETE.
+  VERIFIED: pyflakes clean (6 files) + py_compile. Fixture-DB integration test
+    (fake GCS client): dry-run writes no event; execute records success; calib
+    jtl excluded; unresolved-version -> failed event w/ error text; baseline
+    refuse-then-force; batch composite records baseline+child+summary w/ correct
+    covered_run_ids; overview tree status correct. Router/ORM/Jinja smoke OK.
+    Real GCS untested (no bucket/creds yet).
+  TODO before prod: run add_gcs_export_events*.sql; real bucket+SA; decide if
+    Data Export should be admin-only (currently any authenticated user, parity
+    with Tests).
+
+2026-07-23  Export status chip on the Tests page (read-only quick visual)
+    - api/export.py: NEW GET /api/export/status-map -> {runs:{id:{status,
+      exported_at,...}}, batches:{id:{...}}} from services.latest_events.
+      Read-only; no actions.
+    - templates/baseline_tests/os_level_tests.html: exportChip(ev) rounded-pill
+      badge (grey cloud-slash "Not exported" / green cloud-check "Exported" /
+      yellow "Partial" / red "Export failed"; timestamp or error in tooltip).
+      Loads /api/export/status-map into _exportStatus in loadOsTests; renders a
+      chip on the OS-level parent row (runs[t.id]), each agent-set child row
+      (runs[c.id]), and each grouped-test row (batches[b.id]). Export ACTIONS
+      stay only on /data-export. pyflakes clean; both templates Jinja-compile;
+      status-map shape verified vs fixture (41/42 success, 43 failed, batch6
+      success).
+
+2026-07-23  setup/EUC_EXPORT_RUNBOOK.md (operator doc, in setup/ not docs/)
+    - Standalone EUC-operator runbook for the standalone_collector export job
+      (collect_stats.py). Placed in setup/ so it is TRACKED (docs/ is
+      gitignored). Covers: server-vs-EUC scope note, prerequisites (Nexus pkgs,
+      GCS SA, run elevated), the 3 config files field-by-field with filled
+      examples (config.json/agents.json/gcp-sa.json), `versions` check,
+      baseline-then-agent run sequence + full command reference, success/bucket
+      layout + overwrite rules, platform notes (Windows elevated/PPL 0.0 gap,
+      Linux sudo, MAX_PATH), and a troubleshooting table. Doc-only.
+
+2026-07-23  RUNBOOK_User export section + screenshots (Option B live capture)
+    - orchestrator/docs/RUNBOOK_User.md (gitignored, on-disk): §1 export bullet;
+      NEW §9 "Export test data to storage" (9.1 status chips on Tests page w/
+      chip-state table; 9.2 Data Export page Baseline->Batch->Individual + the 3
+      Export buttons + shared-baseline confirm; 9.3 partial/failed -> hover
+      tooltip, no-bucket -> Automation Eng); renumbered old §9->§10, §10->§11;
+      §10 gains "can't configure bucket"; §11 gains 3 export troubleshooting rows.
+    - setup/capture_user_runbook.py: added step 13 (Data Export page, expand
+      baseline->batch) so the canonical capture stays complete.
+    - Live capture (Option B): applied add_gcs_export_events.sql to the LOCAL
+      SQL Server (orchestrator DB, demo grouped test batch 1 / parent 17 /
+      children 20-22); seeded 4 varied gcs_export_events (baseline17 success,
+      run20 success, run21 failed, batch1 partial; run22 none) for realistic
+      chips; placeholder orchestrator/config/gcs_export.json (gitignored) so the
+      page renders configured; ran orchestrator on :8000; Playwright re-captured
+      03_tests_list.png (now shows chips) + new 13_data_export.png into
+      docs/runbook_user_screenshots/. Rebuilt docs/RUNBOOK_User.docx (3154 KB).
+      Both PNGs visually verified (all chip states render). App stopped after.
+    - Note: RUNBOOK_User.md/.docx + screenshots are gitignored (on-disk only,
+      per existing convention) -- NOT in the commit; only the capture-script
+      change commits. Local seeded events + placeholder gcs_export.json left in
+      place for future screenshot runs (both local/gitignored).
+    - .gitignore: added local_test.db / runbook_test.db / *.db-shm / *.db-wal /
+      *.bak so test fixtures + backups never commit.

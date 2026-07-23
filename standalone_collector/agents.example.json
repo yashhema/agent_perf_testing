@@ -1,0 +1,36 @@
+{
+  "_comment": [
+    "One entry per agent whose version should be recorded.",
+    "Exactly one entry should have \"main\": true — it becomes the agent=/version=",
+    "path components in the bucket. If none is marked, the first entry wins.",
+    "",
+    "shell:  sh | cmd | powershell",
+    "version_regex: optional. Group 1 is used if present, else the whole match.",
+    "               Raw stdout is ALWAYS stored, so a wrong regex loses nothing",
+    "               and can be re-applied later without re-running anything.",
+    "A failing command is recorded (version=null + stderr) and never aborts a run."
+  ],
+
+  "agents": [
+    {
+      "name": "crowdstrike",
+      "main": true,
+      "shell": "cmd",
+      "version_cmd": "\"C:\\Program Files\\CrowdStrike\\CSFalconService.exe\" -version",
+      "version_regex": "([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)"
+    },
+    {
+      "name": "crowdstrike-linux",
+      "main": false,
+      "shell": "sh",
+      "version_cmd": "/opt/CrowdStrike/falconctl -g --version",
+      "version_regex": "version = (.+)"
+    },
+    {
+      "name": "tanium",
+      "main": false,
+      "shell": "powershell",
+      "version_cmd": "(Get-Item 'C:\\Program Files (x86)\\Tanium\\Tanium Client\\TaniumClient.exe').VersionInfo.FileVersion"
+    }
+  ]
+}

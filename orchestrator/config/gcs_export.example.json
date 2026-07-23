@@ -1,0 +1,8 @@
+{
+  "_comment": "copy to gcs_export.json; key_file resolves relative to this file (COMMON_STORAGE_DECISIONS 6.3: orchestrator/config/gcp-sa.json)",
+  "bucket": "your-bucket-name",
+  "prefix": "agentperformancemanagement",
+  "project_id": "your-project-id",
+  "key_file": "gcp-sa.json",
+  "retention_keep": 5
+}

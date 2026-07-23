@@ -1129,3 +1129,47 @@ class TestBatchAgentStepStatusORM(Base):
     server = relationship("ServerORM")
     agent_set = relationship("SubgroupDefinitionORM")
     agent = relationship("AgentORM")
+
+
+# ---------------------------------------------------------------------------
+# GcsExportEventORM — append-only log of every GCS export attempt
+# ---------------------------------------------------------------------------
+class GcsExportEventORM(Base):
+    """One row per export attempt to the common GCS storage area.
+
+    Append-only audit + error log for the Data Export page. Both success and
+    failure are recorded, so `error_message`/`error_detail` preserve what went
+    wrong instead of losing it to stderr. Each run/batch node's current status
+    on the page = its most recent event (ORDER BY completed_at DESC).
+
+    A batch export writes one 'baseline' event (the shared parent), one
+    'individual' event per child, and one summarising 'batch' event.
+    """
+    __tablename__ = "gcs_export_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # target_kind: baseline | individual | batch  (DB CHECK ck_gcs_export_kind)
+    target_kind = Column(String(16), nullable=False)
+    # A run-level event (baseline/individual) sets baseline_test_run_id; a
+    # batch event sets batch_id. Both may be set on a batch's per-run events.
+    baseline_test_run_id = Column(
+        Integer, ForeignKey("baseline_test_runs.id"), nullable=True)
+    batch_id = Column(Integer, ForeignKey("test_batches.id"), nullable=True)
+    # status: success | partial | failed | dry_run  (CHECK ck_gcs_export_status)
+    status = Column(String(16), nullable=False)
+    bucket = Column(String(255), nullable=True)
+    prefix = Column(String(255), nullable=True)
+    object_roots = Column(JSON, nullable=True)          # list[str] bucket paths
+    files_uploaded = Column(Integer, nullable=False, default=0)
+    bytes = Column(Integer, nullable=False, default=0)
+    dry_run = Column(Boolean, nullable=False, default=False)
+    forced = Column(Boolean, nullable=False, default=False)
+    error_message = Column(Text, nullable=True)         # short human summary
+    error_detail = Column(JSON, nullable=True)          # [{run_id,host,stage,message}]
+    covered_run_ids = Column(JSON, nullable=True)       # batch: child run ids
+    triggered_by = Column(String(100), nullable=True)   # username from session
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    baseline_test_run = relationship("BaselineTestRunORM")
+    batch = relationship("TestBatchORM")
