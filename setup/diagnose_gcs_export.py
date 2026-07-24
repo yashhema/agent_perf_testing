@@ -102,6 +102,9 @@ def print_event(ev, verbose: bool = True) -> None:
         print(f"  error_message: {ev.error_message}")
     if verbose and ev.status != "success":
         print_detail(ev.error_detail)
+    if verbose and is_benign_partial(ev):
+        print("  => effectively COMPLETE: every failure above is an 'already "
+              "exists' refusal -- the data was already in the bucket.")
     if verbose and ev.object_roots:
         for root in ev.object_roots:
             print(f"  uploaded root: {root}")
@@ -129,6 +132,17 @@ def baseline_exported(session, run_id: int) -> bool:
                     GcsExportEventORM.status == "success",
                     GcsExportEventORM.dry_run.is_(False))
             .first()) is not None
+
+
+def is_benign_partial(ev) -> bool:
+    """A 'partial' whose only failures are 'already exists' refusals: the
+    baseline was in the bucket from an earlier export, so nothing is missing."""
+    if ev is None or ev.status != "partial":
+        return False
+    details = [d for d in (ev.error_detail or []) if isinstance(d, dict)]
+    return bool(details) and all(
+        d.get("stage") == "refuse" and "already exists" in str(d.get("message") or "")
+        for d in details)
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +232,32 @@ class Ctx:
         self.prefix = prefix
         self.results_dir = results_dir
         self._client = None
+        self._benign = None
+
+    def benign_suffix(self, run_id: Optional[int] = None,
+                      batch_id: Optional[int] = None) -> str:
+        """' (benign: already in bucket)' when the LATEST event for this
+        run/batch is a partial made only of 'already exists' refusals."""
+        if self._benign is None:
+            from orchestrator.models.orm import GcsExportEventORM
+            runs: Dict[int, bool] = {}
+            batches: Dict[int, bool] = {}
+            for ev in (self.session.query(GcsExportEventORM)
+                       .order_by(GcsExportEventORM.completed_at.desc()).all()):
+                if ev.target_kind == "batch":
+                    if ev.batch_id is not None and ev.batch_id not in batches:
+                        batches[ev.batch_id] = is_benign_partial(ev)
+                elif (ev.baseline_test_run_id is not None
+                      and ev.baseline_test_run_id not in runs):
+                    runs[ev.baseline_test_run_id] = is_benign_partial(ev)
+            self._benign = (runs, batches)
+        runs, batches = self._benign
+        benign = (batches.get(batch_id) if batch_id is not None
+                  else runs.get(run_id))
+        return " (benign: already in bucket)" if benign else ""
+
+    def invalidate(self) -> None:
+        self._benign = None
 
     def client(self):
         if self._client is None:
@@ -256,6 +296,7 @@ def _do_export_run(ctx: Ctx, run_id: int, kind: str) -> None:
         gcp_config_path=ctx.gcp_config_path, execute=True, force=force,
         triggered_by="diagnose_cli")
     ctx.session.commit()
+    ctx.invalidate()
     print(f"\nstatus: {res['status'].upper()}  "
           f"({res['files_uploaded']} objects, {res['bytes']:,} B)")
     for he in res.get("host_errors", []):
@@ -284,6 +325,7 @@ def _do_export_batch(ctx: Ctx, node: Dict[str, Any], parent_run_id: int) -> None
         gcp_config_path=ctx.gcp_config_path, execute=True, force=force,
         triggered_by="diagnose_cli")
     ctx.session.commit()
+    ctx.invalidate()
     print(f"\nbatch status: {res['status'].upper()}  "
           f"({res['files_uploaded']} objects, {res['bytes']:,} B)")
     for sub in res.get("sub", []):
@@ -326,10 +368,12 @@ def _batch_menu(ctx: Ctx, node: Dict[str, Any], parent_run_id: int) -> None:
     while True:
         print(f"\n=== batch {node['batch_id']}: {node.get('name') or '(unnamed)'} "
               f"(parent baseline run {parent_run_id}) ===")
-        print(f"  batch export : {_fmt_export(node.get('export'))}")
+        print(f"  batch export : {_fmt_export(node.get('export'))}"
+              f"{ctx.benign_suffix(batch_id=node['batch_id'])}")
         for c in node.get("children", []):
             print(f"  child run {c['run_id']:>4}  {c.get('agent_set_name') or '-':<20} "
-                  f"state={c.get('state') or '?':<12} export={_fmt_export(c.get('export'))}")
+                  f"state={c.get('state') or '?':<12} export={_fmt_export(c.get('export'))}"
+                  f"{ctx.benign_suffix(run_id=c['run_id'])}")
         print("\n  1) export batch (baseline + all children)")
         print("  2) list exports (this batch)")
         print("  3) validate transfer (baseline + all children vs bucket)")
@@ -362,7 +406,8 @@ def _baseline_menu(ctx: Ctx, run_id: int) -> None:
             return
         print(f"\n=== baseline run {node['run_id']}: {node.get('name') or '(unnamed)'} "
               f"[{node.get('template') or '?'}] state={node.get('state') or '?'} ===")
-        print(f"  export status: {_fmt_export(node.get('export'))}   "
+        print(f"  export status: {_fmt_export(node.get('export'))}"
+              f"{ctx.benign_suffix(run_id=run_id)}   "
               f"child batches: {node['batch_count']}")
         print("\n  1) export            (this baseline run)")
         print("  2) show child batches")
@@ -383,7 +428,8 @@ def _baseline_menu(ctx: Ctx, run_id: int) -> None:
                 print(f"  {i:>2}) batch {batch['batch_id']:>4}  "
                       f"{batch.get('name') or '(unnamed)':<28} "
                       f"children={batch['child_count']}  "
-                      f"export={_fmt_export(batch.get('export'))}")
+                      f"export={_fmt_export(batch.get('export'))}"
+                      f"{ctx.benign_suffix(batch_id=batch['batch_id'])}")
             bsel = _pick(len(batches))
             if bsel is not None:
                 _batch_menu(ctx, batches[bsel - 1], run_id)
@@ -410,7 +456,8 @@ def interactive(ctx: Ctx) -> int:
             for i, b in enumerate(tree, 1):
                 print(f"  {i:>2}) run {b['run_id']:>4}  {b.get('name') or '(unnamed)':<28} "
                       f"[{b.get('template') or '?':<14}] batches={b['batch_count']}  "
-                      f"export={_fmt_export(b.get('export'))}")
+                      f"export={_fmt_export(b.get('export'))}"
+                      f"{ctx.benign_suffix(run_id=b['run_id'])}")
             bsel = _pick(len(tree))
             if bsel is not None:
                 _baseline_menu(ctx, tree[bsel - 1]["run_id"])
@@ -424,7 +471,8 @@ def interactive(ctx: Ctx) -> int:
                 print(f"  {i:>2}) batch {batch['batch_id']:>4}  "
                       f"{batch.get('name') or '(unnamed)':<28} "
                       f"baseline=run {b['run_id']}  children={batch['child_count']}  "
-                      f"export={_fmt_export(batch.get('export'))}")
+                      f"export={_fmt_export(batch.get('export'))}"
+                      f"{ctx.benign_suffix(batch_id=batch['batch_id'])}")
             bsel = _pick(len(flat))
             if bsel is not None:
                 parent, batch = flat[bsel - 1]
