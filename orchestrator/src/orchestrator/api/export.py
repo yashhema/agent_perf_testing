@@ -1,14 +1,17 @@
 """Data Export API -- push test-run results to the common GCS storage area.
 
-Backs the Data Export page (Baseline -> Batch -> Individual). All heavy lifting
-lives in `services/gcs_export.py`, shared with the `setup/export_to_gcs.py` CLI.
+Backs the export controls on the Tests page (baseline rows + grouped-test
+rows: Export / Validate / History). All heavy lifting lives in
+`services/gcs_export.py`, shared with the `setup/export_to_gcs.py` CLI.
 Every execute attempt is recorded as a GcsExportEventORM row (success or
-failure), so the page's status chips and error history come straight from the DB.
+failure), so the status chips and error history come straight from the DB.
+Batch/child exports are gated: the parent baseline must have a successful
+export first (its data is the comparison base; children reference it).
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -54,15 +57,70 @@ def _require_bucket(cfg: Dict[str, Any], execute: bool) -> None:
                    f"(copy from gcs_export.example.json).")
 
 
-@router.get("/overview")
-def export_overview(session: Session = Depends(get_session)):
-    """Baseline -> Batch -> Individual tree with each node's latest export status."""
+class ValidateRequest(BaseModel):
+    run_id: Optional[int] = None
+    batch_id: Optional[int] = None
+
+
+def _require_parent_exported(session, parent_run_id: Optional[int]) -> None:
+    if parent_run_id and not gcs_export.baseline_exported(session, parent_run_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Baseline run {parent_run_id} has not been exported yet. "
+                   f"Export the baseline first -- it is the base the other "
+                   f"datasets are compared against.")
+
+
+@router.get("/events")
+def export_events(run_id: Optional[int] = None, batch_id: Optional[int] = None,
+                  limit: int = 15, session: Session = Depends(get_session)):
+    """Recent export events (history modal), newest first, error_detail included."""
+    if run_id is None and batch_id is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="pass run_id or batch_id")
+    return gcs_export.event_rows(session, run_id=run_id, batch_id=batch_id,
+                                 limit=max(1, min(limit, 50)))
+
+
+@router.post("/validate")
+def validate_transfer(body: ValidateRequest,
+                      session: Session = Depends(get_session)):
+    """Ground-truth check: diff the bucket against a freshly recomputed plan.
+    For a batch this validates the parent baseline plus every child run."""
     cfg = _gcp_and_bucket()
-    return {
-        "bucket": cfg["bucket"],
-        "configured": bool(cfg["bucket"]),
-        "tree": gcs_export.build_overview_tree(session),
-    }
+    if not cfg["bucket"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="No GCS bucket configured.")
+    run_ids = []
+    if body.batch_id is not None:
+        from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
+        batch = session.get(TestBatchORM, body.batch_id)
+        if batch is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"batch {body.batch_id} not found")
+        children = (session.query(TestBatchChildRunORM)
+                    .filter(TestBatchChildRunORM.batch_id == body.batch_id)
+                    .order_by(TestBatchChildRunORM.execution_order).all())
+        run_ids = [batch.os_parent_test_id] + [c.baseline_test_run_id for c in children]
+    elif body.run_id is not None:
+        run_ids = [body.run_id]
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="pass run_id or batch_id")
+    try:
+        client = gcs_export.gcs_client(cfg["gcp"], _GCP_CONFIG_PATH)
+    except Exception as exc:                                         # noqa: BLE001
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"cannot create GCS client: "
+                                   f"{type(exc).__name__}: {exc}")
+    try:
+        results = [gcs_export.validate_run(session, client, rid, cfg["bucket"],
+                                           _results_dir(), cfg["prefix"])
+                   for rid in run_ids]
+    except Exception as exc:                                         # noqa: BLE001
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=f"{type(exc).__name__}: {exc}")
+    return {"ok": all(r["ok"] for r in results), "runs": results}
 
 
 @router.get("/status-map")
@@ -102,6 +160,13 @@ def export_baseline(run_id: int, body: ExportRequest = ExportRequest(),
 def export_individual(run_id: int, body: ExportRequest = ExportRequest(),
                       session: Session = Depends(get_session),
                       user=Depends(get_current_user)):
+    if body.execute:
+        from orchestrator.models.orm import BaselineTestRunORM
+        run = session.get(BaselineTestRunORM, run_id)
+        if run is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"run {run_id} not found")
+        _require_parent_exported(session, run.parent_run_id)
     return _run_export(session, run_id, "individual", body, user)
 
 
@@ -109,6 +174,13 @@ def export_individual(run_id: int, body: ExportRequest = ExportRequest(),
 def export_batch(batch_id: int, body: ExportRequest = ExportRequest(),
                  session: Session = Depends(get_session),
                  user=Depends(get_current_user)):
+    if body.execute:
+        from orchestrator.models.orm import TestBatchORM
+        batch = session.get(TestBatchORM, batch_id)
+        if batch is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"batch {batch_id} not found")
+        _require_parent_exported(session, batch.os_parent_test_id)
     cfg = _gcp_and_bucket()
     _require_bucket(cfg, body.execute)
     try:

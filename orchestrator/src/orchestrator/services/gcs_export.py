@@ -238,12 +238,15 @@ def _now_iso() -> str:
 
 def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
                  ) -> Dict[str, Any]:
-    """Upload a planned run. Never raises for expected refusals/upload errors --
-    they are collected into host_errors so the caller can record them."""
+    """Upload a planned run. Never raises for expected upload errors -- they
+    are collected into host_errors so the caller can record them. A baseline
+    that is already in the bucket (and not forced) is a SKIP, not an error:
+    the data is complete, so it must not drag the status to partial."""
     bucket = client.bucket(bucket_name)
     uploaded = 0
     object_roots: List[str] = []
     host_errors: List[Dict[str, Any]] = []
+    skips: List[Dict[str, Any]] = []
 
     for host, hplan in plan.hosts.items():
         run_root = hplan["run_root"]
@@ -252,9 +255,10 @@ def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
                 existing = list(client.list_blobs(bucket_name, prefix=run_root + "/",
                                                   max_results=1))
                 if existing and not force:
-                    host_errors.append({
-                        "run_id": plan.run_id, "host": host, "stage": "refuse",
-                        "message": "baseline already exists; use force to replace"})
+                    skips.append({
+                        "run_id": plan.run_id, "host": host, "stage": "skip",
+                        "message": "baseline already in bucket -- skipped "
+                                   "(use force to replace)"})
                     continue
             for local, remote in hplan["files"]:
                 bucket.blob(remote).upload_from_filename(str(local))
@@ -269,7 +273,7 @@ def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
             host_errors.append({"run_id": plan.run_id, "host": host,
                                 "stage": "upload", "message": f"{type(exc).__name__}: {exc}"})
     return {"uploaded": uploaded, "object_roots": object_roots,
-            "host_errors": host_errors, "bytes": plan.byte_count}
+            "host_errors": host_errors, "skips": skips, "bytes": plan.byte_count}
 
 
 # ---------------------------------------------------------------------------
@@ -356,18 +360,19 @@ def export_run(session, run_id: int, *, kind: str, gcp: Dict[str, Any],
 
     client = gcs_client(gcp, gcp_config_path)
     up = execute_plan(client, bucket, plan, force)
-    status = _status_from(True, True, up["host_errors"], up["uploaded"] > 0)
+    status = _status_from(True, True, up["host_errors"],
+                          up["uploaded"] > 0 or bool(up["skips"]))
     result.update({"status": status, "files_uploaded": up["uploaded"],
                    "bytes": up["bytes"], "object_roots": up["object_roots"],
-                   "host_errors": up["host_errors"]})
+                   "host_errors": up["host_errors"], "skips": up["skips"]})
     if record:
         record_event(session, target_kind=kind, status=status,
                      baseline_test_run_id=run_id, bucket=bucket, prefix=prefix,
                      object_roots=up["object_roots"], files_uploaded=up["uploaded"],
                      byte_count=up["bytes"], dry_run=False, forced=force,
                      error_message=_summarize(up["host_errors"]),
-                     error_detail=up["host_errors"], triggered_by=triggered_by,
-                     started_at=started)
+                     error_detail=up["host_errors"] + up["skips"],
+                     triggered_by=triggered_by, started_at=started)
     return result
 
 
@@ -414,6 +419,7 @@ def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
         status = "partial"
 
     error_detail = [e for s in sub for e in s.get("host_errors", [])]
+    error_detail += [e for s in sub for e in s.get("skips", [])]
     error_detail += [{"run_id": s["run_id"], "host": None, "stage": "plan", "message": m}
                      for s in sub for m in s.get("errors", [])]
     covered = [s["run_id"] for s in sub]
@@ -442,7 +448,76 @@ def _summarize(host_errors: List[Dict[str, Any]]) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# overview (Data Export page)
+# validation + gating (Tests page + CLI)
+# ---------------------------------------------------------------------------
+def baseline_exported(session, run_id: int) -> bool:
+    """True once the run has a successful real (non-dry) export recorded."""
+    from orchestrator.models.orm import GcsExportEventORM
+    return (session.query(GcsExportEventORM)
+            .filter(GcsExportEventORM.baseline_test_run_id == run_id,
+                    GcsExportEventORM.status == "success",
+                    GcsExportEventORM.dry_run.is_(False))
+            .first()) is not None
+
+
+def validate_run(session, client, run_id: int, bucket_name: str,
+                 results_dir: Path, prefix: str) -> Dict[str, Any]:
+    """Ground truth: recompute the plan and diff it against the bucket.
+    Read-only. ok=True means every expected file plus the manifest and
+    _EXPORT_COMPLETE marker are present for every plannable host."""
+    plan = plan_run(session, run_id, results_dir, prefix)
+    out: Dict[str, Any] = {"run_id": run_id, "ok": False,
+                           "plan_warnings": list(plan.warnings),
+                           "plan_errors": list(plan.errors), "hosts": []}
+    if not plan.hosts:
+        out["plan_errors"].append("no exportable hosts found on this box")
+        return out
+    ok = not plan.errors
+    for host, hplan in plan.hosts.items():
+        root = hplan["run_root"]
+        present = {b.name: b.size or 0
+                   for b in client.list_blobs(bucket_name, prefix=root + "/")}
+        expected = [remote for _, remote in hplan["files"]]
+        missing = sorted(set(expected) - set(present))
+        manifest_ok = f"{root}/_run_manifest.json" in present
+        marker_ok = f"{root}/_EXPORT_COMPLETE" in present
+        host_ok = not missing and manifest_ok and marker_ok
+        ok = ok and host_ok
+        out["hosts"].append({
+            "host": host, "run_root": root,
+            "expected": len(expected), "present": len(present),
+            "bytes_in_bucket": sum(present.values()),
+            "missing": missing[:20], "missing_count": len(missing),
+            "manifest_ok": manifest_ok, "complete_marker_ok": marker_ok,
+            "ok": host_ok})
+    out["ok"] = ok
+    return out
+
+
+def event_rows(session, run_id: Optional[int] = None,
+               batch_id: Optional[int] = None, limit: int = 15) -> List[Dict[str, Any]]:
+    """Recent export events, serialized for the UI history modal."""
+    from orchestrator.models.orm import GcsExportEventORM
+    q = session.query(GcsExportEventORM)
+    if run_id is not None:
+        q = q.filter(GcsExportEventORM.baseline_test_run_id == run_id)
+    if batch_id is not None:
+        q = q.filter(GcsExportEventORM.batch_id == batch_id)
+    rows = q.order_by(GcsExportEventORM.completed_at.desc()).limit(limit).all()
+    return [{
+        "id": ev.id, "target_kind": ev.target_kind, "status": ev.status,
+        "run_id": ev.baseline_test_run_id, "batch_id": ev.batch_id,
+        "files_uploaded": ev.files_uploaded, "bytes": ev.bytes,
+        "dry_run": ev.dry_run, "forced": ev.forced,
+        "error_message": ev.error_message, "error_detail": ev.error_detail or [],
+        "object_roots": ev.object_roots or [],
+        "covered_run_ids": ev.covered_run_ids or [],
+        "triggered_by": ev.triggered_by, "completed_at": iso(ev.completed_at),
+    } for ev in rows]
+
+
+# ---------------------------------------------------------------------------
+# overview (Tests page status chips)
 # ---------------------------------------------------------------------------
 def _event_summary(ev) -> Dict[str, Any]:
     return {"status": ev.status, "exported_at": iso(ev.completed_at),

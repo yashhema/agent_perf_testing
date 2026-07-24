@@ -170,6 +170,20 @@
     </div>
   </div>
 </div>
+
+<!-- GCS Export / Validate / History Modal -->
+<div class="modal fade" id="gcs-modal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="gcs-modal-title"></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="gcs-modal-body"></div>
+      <div class="modal-footer" id="gcs-modal-footer"></div>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -178,12 +192,17 @@ let _labs = [], _allServers = [], _loadProfiles = [], _osTests = [], _allBatches
 let _targets = [], _loadgens = [];
 let _allTests = [], _agentSets = [];
 let _parentTest = null, _snapServerId = null;
-let _exportStatus = { runs: {}, batches: {} };   // latest GCS export status (read-only chip)
+let _exportStatus = { runs: {}, batches: {} };   // latest GCS export status per run/batch
 
-// Read-only export-status chip (actions live on the Data Export page).
+// Export-status chip. `validated: true` (set after a successful Validate) means
+// the bucket was just checked and everything is present -- that beats a stale
+// event status like an old 'partial'.
 function exportChip(ev) {
   if (!ev) {
     return '<span class="badge rounded-pill bg-light text-muted border ms-1" title="Not exported to storage"><i class="bi bi-cloud-slash me-1"></i>Not exported</span>';
+  }
+  if (ev.validated) {
+    return '<span class="badge rounded-pill bg-success ms-1" title="Validated: all expected files are present in the bucket"><i class="bi bi-patch-check me-1"></i>Exported &#10003;</span>';
   }
   const m = ({
     success: ['success', 'cloud-check', 'Exported'],
@@ -194,6 +213,23 @@ function exportChip(ev) {
   const when = ev.exported_at ? fmtDate(ev.exported_at) : '';
   const tip = ev.error_message ? ev.error_message : (m[2] + (when ? ' ' + when : ''));
   return `<span class="badge rounded-pill bg-${m[0]} ms-1" title="${escHtml(tip)}"><i class="bi bi-${m[1]} me-1"></i>${m[2]}</span>`;
+}
+
+function _baselineExportedOk(runId) {
+  const ev = _exportStatus.runs[runId];
+  return !!ev && ev.status === 'success' && !ev.dry_run;
+}
+
+// Export / Validate / History buttons. kind: 'baseline' | 'individual' | 'batch'.
+// Children and batches are gated: the parent baseline must be exported first.
+function exportBtns(kind, id, parentRunId) {
+  const gated = kind !== 'baseline' && !_baselineExportedOk(parentRunId);
+  const exp = gated
+    ? `<button class="btn btn-sm btn-outline-success me-1" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up"></i></button>`
+    : `<button class="btn btn-sm btn-outline-success me-1" onclick="openExportModal('${kind}', ${id})" title="Export to GCS storage"><i class="bi bi-cloud-arrow-up"></i></button>`;
+  return exp
+    + `<button class="btn btn-sm btn-outline-info me-1" onclick="openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
+    + `<button class="btn btn-sm btn-outline-secondary me-1" onclick="openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button>`;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -292,7 +328,8 @@ async function renderOsTests() {
           ${t.state === 'completed' ? `<button class="btn btn-sm btn-success me-1" onclick="showCreateAgentTest(${t.id})" title="Create Agent Set Test using this baseline"><i class="bi bi-plus me-1"></i>Agent Set Test</button>` : ''}
           ${t.state === 'completed' ? `<a class="btn btn-sm btn-dark me-1" href="/admin/test-batches/new?parent_id=${t.id}" title="Create Grouped Test using this baseline"><i class="bi bi-collection me-1"></i>Grouped Test</a>` : ''}
           <a href="/baseline-tests/${t.id}/dashboard" class="btn btn-sm btn-outline-primary me-1" title="View Dashboard"><i class="bi bi-speedometer2"></i></a>
-          ${t.state === 'completed' ? `<a href="/baseline-tests/${t.id}/results" class="btn btn-sm btn-outline-secondary" title="View Results"><i class="bi bi-bar-chart"></i></a>` : ''}
+          ${t.state === 'completed' ? `<a href="/baseline-tests/${t.id}/results" class="btn btn-sm btn-outline-secondary me-1" title="View Results"><i class="bi bi-bar-chart"></i></a>` : ''}
+          ${t.state === 'completed' ? exportBtns('baseline', t.id, null) : ''}
         </div>
       </div>
       <div id="children-${t.id}" style="display:none; background:#f8f9fa">
@@ -310,7 +347,8 @@ async function renderOsTests() {
                 </div>
                 <div class="text-nowrap">
                   <a href="/baseline-tests/${c.id}/dashboard" class="btn btn-sm btn-outline-primary me-1"><i class="bi bi-speedometer2"></i></a>
-                  ${c.state === 'completed' ? `<a href="/baseline-tests/${c.id}/results" class="btn btn-sm btn-outline-secondary"><i class="bi bi-bar-chart"></i></a>` : ''}
+                  ${c.state === 'completed' ? `<a href="/baseline-tests/${c.id}/results" class="btn btn-sm btn-outline-secondary me-1"><i class="bi bi-bar-chart"></i></a>` : ''}
+                  ${c.state === 'completed' ? exportBtns('individual', c.id, t.id) : ''}
                 </div>
               </div>`;
             }).join('')
@@ -331,7 +369,8 @@ async function renderOsTests() {
                 <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
               </div>
               <div class="text-nowrap">
-                <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
+                <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark me-1" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
+                ${b.status === 'completed' ? exportBtns('batch', b.id, t.id) : ''}
               </div>
             </div>`;
           }).join('')}
@@ -353,6 +392,156 @@ function toggleChildren(testId) {
     el.style.display = 'none';
     ch.className = 'bi bi-chevron-right me-1';
   }
+}
+
+// ===========================================================================
+// GCS export actions (Export / Validate / History modals)
+// ===========================================================================
+
+function _gcsModal(title, body, footer) {
+  document.getElementById('gcs-modal-title').innerHTML = title;
+  document.getElementById('gcs-modal-body').innerHTML = body;
+  document.getElementById('gcs-modal-footer').innerHTML = footer || '';
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('gcs-modal')).show();
+}
+
+async function refreshExportStatus() {
+  try { _exportStatus = await API.get('/api/export/status-map'); } catch {}
+  renderOsTests();
+}
+
+function renderRunPreview(r) {
+  let h = `<div class="mb-1"><strong>Run ${r.run_id}</strong> (${escHtml(r.kind || '')})</div>`;
+  (r.warnings || []).forEach(w => h += `<div class="text-warning small">warn: ${escHtml(w)}</div>`);
+  (r.errors || []).forEach(e => h += `<div class="text-danger small">error: ${escHtml(e)}</div>`);
+  Object.entries(r.hosts || {}).forEach(([host, hp]) => {
+    h += `<div class="small ms-2"><i class="bi bi-hdd me-1"></i>${escHtml(host)}: ${hp.files.length} files &rarr; <code>${escHtml(hp.run_root)}</code></div>`;
+  });
+  return h;
+}
+
+async function openExportModal(kind, id) {
+  _gcsModal(`Export ${kind} #${id}`, '<div class="text-muted">Loading dry-run preview&hellip;</div>');
+  let prev;
+  try {
+    prev = await API.post(`/api/export/${kind}/${id}`, { execute: false });
+  } catch (e) {
+    document.getElementById('gcs-modal-body').innerHTML = `<div class="alert alert-danger mb-0">${escHtml(e.message)}</div>`;
+    document.getElementById('gcs-modal-footer').innerHTML = '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+    return;
+  }
+  const subs = kind === 'batch' ? (prev.sub || []) : [prev];
+  const planned = subs.some(s => s.planned);
+  document.getElementById('gcs-modal-body').innerHTML =
+    '<div class="mb-2 text-muted small">Dry-run preview &mdash; nothing uploaded yet.</div>'
+    + subs.map(renderRunPreview).join('<hr class="my-2">');
+  document.getElementById('gcs-modal-footer').innerHTML = planned ? `
+    <div class="form-check me-auto">
+      <input class="form-check-input" type="checkbox" id="gcs-force">
+      <label class="form-check-label small" for="gcs-force">Force-replace existing baseline</label>
+    </div>
+    <button class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+    <button class="btn btn-success" onclick="runExport('${kind}', ${id})"><i class="bi bi-cloud-arrow-up me-1"></i>Upload now</button>`
+    : '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+}
+
+async function runExport(kind, id) {
+  const force = document.getElementById('gcs-force')?.checked || false;
+  document.getElementById('gcs-modal-body').innerHTML = '<div class="text-muted">Uploading&hellip;</div>';
+  document.getElementById('gcs-modal-footer').innerHTML = '';
+  let res;
+  try {
+    res = await API.post(`/api/export/${kind}/${id}`, { execute: true, force });
+  } catch (e) {
+    document.getElementById('gcs-modal-body').innerHTML = `<div class="alert alert-danger mb-0">${escHtml(e.message)}</div>`;
+    document.getElementById('gcs-modal-footer').innerHTML = '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+    await refreshExportStatus();
+    return;
+  }
+  const cls = res.status === 'success' ? 'success' : res.status === 'partial' ? 'warning' : 'danger';
+  let h = `<div class="alert alert-${cls}">Status: <strong>${escHtml(String(res.status).toUpperCase())}</strong> &mdash; ${res.files_uploaded || 0} objects, ${(res.bytes || 0).toLocaleString()} B</div>`;
+  const subs = kind === 'batch' ? (res.sub || []) : [res];
+  subs.forEach(s => {
+    (s.host_errors || []).forEach(e => h += `<div class="text-danger small">run ${e.run_id} ${escHtml(e.host || '')}: ${escHtml(e.message)}</div>`);
+    (s.skips || []).forEach(e => h += `<div class="text-muted small">run ${e.run_id} ${escHtml(e.host || '')}: ${escHtml(e.message)}</div>`);
+    (s.errors || []).forEach(e => h += `<div class="text-danger small">run ${s.run_id}: ${escHtml(e)}</div>`);
+  });
+  document.getElementById('gcs-modal-body').innerHTML = h;
+  document.getElementById('gcs-modal-footer').innerHTML = '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+  await refreshExportStatus();
+}
+
+async function openValidateModal(kind, id) {
+  _gcsModal(`Validate transfer &mdash; ${kind} #${id}`,
+            '<div class="text-muted">Checking bucket contents&hellip;</div>',
+            '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>');
+  let res;
+  try {
+    res = await API.post('/api/export/validate', kind === 'batch' ? { batch_id: id } : { run_id: id });
+  } catch (e) {
+    document.getElementById('gcs-modal-body').innerHTML = `<div class="alert alert-danger mb-0">${escHtml(e.message)}</div>`;
+    return;
+  }
+  let h = res.ok
+    ? '<div class="alert alert-success"><i class="bi bi-patch-check me-1"></i>Everything accounted for &mdash; all expected files, manifests and completion markers are in the bucket.</div>'
+    : '<div class="alert alert-warning">Problems found &mdash; see below.</div>';
+  (res.runs || []).forEach(r => {
+    h += `<div class="mt-2"><strong>Run ${r.run_id}</strong> ${r.ok ? '<span class="badge bg-success">ok</span>' : '<span class="badge bg-danger">issues</span>'}</div>`;
+    (r.plan_warnings || []).forEach(w => h += `<div class="text-warning small">warn: ${escHtml(w)}</div>`);
+    (r.plan_errors || []).forEach(e => h += `<div class="text-danger small">error: ${escHtml(e)}</div>`);
+    if ((r.hosts || []).length) {
+      h += '<table class="table table-sm small mb-1"><thead><tr><th>host</th><th>expected</th><th>in bucket</th><th>missing</th><th>manifest</th><th>complete</th></tr></thead><tbody>';
+      r.hosts.forEach(hh => {
+        h += `<tr class="${hh.ok ? '' : 'table-warning'}"><td>${escHtml(hh.host)}</td><td>${hh.expected}</td><td>${hh.present}</td><td>${hh.missing_count}</td><td>${hh.manifest_ok ? 'ok' : 'MISSING'}</td><td>${hh.complete_marker_ok ? 'ok' : 'MISSING'}</td></tr>`;
+        (hh.missing || []).forEach(m => h += `<tr class="table-danger"><td colspan="6" class="small">missing: <code>${escHtml(m)}</code></td></tr>`);
+      });
+      h += '</tbody></table>';
+    }
+  });
+  document.getElementById('gcs-modal-body').innerHTML = h;
+  if (res.ok) {
+    // Bucket verified complete just now -- reflect that in the chips even if
+    // the latest recorded event was an old 'partial'.
+    if (kind === 'batch') {
+      _exportStatus.batches[id] = { ...(_exportStatus.batches[id] || {}), status: 'success', validated: true };
+      (res.runs || []).forEach(r => {
+        _exportStatus.runs[r.run_id] = { ...(_exportStatus.runs[r.run_id] || {}), status: 'success', validated: true };
+      });
+    } else {
+      _exportStatus.runs[id] = { ...(_exportStatus.runs[id] || {}), status: 'success', validated: true };
+    }
+    renderOsTests();
+  }
+}
+
+async function openHistoryModal(kind, id) {
+  _gcsModal(`Export history &mdash; ${kind} #${id}`,
+            '<div class="text-muted">Loading&hellip;</div>',
+            '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>');
+  let rows;
+  try {
+    rows = await API.get(`/api/export/events?${kind === 'batch' ? 'batch_id' : 'run_id'}=${id}`);
+  } catch (e) {
+    document.getElementById('gcs-modal-body').innerHTML = `<div class="alert alert-danger mb-0">${escHtml(e.message)}</div>`;
+    return;
+  }
+  if (!rows.length) {
+    document.getElementById('gcs-modal-body').innerHTML = '<div class="text-muted">No export attempts recorded yet.</div>';
+    return;
+  }
+  let h = '';
+  rows.forEach(ev => {
+    const cls = ev.status === 'success' ? 'success' : ev.status === 'partial' ? 'warning text-dark' : ev.status === 'dry_run' ? 'info text-dark' : 'danger';
+    h += `<div class="border-bottom py-2">
+      <span class="badge bg-${cls}">${escHtml(ev.status)}</span>
+      ${ev.forced ? '<span class="badge bg-dark ms-1">forced</span>' : ''}
+      <small class="text-muted ms-2">${fmtDate(ev.completed_at)} &middot; by ${escHtml(ev.triggered_by || '?')}</small>
+      <small class="ms-2">${ev.files_uploaded} objects, ${(ev.bytes || 0).toLocaleString()} B</small>
+      ${ev.error_message ? `<div class="text-danger small mt-1">${escHtml(ev.error_message)}</div>` : ''}
+      ${(ev.error_detail || []).map(d => `<div class="small ${d.stage === 'skip' ? 'text-muted' : 'text-danger'}">[${escHtml(d.stage || '?')}] ${d.run_id ? 'run ' + d.run_id + ' ' : ''}${escHtml(d.host || '')}: ${escHtml(d.message || '')}</div>`).join('')}
+    </div>`;
+  });
+  document.getElementById('gcs-modal-body').innerHTML = h;
 }
 
 // ===========================================================================
