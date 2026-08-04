@@ -10,7 +10,9 @@ and produces a multi-sheet .xlsx covering:
   Sheet 3  Rule Evaluations  — every rule from every comparison flattened
                                  (template_key, threshold, observed, verdict, p-value, effect size)
   Sheet 4  Execution Stats   — per-cycle CPU/memory/JTL stats
-  Sheet 5  Run Configuration — load profiles, targets, scenario, lab
+  Sheet 5  Transactions      — per-operation latency (base vs test) from the JTLs
+  Sheet 6  Transaction Latency — probe-op p95 over time, base vs test, + chart
+  Sheet 7  Run Configuration — load profiles, targets, scenario, lab
 
 Run from the repo root (agent_perf_testing/):
 
@@ -35,6 +37,7 @@ sys.path.insert(0, str(SRC))
 
 try:
     from openpyxl import Workbook
+    from openpyxl.chart import LineChart, Reference
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 except ImportError:
@@ -48,6 +51,13 @@ from sqlalchemy.orm import Session  # noqa: E402
 from orchestrator.config.settings import load_config  # noqa: E402
 from orchestrator.models import orm as M  # noqa: E402,F401  -- registers models
 from orchestrator.models.database import Base  # noqa: E402,F401
+from orchestrator.services.base_stats import resolve_base_jtls_by_cycle  # noqa: E402
+from orchestrator.services.transaction_stats import (  # noqa: E402
+    PROBE_LABEL,
+    compare_label_stats,
+    label_timeseries,
+    pooled_label_stats,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +313,132 @@ def build_execution_stats(ws, exec_results, compare_lookup=None, compare_label=N
     autosize(ws)
 
 
+def build_transactions(ws, ws_chart, session, run, exec_results):
+    """Per-operation transaction latency, base vs test, one block per server × LP.
+
+    The JMeter label IS the emulator operation, so this is latency per business
+    operation. Only `file` and `networkclient` do real work — every other op is
+    a wall-clock-deadline loop whose latency cannot move regardless of the agent
+    — so only those rows carry a meaningful delta. Rows are flagged accordingly
+    rather than filtered, so nothing looks hidden.
+
+    Raw samples are POOLED across cycles (not averaged), matching how the
+    verdict pools cycles in services/comparison.py.
+    """
+    ws.title = "Transactions"
+    headers = ["server", "load_profile", "operation", "real latency?",
+               "base count", "test count",
+               "base avg ms", "test avg ms", "Δ avg %",
+               "base p95 ms", "test p95 ms", "Δ p95 %",
+               "base p99 ms", "test p99 ms", "Δ p99 %",
+               "base err %", "test err %", "Δ err pp"]
+    write_header(ws, headers)
+
+    groups: dict = {}
+    for e in exec_results:
+        groups.setdefault((e.server_id, e.load_profile_id), []).append(e)
+
+    ws_chart.title = "Transaction Latency"
+    row = 2
+    chart_row = 1
+    for (server_id, lp_id), rows_in_group in sorted(groups.items()):
+        first = rows_in_group[0]
+        server_name = first.server.hostname if first.server else str(server_id)
+        lp_name = first.load_profile.name if first.load_profile else str(lp_id)
+        target = next((t for t in run.targets if t.target_id == server_id), None)
+
+        test_jtls = [r.jtl_path for r in rows_in_group if r.jtl_path]
+        base_by_cycle = resolve_base_jtls_by_cycle(session, run, target, lp_id)
+        base_jtls = [p for _c, p in sorted(base_by_cycle.items())]
+
+        table = compare_label_stats(pooled_label_stats(base_jtls),
+                                    pooled_label_stats(test_jtls))
+        if not table:
+            ws.cell(row=row, column=1, value=server_name)
+            ws.cell(row=row, column=2, value=lp_name)
+            ws.cell(row=row, column=3, value="(no JTL data)")
+            row += 1
+            continue
+
+        for tr in table:
+            b, t = tr.get("base"), tr.get("test")
+            ws.cell(row=row, column=1, value=server_name)
+            ws.cell(row=row, column=2, value=lp_name)
+            label_cell = ws.cell(row=row, column=3, value=tr["label"])
+            if tr["is_probe"]:
+                label_cell.font = Font(bold=True)
+            ws.cell(row=row, column=4,
+                    value="yes — agent-sensitive" if tr["real_latency"]
+                    else "no — deadline-pinned")
+            ws.cell(row=row, column=5, value=b["count"] if b else None)
+            ws.cell(row=row, column=6, value=t["count"] if t else None)
+            for col, metric in ((7, "avg_ms"), (10, "p95_ms"), (13, "p99_ms")):
+                ws.cell(row=row, column=col, value=b[metric] if b else None)
+                ws.cell(row=row, column=col + 1, value=t[metric] if t else None)
+                d = tr.get(f"delta_pct_{metric}")
+                cell = ws.cell(row=row, column=col + 2, value=d)
+                # Only colour the ops where a delta actually means something.
+                if d is not None and tr["real_latency"]:
+                    cell.fill = FAIL_FILL if d > 10 else (WARN_FILL if d > 5 else PASS_FILL)
+            ws.cell(row=row, column=16, value=b["error_rate_percent"] if b else None)
+            ws.cell(row=row, column=17, value=t["error_rate_percent"] if t else None)
+            ws.cell(row=row, column=18, value=tr.get("delta_error_rate_pp"))
+            row += 1
+        row += 1  # blank line between groups
+
+        # Latency-over-time chart for the probe op (first cycle of each side).
+        chart_row = _write_transaction_chart(
+            ws_chart, server_name, lp_name,
+            base_jtls[0] if base_jtls else None,
+            test_jtls[0] if test_jtls else None,
+            chart_row,
+        )
+
+    autosize(ws)
+
+
+def _write_transaction_chart(ws, server_name, lp_name, base_jtl, test_jtl, top_row):
+    """Write per-minute p95 columns for the probe op and anchor a line chart.
+
+    One block per (server, load profile), stacked vertically: data in columns
+    A–C, chart anchored at column E of the same row. Returns the next free row.
+    """
+    base_series = label_timeseries(base_jtl, 60).get(PROBE_LABEL) if base_jtl else None
+    test_series = label_timeseries(test_jtl, 60).get(PROBE_LABEL) if test_jtl else None
+    if not test_series:
+        return top_row
+
+    title = f"{server_name} · {lp_name} · {PROBE_LABEL} p95 (ms)"
+    ws.cell(row=top_row, column=1, value=title).font = Font(bold=True)
+    hdr_row = top_row + 1
+    for c, h in enumerate(["minute", "base p95 ms", "test p95 ms"], start=1):
+        cell = ws.cell(row=hdr_row, column=c, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+
+    base_by_t = dict(zip(base_series["t"], base_series["p95_ms"])) if base_series else {}
+    test_by_t = dict(zip(test_series["t"], test_series["p95_ms"]))
+    minutes = sorted(set(base_by_t) | set(test_by_t))
+    for i, t in enumerate(minutes):
+        ws.cell(row=hdr_row + 1 + i, column=1, value=int(t // 60))
+        ws.cell(row=hdr_row + 1 + i, column=2, value=base_by_t.get(t))
+        ws.cell(row=hdr_row + 1 + i, column=3, value=test_by_t.get(t))
+
+    last_row = hdr_row + len(minutes)
+    chart = LineChart()
+    chart.title = title
+    chart.y_axis.title = "p95 latency (ms)"
+    chart.x_axis.title = "minute"
+    chart.height, chart.width = 8, 16
+    chart.add_data(Reference(ws, min_col=2, max_col=3,
+                             min_row=hdr_row, max_row=last_row), titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=1, min_row=hdr_row + 1, max_row=last_row))
+    ws.add_chart(chart, ws.cell(row=top_row, column=5).coordinate)
+
+    # Leave room for the chart itself (~17 rows tall) before the next block.
+    return max(last_row, top_row + 17) + 2
+
+
 def build_configuration(ws, run, targets, lps):
     ws.title = "Run Configuration"
     write_header(ws, ["Targets — server, snapshot, agent_set"])
@@ -386,6 +522,7 @@ def export(session: Session, run_id: int, out_path: Path,
     build_rule_evaluations(wb.create_sheet(), comparisons)
     build_execution_stats(wb.create_sheet(), exec_results,
                           compare_lookup, compare_label)
+    build_transactions(wb.create_sheet(), wb.create_sheet(), session, run, exec_results)
     build_configuration(wb.create_sheet(), run, targets, lps)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

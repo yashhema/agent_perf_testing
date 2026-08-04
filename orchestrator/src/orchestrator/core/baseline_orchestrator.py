@@ -1470,7 +1470,7 @@ class BaselineOrchestrator:
 
 
                 # Upload JMX template (unified server-steady.jmx for all server templates)
-                local_jmx = str(artifacts_dir / "jmx" / "server-steady.jmx")
+                local_jmx = str(artifacts_dir / "jmx" / self._jmx_filename_for(scenario))
                 loadgen_exec.upload(local_jmx, f"{run_dir}/test.jmx")
 
                 # Upload kill script
@@ -1743,7 +1743,15 @@ class BaselineOrchestrator:
                     )
                     jmeter_ctrl.kill_for_target(server_ip)
 
-                    extra_props = None
+                    # Template -J overrides (e.g. intensity for the transactional
+                    # template). MUST match what _do_execution passes, otherwise
+                    # the calibrated thread count would not reproduce.
+                    extra_props = BaselineOrchestrator._template_extra_properties(scenario_template)
+                    if extra_props:
+                        logger.info(
+                            "Calibration for %s: template %s JMeter properties %s",
+                            server_hostname, scenario_template.value, extra_props,
+                        )
                     if needs_pool:
                         BaselineOrchestrator._setup_pool(em_client, scenario_template)
 
@@ -2053,8 +2061,10 @@ class BaselineOrchestrator:
                     loadgen_exec.execute(f"mkdir -p {run_dir}")
     
 
-                    # Upload JMX template
-                    jmx_template_name = f"{scenario.template_type.value}.jmx"
+                    # Upload JMX template. All server templates share
+                    # server-steady.jmx — the ops CSV decides the op mix, so this
+                    # must NOT be derived from the template name.
+                    jmx_template_name = self._jmx_filename_for(scenario)
                     local_jmx = str(artifacts_dir / "jmx" / jmx_template_name)
                     loadgen_exec.upload(local_jmx, f"{run_dir}/test.jmx")
 
@@ -2420,8 +2430,13 @@ class BaselineOrchestrator:
             )
             test_id = start_resp.get("test_id", f"baseline-{test_run.id}-lp{current_lp.id}-srv{server.id}")
 
-            # Pool setup
-            extra_props = None
+            # Template -J overrides (same values calibration ran with) + pool setup
+            extra_props = self._template_extra_properties(scenario.template_type)
+            if extra_props:
+                logger.info(
+                    "Execution for %s: template %s JMeter properties %s",
+                    server.hostname, scenario.template_type.value, extra_props,
+                )
             if needs_pool:
                 self._setup_pool(em_client, scenario.template_type)
 
@@ -2985,6 +3000,7 @@ class BaselineOrchestrator:
         from generator.generators.ops_sequence_generator import (
             ServerNormalOpsGenerator,
             ServerSteadyOpsGenerator,
+            ServerSteadyTransactionalOpsGenerator,
             ServerFileHeavyOpsGenerator,
             DbLoadOpsGenerator,
         )
@@ -2993,6 +3009,10 @@ class BaselineOrchestrator:
         template = scenario.template_type
         if template == TemplateType.server_steady:
             return ServerSteadyOpsGenerator(
+                test_run_id=test_run_id, load_profile=load_profile_name,
+            )
+        elif template == TemplateType.server_steady_transactional:
+            return ServerSteadyTransactionalOpsGenerator(
                 test_run_id=test_run_id, load_profile=load_profile_name,
             )
         elif template == TemplateType.server_file_heavy:
@@ -3051,8 +3071,41 @@ class BaselineOrchestrator:
     # ------------------------------------------------------------------
     _POOL_HEAP_PERCENT = {
         TemplateType.server_steady: 0.5,
+        TemplateType.server_steady_transactional: 0.5,
         TemplateType.server_file_heavy: 0.3,
     }
+
+    # Per-template JMeter -J properties. The JMX carries defaults
+    # (__P(intensity,0.8), __P(cpu_ms,200), __P(think_ms,100)); anything set
+    # here overrides them for BOTH calibration and execution — they must match,
+    # or the calibrated thread count would not reproduce during the real run.
+    _TEMPLATE_JMETER_PROPERTIES = {
+        # Transactional template halves the CPU burned per `work` request so
+        # the CPU target is reached with a mix dominated by real transactions.
+        TemplateType.server_steady_transactional: {"intensity": "0.5"},
+    }
+
+    @staticmethod
+    def _template_extra_properties(template_type: 'TemplateType') -> Optional[dict]:
+        """Extra -J properties for a template, or None when it uses JMX defaults."""
+        props = BaselineOrchestrator._TEMPLATE_JMETER_PROPERTIES.get(template_type)
+        return dict(props) if props else None
+
+    @staticmethod
+    def _jmx_filename_for(scenario: ScenarioORM) -> str:
+        """Map scenario.template_type to the JMX filename in artifacts/jmx/.
+
+        All server templates share the unified server-steady.jmx — the ops
+        CSV decides the op mix, the Switch Controller dispatches on op_type.
+        Mirrors Orchestrator._resolve_jmx_filename (live-compare mode).
+        """
+        template = scenario.template_type
+        template_val = template.value if hasattr(template, "value") else str(template)
+        if template_val == "db-load":
+            db_type = getattr(scenario, "db_type", None)
+            db_suffix = db_type.value if db_type and hasattr(db_type, "value") else (db_type or "postgresql")
+            return f"db-load-{db_suffix}.jmx"
+        return "server-steady.jmx"
 
     @staticmethod
     def _setup_pool(em_client: 'EmulatorClient', template_type: 'TemplateType') -> None:

@@ -42,6 +42,12 @@
     </button>
   </li>
   <li class="nav-item" role="presentation">
+    <button class="nav-link" id="tab-transactions-btn" data-bs-toggle="tab"
+            data-bs-target="#tab-transactions" type="button" role="tab">
+      <i class="bi bi-arrow-left-right me-1"></i>Transactions
+    </button>
+  </li>
+  <li class="nav-item" role="presentation">
     <button class="nav-link" id="tab-captured-btn" data-bs-toggle="tab"
             data-bs-target="#tab-captured" type="button" role="tab">
       <i class="bi bi-cpu me-1"></i>Captured Processes
@@ -317,7 +323,56 @@
 </div><!-- /tab-defaults -->
 
 <!-- ====================================================================== -->
-<!-- TAB 4 — Captured Processes                                              -->
+<!-- TAB 4 — Transactions (per-operation latency from the JTLs)              -->
+<!-- ====================================================================== -->
+<div class="tab-pane fade" id="tab-transactions" role="tabpanel">
+
+<div class="card shadow-sm mb-3">
+  <div class="card-header d-flex align-items-center">
+    <h6 class="mb-0">Transaction latency per operation</h6>
+    <small class="text-muted ms-3">
+      The JMeter label is the emulator operation, so this is latency per business
+      operation — base vs test.
+    </small>
+  </div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-4">
+        <label class="form-label small fw-bold">Server</label>
+        <select id="tx-server" class="form-select form-select-sm"></select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Load profile</label>
+        <select id="tx-lp" class="form-select form-select-sm"></select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-bold">Cycle</label>
+        <select id="tx-cycle" class="form-select form-select-sm">
+          <option value="">All cycles (pooled)</option>
+        </select>
+      </div>
+      <div class="col-md-2 d-flex align-items-end">
+        <button id="tx-render" class="btn btn-primary btn-sm">
+          <i class="bi bi-play-fill me-1"></i>Render
+        </button>
+      </div>
+    </div>
+    <div class="small text-muted mt-2">
+      Only <code>file</code> (real write — EDR scan-on-write / encrypt-on-write lands here)
+      and <code>networkclient</code> (real HTTP round trip, a control) have a latency an agent
+      can move. <code>work</code>, <code>disk</code>, <code>cpu_spike</code> and
+      <code>suspicious</code> are wall-clock-deadline or sleep-padded in the emulator — they are
+      load, not signal, and their deltas are shown greyed out for completeness only.
+    </div>
+  </div>
+</div>
+
+<div id="tx-container"><div class="text-muted small p-3">Pick a server and load profile, then Render.</div></div>
+
+</div><!-- /tab-transactions -->
+
+<!-- ====================================================================== -->
+<!-- TAB 5 — Captured Processes                                              -->
 <!-- ====================================================================== -->
 <div class="tab-pane fade" id="tab-captured" role="tabpanel">
   <div class="card">
@@ -339,7 +394,7 @@
 </div><!-- /tab-captured -->
 
 <!-- ====================================================================== -->
-<!-- TAB 5 — Logs (download install & execution logs; no SSH needed)          -->
+<!-- TAB 6 — Logs (download install & execution logs; no SSH needed)          -->
 <!-- ====================================================================== -->
 <div class="tab-pane fade" id="tab-logs" role="tabpanel">
   <div class="card">
@@ -495,6 +550,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!_manifest) loadChartManifest();
       loadComparableRuns();
     });
+    document.getElementById('tab-transactions-btn').addEventListener('shown.bs.tab', initTxTab);
   } catch (e) { showToast(e.message, 'danger'); }
 });
 
@@ -1428,6 +1484,147 @@ function renderCapturedProcesses(data) {
     html += '</tbody></table></div>';
   }
   box.innerHTML = html;
+}
+
+// ===========================================================================
+// Transactions tab — per-operation latency (base vs test) straight from the JTLs.
+// The JMeter label IS the emulator operation, so each row is one business
+// operation. Only `file` and `networkclient` do real work; everything else is a
+// wall-clock-deadline loop whose latency cannot move (shown greyed out).
+// ===========================================================================
+let _txInit = false;
+
+async function initTxTab() {
+  if (_txInit) return;
+  _txInit = true;
+  if (!_manifest) {
+    try {
+      _manifest = await API.get('/api/baseline-tests/' + RUN_ID + '/timeseries/manifest');
+    } catch (e) {
+      document.getElementById('tx-container').innerHTML =
+        `<div class="alert alert-danger">Could not load run manifest: ${escHtml(e.message)}</div>`;
+      return;
+    }
+  }
+  const opt = (v, l) => `<option value="${v}">${escHtml(String(l))}</option>`;
+  document.getElementById('tx-server').innerHTML =
+    _manifest.servers.map(s => opt(s.id, `${s.hostname} (#${s.id})`)).join('');
+  document.getElementById('tx-lp').innerHTML =
+    _manifest.load_profiles.map(lp => opt(lp.id, `#${lp.id} ${lp.name}`)).join('');
+  document.getElementById('tx-cycle').innerHTML =
+    '<option value="">All cycles (pooled)</option>'
+    + _manifest.cycles.map(c => opt(c, 'cycle ' + c)).join('');
+  document.getElementById('tx-render').addEventListener('click', renderTransactions);
+  if (_manifest.servers.length && _manifest.load_profiles.length) renderTransactions();
+}
+
+async function renderTransactions() {
+  const box = document.getElementById('tx-container');
+  const serverId = document.getElementById('tx-server').value;
+  const lpId     = document.getElementById('tx-lp').value;
+  const cycle    = document.getElementById('tx-cycle').value;
+  if (!serverId || !lpId) {
+    box.innerHTML = '<div class="alert alert-warning">Select a server and a load profile.</div>';
+    return;
+  }
+  box.innerHTML = '<div class="text-muted small p-3"><div class="spinner-border spinner-border-sm me-2"></div>Reading JTLs…</div>';
+
+  let d;
+  try {
+    let url = `/api/baseline-tests/${RUN_ID}/transactions?server_id=${serverId}&load_profile_id=${lpId}`;
+    if (cycle !== '') url += '&cycle=' + cycle;
+    d = await API.get(url);
+  } catch (e) {
+    box.innerHTML = `<div class="alert alert-danger">${escHtml(e.message)}</div>`;
+    return;
+  }
+
+  const num = v => (v == null ? '<span class="text-muted">—</span>' : Number(v).toFixed(2));
+  const delta = (v, real) => {
+    if (v == null) return '<span class="text-muted">—</span>';
+    if (!real) return `<span class="text-muted" title="deadline-pinned op — this delta is not meaningful">${v.toFixed(1)}%</span>`;
+    const cls = v > 10 ? 'text-danger fw-bold' : v > 5 ? 'text-warning fw-bold' : 'text-success';
+    return `<span class="${cls}">${(v >= 0 ? '+' : '') + v.toFixed(1)}%</span>`;
+  };
+
+  let html = '';
+  for (const n of (d.notes || [])) {
+    html += `<div class="alert alert-warning py-2 small">${escHtml(n)}</div>`;
+  }
+  const scope = d.pooled
+    ? `all cycles pooled (${(d.cycles_used || []).join(', ') || 'none'})`
+    : `cycle ${d.cycle}`;
+  html += `<div class="small text-muted mb-2">${escHtml(d.server_name)} · `
+        + `LP ${escHtml(d.load_profile_name)} · ${escHtml(scope)}`
+        + (d.base_available ? '' : ' · <span class="text-danger">no base — deltas unavailable</span>')
+        + '</div>';
+
+  html += `<div class="table-responsive"><table class="table table-sm table-bordered align-middle">
+    <thead class="table-light"><tr>
+      <th>Operation</th><th>Latency is real?</th>
+      <th class="text-end">base n</th><th class="text-end">test n</th>
+      <th class="text-end">base avg</th><th class="text-end">test avg</th><th class="text-end">Δ avg</th>
+      <th class="text-end">base p95</th><th class="text-end">test p95</th><th class="text-end">Δ p95</th>
+      <th class="text-end">base p99</th><th class="text-end">test p99</th><th class="text-end">Δ p99</th>
+      <th class="text-end">Δ err pp</th>
+    </tr></thead><tbody>`;
+  for (const r of (d.rows || [])) {
+    const b = r.base, t = r.test;
+    const badge = r.real_latency
+      ? `<span class="badge bg-success">real${r.is_probe ? ' · probe' : ' · control'}</span>`
+      : '<span class="badge bg-secondary">deadline-pinned</span>';
+    html += `<tr class="${r.real_latency ? '' : 'text-muted'}">
+      <td><code>${escHtml(r.label)}</code></td>
+      <td>${badge}</td>
+      <td class="text-end">${b ? b.count : '—'}</td>
+      <td class="text-end">${t ? t.count : '—'}</td>
+      <td class="text-end">${num(b && b.avg_ms)}</td>
+      <td class="text-end">${num(t && t.avg_ms)}</td>
+      <td class="text-end">${delta(r.delta_pct_avg_ms, r.real_latency)}</td>
+      <td class="text-end">${num(b && b.p95_ms)}</td>
+      <td class="text-end">${num(t && t.p95_ms)}</td>
+      <td class="text-end">${delta(r.delta_pct_p95_ms, r.real_latency)}</td>
+      <td class="text-end">${num(b && b.p99_ms)}</td>
+      <td class="text-end">${num(t && t.p99_ms)}</td>
+      <td class="text-end">${r.delta_error_rate_pp == null ? '—' : r.delta_error_rate_pp}</td>
+    </tr>`;
+  }
+  html += '</tbody></table></div>';
+
+  const labels = Object.keys(d.series || {});
+  if (labels.length) {
+    if (d.series_note) {
+      html += `<div class="small text-muted">${escHtml(d.series_note)}</div>`;
+    }
+    for (const label of labels) {
+      html += `<div class="card mb-3"><div class="card-body">
+        <div id="tx-plot-${label}" style="height:320px"></div></div></div>`;
+    }
+  }
+  box.innerHTML = html;
+
+  for (const label of labels) {
+    const s = d.series[label];
+    const traces = [];
+    const mk = (side, colour) => {
+      if (!s[side]) return;
+      traces.push({
+        x: s[side].t.map(v => v / 60),
+        y: s[side].p95_ms,
+        mode: 'lines+markers', name: `${label} · ${side}`,
+        line: {color: colour},
+      });
+    };
+    mk('base', '#6c757d');
+    mk('test', '#0d6efd');
+    Plotly.newPlot(`tx-plot-${label}`, traces, {
+      title: `${label} — p95 latency per ${d.bucket_sec}s bucket`,
+      xaxis: {title: 'minutes from start'},
+      yaxis: {title: 'p95 latency (ms)', rangemode: 'tozero'},
+      margin: {t: 40, r: 20, b: 45, l: 60},
+      legend: {orientation: 'h'},
+    }, {responsive: true, displaylogo: false});
+  }
 }
 </script>
 {% endblock %}

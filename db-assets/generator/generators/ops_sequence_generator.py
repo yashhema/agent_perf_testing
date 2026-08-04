@@ -8,7 +8,7 @@ configured ratios and seeded deterministically so that:
   - Different load profiles get different sequences
   - Base and Initial phases use the SAME sequence (for valid comparison)
 
-All server generators (Normal, Steady, FileHeavy) output a unified CSV
+All server generators (Normal, Steady, SteadyTransactional, FileHeavy) output a unified CSV
 schema so they can share a single JMX template (server-steady.jmx):
   seq_id, op_type, size_bracket, target_size_kb, output_format,
   output_folder_idx, is_confidential, make_zip, source_file_ids
@@ -216,6 +216,44 @@ class ServerSteadyOpsGenerator(OpsSequenceGenerator):
 
             operations.append(row)
         return operations
+
+
+class ServerSteadyTransactionalOpsGenerator(ServerSteadyOpsGenerator):
+    """Generate operation sequence for the server-steady-transactional template.
+
+    Distribution: 55% work, 25% file, 10% networkclient, 8% disk,
+                  1% cpu_spike, 1% suspicious
+
+    Purpose: measure whether an installed agent slows down a production-like
+    BUSINESS workload. Only two of the emulator's ops return a real, agent-
+    sensitive transaction time:
+      - `file`         — real write (+ optional zip); EDR scan-on-write and
+                         CTE encrypt-on-write land here. THE probe.
+      - `networkclient`— real HTTP round trip; endpoint agents sit off the
+                         network path, so this is the CONTROL.
+    `work`, `cpu_spike`, `disk` and `suspicious` are wall-clock-deadline (or
+    sleep-padded) in the Java emulator, so their latency cannot move no matter
+    what the agent does — they are LOAD, not signal. `work` stays the CPU
+    backbone (dropping it further would push the calibrated thread count past
+    calibration.max_thread_count); `disk` adds real I/O pressure.
+
+    Paired with -Jintensity=0.5 (see BaselineOrchestrator._template_extra_
+    properties), which halves the CPU burned per `work` request. `suspicious`
+    is held at 1% — a rare anomaly, not business load.
+
+    Only the op mix differs from ServerSteadyOpsGenerator; the deterministic,
+    seeded file-size baking is inherited unchanged (that is what makes `file`
+    latency comparable between the base and test phases).
+    """
+
+    OP_POOL = (
+        ['work'] * 55 +
+        ['file'] * 25 +
+        ['networkclient'] * 10 +
+        ['disk'] * 8 +
+        ['cpu_spike'] * 1 +
+        ['suspicious'] * 1
+    )
 
 
 class ServerFileHeavyOpsGenerator(OpsSequenceGenerator):

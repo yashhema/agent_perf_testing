@@ -61,6 +61,37 @@ def resolve_base_stats_by_cycle(
     return {r.cycle: r.stats_data for r in rows if r.stats_data}
 
 
+def resolve_base_jtls_by_cycle(
+    session: Session,
+    run: Optional[BaselineTestRunORM],
+    target: Optional[BaselineTestRunTargetORM],
+    load_profile_id: int,
+) -> Dict[int, str]:
+    """Return {cycle: jtl_path} for the base of one (target, load profile).
+
+    Same resolution policy as resolve_base_stats_by_cycle — the JMeter side of
+    the same base — so the transaction table and the system-stats charts can
+    never end up describing two different base runs.
+    """
+    if run is not None and run.parent_run_id and target is not None:
+        rows = (session.query(BaselineExecutionResultORM)
+                .filter(BaselineExecutionResultORM.baseline_test_run_id == run.parent_run_id,
+                        BaselineExecutionResultORM.server_id == target.target_id,
+                        BaselineExecutionResultORM.load_profile_id == load_profile_id)
+                .all())
+        by_cycle = {r.cycle: r.jtl_path for r in rows if r.jtl_path}
+        if by_cycle:
+            return by_cycle
+
+    if target is None or not target.compare_snapshot_id:
+        return {}
+    rows = (session.query(SnapshotProfileDataORM)
+            .filter(SnapshotProfileDataORM.snapshot_id == target.compare_snapshot_id,
+                    SnapshotProfileDataORM.load_profile_id == load_profile_id)
+            .all())
+    return {r.cycle: r.jtl_data for r in rows if r.jtl_data}
+
+
 def resolve_base_for_comparison(
     session: Session,
     run: Optional[BaselineTestRunORM],

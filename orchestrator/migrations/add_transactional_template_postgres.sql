@@ -1,0 +1,24 @@
+-- PostgreSQL: adds 'server_steady_transactional' to the templatetype enum.
+--
+-- New TemplateType enum member (models/enums.py) for the transaction-oriented
+-- variant of server-steady: op mix work 55 / file 25 / networkclient 10 /
+-- disk 8 / cpu_spike 1 / suspicious 1, run at -Jintensity=0.5.
+--
+-- SQLAlchemy's Enum() persists the enum MEMBER NAME, so the label is
+-- 'server_steady_transactional' (underscores), NOT 'server-steady-transactional'.
+--
+-- IMPORTANT — ALTER TYPE ... ADD VALUE CANNOT RUN INSIDE A TRANSACTION BLOCK
+-- on PostgreSQL < 12. Run it as a single statement, e.g.:
+--
+--   psql -U <user> -d <db> -c "ALTER TYPE templatetype ADD VALUE IF NOT EXISTS 'server_steady_transactional';"
+--
+-- Do NOT wrap it in BEGIN/COMMIT and do NOT feed this file through a runner
+-- that opens a transaction. Restart the orchestrator afterwards.
+--
+-- Verify the type name and current labels first:
+--   SELECT t.typname, e.enumlabel
+--   FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+--   WHERE t.typname = 'templatetype'
+--   ORDER BY e.enumsortorder;
+
+ALTER TYPE templatetype ADD VALUE IF NOT EXISTS 'server_steady_transactional';

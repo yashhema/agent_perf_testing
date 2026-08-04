@@ -35,7 +35,8 @@ Usage:
 
 Test case YAML format:
     name: "my-test"
-    template: "server-steady"          # server-steady, server-normal, server-file-heavy, db-load
+    template: "server-steady"          # server-steady, server-steady-transactional,
+                                       # server-normal, server-file-heavy, db-load
     profiles: [low, high]              # load profile names
     duration_sec: 3600                 # optional — override test duration (seconds)
     targets:
@@ -629,7 +630,8 @@ def main():
                         help="Override test duration in seconds (e.g. 3600 for 1 hour). "
                              "Overrides both test case YAML and DB values.")
     parser.add_argument("--template", default=None,
-                        help="Override template type (e.g. server-steady, server-normal). "
+                        help="Override template type (e.g. server-steady, "
+                             "server-steady-transactional, server-normal). "
                              "Uses test case value if omitted.")
     parser.add_argument("--snapshot", "-s", default=None,
                         help="Override snapshot name for all targets (e.g. 'clean-os-baseline'). "

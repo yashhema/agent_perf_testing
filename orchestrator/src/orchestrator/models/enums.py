@@ -52,6 +52,10 @@ class TemplateType(str, Enum):
     server_file_heavy = "server-file-heavy"
     db_load = "db-load"
     server_steady = "server-steady"
+    # Transaction-oriented variant of server-steady: more file/network/disk ops
+    # and half the CPU burn intensity, so a larger share of the load has a real
+    # (agent-sensitive) transaction time. Same unified server-steady.jmx.
+    server_steady_transactional = "server-steady-transactional"
 
 
 class FunctionalTestPhase(str, Enum):

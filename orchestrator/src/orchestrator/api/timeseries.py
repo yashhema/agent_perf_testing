@@ -55,7 +55,17 @@ from orchestrator.models.orm import (
     TestBatchChildRunORM,
 )
 from orchestrator.services.agent_set_config import resolve_attribution_patterns
-from orchestrator.services.base_stats import resolve_base_stats_path
+from orchestrator.services.base_stats import (
+    resolve_base_jtls_by_cycle,
+    resolve_base_stats_path,
+)
+from orchestrator.services.transaction_stats import (
+    PROBE_LABEL,
+    REAL_LATENCY_LABELS,
+    compare_label_stats,
+    label_timeseries,
+    pooled_label_stats,
+)
 from orchestrator.services.auth import get_current_user
 
 
@@ -487,6 +497,101 @@ def get_timeseries_data(
                 })
 
     return {"series": series_list}
+
+
+# ---------------------------------------------------------------------------
+# Transactions — per-operation (per-JTL-label) latency, base vs test
+# ---------------------------------------------------------------------------
+@router.get("/{run_id}/transactions")
+def get_transaction_stats(
+    run_id: int,
+    server_id: int = Query(..., description="Target server id"),
+    load_profile_id: int = Query(..., description="Load profile id"),
+    cycle: Optional[int] = Query(
+        None, description="Cycle number. Omit to pool the raw samples of every cycle "
+                          "(matches how the verdict pools cycles)."),
+    bucket_sec: int = Query(60, ge=5, le=600, description="Chart bucket size in seconds"),
+    session: Session = Depends(get_session),
+):
+    """Per-operation transaction latency for one (server, load profile).
+
+    The JMeter label is the emulator op type, so this is latency per business
+    operation. Only `file` and `networkclient` do real (non-deadline-pinned)
+    work — the other ops are reported for completeness but their latency cannot
+    move no matter what the agent does. See services/transaction_stats.py.
+    """
+    run = session.get(BaselineTestRunORM, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Baseline test run not found")
+
+    target = next((t for t in run.targets if t.target_id == server_id), None)
+    server_obj = session.get(ServerORM, server_id)
+    lp = session.get(LoadProfileORM, load_profile_id)
+
+    q = (session.query(BaselineExecutionResultORM)
+         .filter(BaselineExecutionResultORM.baseline_test_run_id == run_id,
+                 BaselineExecutionResultORM.server_id == server_id,
+                 BaselineExecutionResultORM.load_profile_id == load_profile_id))
+    if cycle is not None:
+        q = q.filter(BaselineExecutionResultORM.cycle == cycle)
+    exec_rows = q.order_by(BaselineExecutionResultORM.cycle).all()
+
+    test_jtls = [r.jtl_path for r in exec_rows if r.jtl_path]
+    cycles_used = [r.cycle for r in exec_rows if r.jtl_path]
+
+    base_by_cycle = resolve_base_jtls_by_cycle(session, run, target, load_profile_id)
+    if cycle is not None and base_by_cycle:
+        # Exact cycle if captured, else the lowest — base data is often captured
+        # once and reused across cycles (same policy as resolve_base_stats_path).
+        chosen = base_by_cycle.get(cycle) or base_by_cycle[min(base_by_cycle)]
+        base_jtls = [chosen]
+    else:
+        base_jtls = [p for _c, p in sorted(base_by_cycle.items())]
+
+    base_stats = pooled_label_stats(base_jtls)
+    test_stats = pooled_label_stats(test_jtls)
+
+    notes: List[str] = []
+    if not test_jtls:
+        notes.append("No JTL recorded for this run / server / load profile.")
+    if not base_jtls:
+        notes.append("No base JTL available — deltas cannot be computed.")
+    missing = [p for p in test_jtls + base_jtls if p and not Path(p).exists()]
+    if missing:
+        notes.append(f"{len(missing)} JTL file(s) referenced in the DB are missing on disk.")
+
+    # Chart series only for the ops whose latency is real; charting a
+    # deadline-pinned op would draw a flat line and invite a wrong conclusion.
+    series: Dict[str, Dict[str, Any]] = {}
+    base_series = label_timeseries(base_jtls[0], bucket_sec) if base_jtls else {}
+    test_series = label_timeseries(test_jtls[0], bucket_sec) if test_jtls else {}
+    for label in REAL_LATENCY_LABELS:
+        if label in base_series or label in test_series:
+            series[label] = {
+                "base": base_series.get(label),
+                "test": test_series.get(label),
+            }
+
+    return {
+        "run_id": run_id,
+        "server_id": server_id,
+        "server_name": server_obj.hostname if server_obj else str(server_id),
+        "load_profile_id": load_profile_id,
+        "load_profile_name": lp.name if lp else str(load_profile_id),
+        "cycle": cycle,
+        "cycles_used": cycles_used,
+        "pooled": cycle is None,
+        "bucket_sec": bucket_sec,
+        "base_available": bool(base_jtls),
+        "real_latency_labels": list(REAL_LATENCY_LABELS),
+        "probe_label": PROBE_LABEL,
+        "rows": compare_label_stats(base_stats, test_stats),
+        "series": series,
+        "series_note": ("Chart shows cycle "
+                        f"{cycles_used[0] if cycles_used else '?'} only; the table pools "
+                        "all cycles." if cycle is None and len(cycles_used) > 1 else None),
+        "notes": notes,
+    }
 
 
 # ---------------------------------------------------------------------------

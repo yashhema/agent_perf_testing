@@ -49,7 +49,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   } catch(e) { console.warn('Could not load labs:', e); }
 
-  const templateOptions = ['server-steady', 'server-normal', 'server-file-heavy', 'db-load'];
+  const templateOptions = ['server-steady', 'server-steady-transactional',
+                           'server-normal', 'server-file-heavy', 'db-load'];
 
   // Render table
   function renderTable(items) {

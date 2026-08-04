@@ -534,6 +534,50 @@ RULE_TEMPLATES: Dict[str, RuleTemplate] = {
         unit="",
         default_threshold=0.20,
     ),
+    # ---- Statistical Tests: per-operation (per-JTL-label) transaction latency ----
+    # comparison.py emits one test per label as `jtl:{label}:response_time_ms`.
+    # Scoping the gate to a single operation is the point: the all-ops
+    # distribution is dominated by deadline-pinned ops (`work` etc.) whose
+    # latency cannot move, so pooling them DILUTES a real regression — a
+    # measured 50% file-op regression came out as Cliff's delta 0.024 on the
+    # pooled metric versus 0.27 on `file` alone.
+    # Skipped automatically (passed=True) on templates that emit no such op.
+    "stat_jtl_file_latency_impact": RuleTemplate(
+        key="stat_jtl_file_latency_impact",
+        name="File Operation Latency Impact (statistical)",
+        category="statistical_jtl",
+        description="Cliff's delta on the latency of `file` operations only "
+                    "(real write, optionally zipped). This is the transaction "
+                    "an endpoint agent actually touches — EDR scan-on-write and "
+                    "encrypt-on-write land here. A positive delta means the "
+                    "agent made file operations slower. Two-gate: significant + "
+                    "meaningful effect size.",
+        data_source="jtl_statistical",
+        metric="jtl:file:response_time_ms",
+        statistic="cliff_delta",
+        comparison_mode="two_gate",
+        operator="lt",
+        unit="",
+        default_threshold=0.20,
+    ),
+    "stat_jtl_network_latency_impact": RuleTemplate(
+        key="stat_jtl_network_latency_impact",
+        name="Network Operation Latency Impact (statistical)",
+        category="statistical_jtl",
+        description="Cliff's delta on the latency of `networkclient` operations "
+                    "only (real HTTP round trip to the partner host). Endpoint "
+                    "agents sit off the network path, so this is a CONTROL: it is "
+                    "expected to stay flat, and movement here suggests the whole "
+                    "host — not the file path — is under pressure. Informational; "
+                    "not part of the presets.",
+        data_source="jtl_statistical",
+        metric="jtl:networkclient:response_time_ms",
+        statistic="cliff_delta",
+        comparison_mode="two_gate",
+        operator="lt",
+        unit="",
+        default_threshold=0.20,
+    ),
     "stat_jtl_error_rate_impact": RuleTemplate(
         key="stat_jtl_error_rate_impact",
         name="Error Rate Impact (statistical)",
@@ -579,6 +623,7 @@ RULE_PRESETS: Dict[str, RulePreset] = {
             # --- JTL statistical rules (two-gate, verdict-determining) ---
             PresetRule("stat_jtl_throughput_impact", -0.20, "critical"),
             PresetRule("stat_jtl_response_time_impact", 0.20, "critical"),
+            PresetRule("stat_jtl_file_latency_impact", 0.20, "critical"),
         ],
     ),
     "strict": RulePreset(
@@ -603,6 +648,7 @@ RULE_PRESETS: Dict[str, RulePreset] = {
             # --- JTL statistical rules (tighter thresholds) ---
             PresetRule("stat_jtl_throughput_impact", -0.147, "critical"),
             PresetRule("stat_jtl_response_time_impact", 0.147, "critical"),
+            PresetRule("stat_jtl_file_latency_impact", 0.147, "critical"),
         ],
     ),
     "lenient": RulePreset(
@@ -627,6 +673,7 @@ RULE_PRESETS: Dict[str, RulePreset] = {
             # --- JTL statistical rules (relaxed thresholds) ---
             PresetRule("stat_jtl_throughput_impact", -0.33, "critical"),
             PresetRule("stat_jtl_response_time_impact", 0.33, "critical"),
+            PresetRule("stat_jtl_file_latency_impact", 0.33, "critical"),
         ],
     ),
 }

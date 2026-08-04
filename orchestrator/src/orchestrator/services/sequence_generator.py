@@ -45,6 +45,7 @@ from generator.generators.ops_sequence_generator import (
     ServerFileHeavyOpsGenerator,
     ServerNormalOpsGenerator,
     ServerSteadyOpsGenerator,
+    ServerSteadyTransactionalOpsGenerator,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,9 @@ class SequenceGenerationService:
 
         elif template == TemplateType.server_steady:
             return ServerSteadyOpsGenerator(test_run_id, load_profile_name)
+
+        elif template == TemplateType.server_steady_transactional:
+            return ServerSteadyTransactionalOpsGenerator(test_run_id, load_profile_name)
 
         elif template == TemplateType.db_load:
             db_type = server.db_type.value if server.db_type else "postgresql"
