@@ -2917,3 +2917,49 @@ harmless module-level defs.)
       place for future screenshot runs (both local/gitignored).
     - .gitignore: added local_test.db / runbook_test.db / *.db-shm / *.db-wal /
       *.bak so test fixtures + backups never commit.
+
+2026-08-13  setup/check_transaction_collection.py (NEW) — is transaction data
+            actually being collected?
+    - New read-only diagnostic (writes only with --fix) that walks the whole
+      transaction-data chain for one or more baseline_test_run ids and says,
+      per link, whether the Transactions tab / Excel Transactions sheets /
+      the stat_jtl_file_latency_impact verdict will have real data:
+        A1 DB knows 'server_steady_transactional' (Postgres pg_enum /
+           SQL Server scenarios CHECK constraint; prints the exact DDL when not)
+        A2 run's scenario template_type, and whether it emits file ops at all
+        A3 run and its parent/base share the same template
+        B0 the generated ops CSV actually contains op_type=file rows
+        B1 one execution row per (server, LP, cycle) with a non-NULL jtl_path
+        B2 those JTLs exist on disk (same resolver chain as
+           diagnose_transaction_latency.py)
+        B3 the JTLs contain `file` + `networkclient` samples, plus an op-mix
+           sanity check against the template's declared mix (--strict-mix to
+           make a >10pp deviation a FAIL)
+        B4 the BASE side resolves, via services.base_stats.resolve_base_jtls_by_cycle
+           — the same call api/timeseries makes, so this tool and the
+           Transactions tab can never disagree. new_baseline runs are exempt.
+        B5 dry render of the GET /{run_id}/transactions table (base/test p95 +
+           delta%) straight from services.transaction_stats
+        C1 stats_path present + on disk, cpu_avg populated
+        C2 per-target service_monitor_patterns non-empty (COLLECTION gate)
+        C3 tested_agent_id set and BOTH gates non-empty, via
+           agent_set_config.derive_collection_patterns_for_agent /
+           resolve_attribution_patterns
+        D1 tested agent has active analysis rules
+        D2 it specifically has stat_jtl_file_latency_impact
+    - --fix is deliberately narrow: it ADDS only the missing
+      stat_jtl_file_latency_impact rule (preset threshold/severity) to an agent
+      that already has rules, so tuned thresholds survive; it applies the full
+      preset only to an agent with ZERO rules. Full reset stays opt-in via
+      setup/fix_policy.py --force-rules. --recompute re-runs the vs_baseline
+      verdicts afterwards (reuses recompute_comparisons.recompute).
+    - Exit codes: 0 all OK, 1 any FAIL, 2 WARNs only.
+    - pyflakes clean. Verified end to end against a throwaway SQLite DB built
+      from the current ORM with synthetic JTLs carrying a +50% file-op
+      regression: B5 reported file p95 54 -> 82 ms (+51.9%) while every
+      deadline-pinned op stayed flat, B4 resolved the base, and D2 caught the
+      missing rule and repaired it with --fix (the pre-existing rule was left
+      in place). NOT yet run against prod Postgres.
+    - Note: the local SQLite fixtures (orchestrator/local_test.db) are stale
+      vs the ORM (no baseline_test_runs.main_agent_id), so they cannot be used
+      to exercise this script; that drift predates this change.
