@@ -207,6 +207,47 @@ def check_db_enum(session, url: str) -> None:
         warn("A1", f"enum check could not run: {exc}")
 
 
+def check_batch_linkage(session, run) -> List[int]:
+    """A4 — is this run a grouped-test parent or child? Returns child run ids.
+
+    A grouped test is a BATCH: the run you created is the OS parent, and the
+    per-agent-set CHILD runs are separate baseline_test_runs. The agent, and
+    therefore the whole policy verdict, lives on the children — checking only
+    the parent tells you nothing about them.
+    """
+    try:
+        from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
+    except ImportError:
+        return []
+    children: List[int] = []
+    batches = (session.query(TestBatchORM)
+               .filter(TestBatchORM.os_parent_test_id == run.id).all())
+    for b in batches:
+        rows = (session.query(TestBatchChildRunORM)
+                .filter(TestBatchChildRunORM.batch_id == b.id)
+                .order_by(TestBatchChildRunORM.execution_order).all())
+        ids = [r.baseline_test_run_id for r in rows]
+        children.extend(ids)
+        if ids:
+            ok("A4", f"run #{run.id} is the OS PARENT of batch #{b.id} "
+                     f"'{b.name}' with {len(ids)} child run(s): {ids} "
+                     f"({', '.join(r.agent_set_name for r in rows)}). The agent "
+                     f"under test lives on those — check them: "
+                     f"python setup/check_transaction_collection.py "
+                     f"{' '.join(map(str, ids))}")
+        else:
+            warn("A4", f"run #{run.id} is the OS parent of batch #{b.id} but the "
+                       f"batch has NO child runs recorded.")
+    as_child = (session.query(TestBatchChildRunORM)
+                .filter(TestBatchChildRunORM.baseline_test_run_id == run.id).first())
+    if as_child:
+        ok("A4", f"run #{run.id} is a CHILD of batch #{as_child.batch_id}, "
+                 f"agent set '{as_child.agent_set_name}'.")
+    if not batches and not as_child:
+        ok("A4", f"run #{run.id} is a standalone run (not part of a test batch).")
+    return sorted(set(children))
+
+
 def check_scenario(run, label: str) -> Optional[str]:
     """A2 — template of this run; returns the template value."""
     scenario = run.scenario
@@ -375,11 +416,28 @@ def check_transactions(session, run, resolve, cfg_generated_dir: str,
                 ok("B4", f"{tag}: base resolves to {len(base_paths)} JTL(s) "
                          f"(cycles {sorted(base_by_cycle)}).")
 
-            # B5 — dry render of the endpoint payload
+            # B5 — dry render of the endpoint payload.
+            # transaction_stats.read_samples does Path(jtl_path).exists() on the
+            # RAW DB value, so it only sees relative paths when the process CWD
+            # happens to be the one they were written against. Feed it resolved
+            # paths, and say so when the two differ — that difference is exactly
+            # what decides whether the live endpoint finds the same data.
             test_paths = [r.jtl_path for r in by_group.get((sid, lpid), []) if r.jtl_path]
+            raw_all = base_paths + test_paths
+            unresolvable_raw = [p for p in raw_all if not Path(p).exists()]
+            if unresolvable_raw:
+                warn("B5", f"{tag}: {len(unresolvable_raw)}/{len(raw_all)} jtl_path "
+                           f"value(s) are RELATIVE and do not resolve from this "
+                           f"CWD ({Path.cwd()}). This script resolves them; the "
+                           f"live endpoint does NOT — it resolves them against "
+                           f"the orchestrator process's CWD (normally "
+                           f"orchestrator/). Confirm the Transactions tab in the "
+                           f"browser. e.g. {unresolvable_raw[0]}")
+            res_base = [str(resolve(p)) for p in base_paths if resolve(p)]
+            res_test = [str(resolve(p)) for p in test_paths if resolve(p)]
             try:
-                rows_out = compare_label_stats(pooled_label_stats(base_paths),
-                                               pooled_label_stats(test_paths))
+                rows_out = compare_label_stats(pooled_label_stats(res_base),
+                                               pooled_label_stats(res_test))
             except Exception as exc:
                 fail("B5", f"{tag}: building the transaction table raised {exc!r}.")
                 continue
@@ -449,25 +507,67 @@ def check_stats(session, run, resolve) -> None:
     if gone:
         fail("C1", f"{len(gone)} stats file(s) recorded in the DB are not on disk.")
     if no_cpu:
-        warn("C1", f"{len(no_cpu)} execution row(s) have cpu_avg = NULL.")
+        # KNOWN PRE-EXISTING BUG, not a property of this run:
+        # baseline_orchestrator.py writes row.cpu_avg = summary_dict.get("cpu_avg"),
+        # but summary_dict is asdict(StatsSummary), whose keys are the metric
+        # names (cpu_percent, memory_percent, ...) each holding a MetricSummary.
+        # There has never been a top-level "cpu_avg" key, so these columns are
+        # NULL for every baseline run. The charts/verdicts read the stats JSON
+        # instead and are unaffected; the dashboard CPU column and the Excel
+        # raw-data cpu_* columns are the visible casualties.
+        pct = "all" if len(no_cpu) == len(exec_rows) else str(len(no_cpu))
+        warn("C1", f"{pct} of {len(exec_rows)} execution row(s) have cpu_avg = NULL "
+                   f"— known pre-existing bug (baseline_orchestrator reads a "
+                   f"'cpu_avg' key that StatsSummary never had; should be "
+                   f"summary_dict['cpu_percent']['avg']). Charts/verdicts read "
+                   f"the stats JSON and are unaffected; the dashboard CPU column "
+                   f"and Excel cpu_* columns are blank.")
     if not (no_stats or gone or no_cpu):
         ok("C1", f"all {len(exec_rows)} execution row(s) have stats on disk and "
                  f"a populated cpu_avg.")
 
+    # Per-process patterns only matter when there IS an agent under test. A
+    # new_baseline measures the clean OS: empty patterns are correct there, and
+    # system-wide CPU/mem/disk/net are collected regardless.
+    agent_expected = bool([t for t in run.targets if t.tested_agent_id])
+    is_baseline = getattr(run.test_type, "value", run.test_type) == "new_baseline"
+
     srv = {s.id: s for s in session.query(ServerORM).all()}
     for t in run.targets:
-        host = getattr(srv.get(t.target_id), "hostname", t.target_id)
+        server_obj = srv.get(t.target_id)
+        host = getattr(server_obj, "hostname", t.target_id)
         pats = t.service_monitor_patterns or []
-        if not pats:
-            fail("C2", f"{host}: service_monitor_patterns is EMPTY — the emulator "
-                       f"recorded no per-process rows, so per-agent CPU/mem will "
-                       f"be 0. Fix the agent's detection-rule service_regex.")
-        else:
+        srv_pats = getattr(server_obj, "service_monitor_patterns", None) or []
+        if pats:
             ok("C2", f"{host}: collection patterns = {pats}")
+        elif not agent_expected:
+            ok("C2", f"{host}: service_monitor_patterns empty, but no agent is "
+                     f"under test on this run"
+                     + (" (new_baseline = clean OS)" if is_baseline else "")
+                     + " — correct. System-wide stats are unaffected."
+                     + (f" (server-level patterns exist: {srv_pats})"
+                        if srv_pats else ""))
+        else:
+            fail("C2", f"{host}: service_monitor_patterns is EMPTY on the RUN "
+                       f"TARGET row although an agent is under test — the "
+                       f"emulator is configured from this column only "
+                       f"(core/baseline_execution.py set_config, no fallback), "
+                       f"so no per-process rows were recorded and per-agent "
+                       f"CPU/mem will be 0."
+                       + (f" NOTE: the SERVER row does have {srv_pats} — the "
+                          f"per-run copy is what did not get populated."
+                          if srv_pats else
+                          " Fix the agent's detection-rule service_regex."))
 
         if not t.tested_agent_id:
-            warn("C3", f"{host}: tested_agent_id is NULL — per-agent attribution "
-                       f"and the policy verdict have no agent to attach to.")
+            if is_baseline:
+                ok("C3", f"{host}: no tested_agent_id, as expected for a "
+                         f"new_baseline (clean OS, nothing installed).")
+            else:
+                warn("C3", f"{host}: tested_agent_id is NULL — per-agent "
+                           f"attribution and the policy verdict have no agent "
+                           f"to attach to. On a grouped test the agent lives on "
+                           f"the CHILD runs; check those run ids (see A4).")
             continue
         agent = session.get(AgentORM, t.tested_agent_id)
         aname = getattr(agent, "name", t.tested_agent_id)
@@ -475,7 +575,6 @@ def check_stats(session, run, resolve) -> None:
             from orchestrator.services.agent_set_config import (
                 derive_collection_patterns_for_agent, resolve_attribution_patterns,
             )
-            server_obj = srv.get(t.target_id)
             coll, _dirs = derive_collection_patterns_for_agent(
                 session, server_obj, agent.id)
             attr, attr_src = resolve_attribution_patterns(session, agent, server_obj)
@@ -516,8 +615,14 @@ def check_rules(session, run, do_fix: bool, preset_key: str) -> bool:
 
     agent_ids = sorted({t.tested_agent_id for t in run.targets if t.tested_agent_id})
     if not agent_ids:
-        warn("D1", f"run #{run.id}: no tested_agent_id on any target — no policy "
-                   f"verdict will be produced.")
+        if getattr(run.test_type, "value", run.test_type) == "new_baseline":
+            ok("D1", f"run #{run.id}: new_baseline — no agent, so no policy "
+                     f"verdict is expected.")
+        else:
+            warn("D1", f"run #{run.id}: no tested_agent_id on any target — no "
+                       f"policy verdict will be produced for THIS run. If this "
+                       f"is a grouped-test parent, the agents are on its child "
+                       f"runs (see A4) — check those ids instead.")
         return False
 
     changed = False
@@ -603,6 +708,7 @@ def main() -> int:
 
     engine = create_engine(url)
     rules_changed_runs: List[int] = []
+    suggested_children: set = set()
     with Session(engine) as session:
         print("=== A. PREREQUISITES")
         check_db_enum(session, url)
@@ -617,6 +723,9 @@ def main() -> int:
                   f"state={getattr(run.state, 'value', run.state)}  "
                   f"parent_run_id={run.parent_run_id}  cycles={run.cycle_count}")
             template = check_scenario(run, f"run #{run.id}")
+            batch_children = check_batch_linkage(session, run)
+            suggested_children.update(c for c in batch_children
+                                      if c not in args.run_ids)
 
             parent = (session.get(BaselineTestRunORM, run.parent_run_id)
                       if run.parent_run_id else None)
@@ -665,6 +774,13 @@ def main() -> int:
             print("\nNOTE: rules changed. Re-run with --recompute (or "
                   f"`python setup/fix_policy.py {' '.join(map(str, rules_changed_runs))}`) "
                   "so the verdicts reflect them.")
+
+    if suggested_children:
+        print(f"\nNOTE: grouped-test child run(s) not checked in this pass: "
+              f"{sorted(suggested_children)}. The agent under test — and so the "
+              f"whole policy verdict — lives on those runs. Re-run with:\n"
+              f"  python setup/check_transaction_collection.py "
+              f"{' '.join(map(str, sorted(suggested_children)))}")
 
     fails = [r for r in _results if r[0] == "FAIL"]
     warns = [r for r in _results if r[0] == "WARN"]

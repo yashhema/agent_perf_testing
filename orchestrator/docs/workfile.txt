@@ -2963,3 +2963,46 @@ harmless module-level defs.)
     - Note: the local SQLite fixtures (orchestrator/local_test.db) are stale
       vs the ORM (no baseline_test_runs.main_agent_id), so they cannot be used
       to exercise this script; that drift predates this change.
+
+2026-08-13b check_transaction_collection.py — fixes from the first prod run
+            (runs 56 / 57)
+    - B5 was a FALSE FAIL ("the Transactions table would have no real-latency
+      rows"). services.transaction_stats.read_samples does
+      Path(jtl_path).exists() on the RAW DB value; jtl_path is stored RELATIVE
+      (results/<run>/...), so running the script from the repo root resolved
+      nothing while B3 (which uses the resolver) found the same samples fine.
+      B5 now feeds RESOLVED paths, and emits a WARN naming the CWD when the raw
+      values do not resolve — the live endpoint has the same CWD sensitivity
+      (it resolves against the orchestrator process's CWD, normally
+      orchestrator/), so that warning is a real thing to confirm in the browser.
+    - C2 was a FALSE FAIL on new_baseline runs: empty
+      BaselineTestRunTargetORM.service_monitor_patterns is CORRECT when no
+      agent is under test (a new_baseline measures the clean OS, and system-wide
+      CPU/mem/disk/net need no patterns). Now keyed off whether any target has
+      tested_agent_id: OK when no agent, FAIL only when an agent IS under test —
+      and in that case it also reports whether the SERVER row has patterns, to
+      distinguish "never configured" from "the per-run copy did not populate".
+    - C3/D1 likewise: NULL tested_agent_id is expected on a new_baseline, and on
+      a grouped-test PARENT it just means the agents are on the child runs.
+    - C1 cpu_avg=NULL downgraded to an explained WARN. ROOT CAUSE FOUND (NOT
+      fixed — src change, needs approval): baseline_orchestrator.py:3203-3208
+      does row.cpu_avg = summary_dict.get("cpu_avg") etc., but summary_dict is
+      dataclasses.asdict(StatsSummary), whose keys are cpu_percent /
+      memory_percent / disk_* / network_*, each a MetricSummary with .avg/.p50/
+      .p95/.min/.max. There is no top-level "cpu_avg" key and never was, so
+      baseline_execution_results.cpu_avg/p50/p95/min/max and mem_avg are NULL
+      for EVERY baseline run ever recorded. Correct source is
+      summary_dict["cpu_percent"]["avg"] (and ["memory_percent"]["avg"] for
+      mem_avg). Charts and verdicts read the stats JSON so they are unaffected;
+      the visible casualties are the dashboard per-execution CPU column
+      (dashboard.html:547 shows '-') and the Excel raw-data cpu_*/mem_avg
+      columns (export_results.py:289/307/308), plus diagnose_agent_stats.py
+      which flags cpu_avg==0 as a failure.
+    - NEW A4 check: grouped-test linkage. Reports whether a run is the OS PARENT
+      of a test_batch (listing the child run ids + agent-set names and the exact
+      command to check them) or itself a CHILD, and prints a closing NOTE with
+      the unchecked child ids. Checking only the parent says nothing about the
+      children, where the agent and the policy verdict actually live.
+    - pyflakes clean; re-verified on the throwaway SQLite fixture, including a
+      deliberately relative-jtl_path variant that reproduced the original false
+      B5 FAIL and now renders the table plus the CWD warning.
