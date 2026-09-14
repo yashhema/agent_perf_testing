@@ -198,6 +198,36 @@ def locate(snap, hyp):
     return None, "not on vSphere"
 
 
+def vm_identity(prov, srv):
+    """vSphere only: (ok, text). The provider picks the FIRST VM with the name,
+    so refuse if the name is not unique or the guest IP disagrees with the DB."""
+    content = getattr(prov, "_content", None)
+    if content is None:
+        return None
+    from pyVmomi import vim
+    name = (srv.server_infra_ref or {}).get("vm_name", "")
+    view = content.viewManager.CreateContainerView(content.rootFolder, [vim.VirtualMachine], True)
+    try:
+        vms = [vm for vm in view.view if vm.name == name]
+    finally:
+        view.Destroy()
+    if len(vms) != 1:
+        return False, f"VM name '{name}' matches {len(vms)} VMs in vCenter"
+    vm = vms[0]
+    ips = set()
+    try:
+        ips.add(vm.guest.ipAddress)
+        for nic in vm.guest.net or []:
+            ips.update(nic.ipAddress or [])
+    except Exception:
+        pass
+    ips.discard(None)
+    if ips and srv.ip_address not in ips:
+        return False, f"VM '{name}' guest IPs {sorted(ips)} do not include DB ip {srv.ip_address}"
+    return True, (f"VM '{name}' moid={vm._moId} unique; ip {srv.ip_address} "
+                  f"{'matches' if ips else 'not reported by VMware Tools'}; power={vm.runtime.powerState}")
+
+
 def chain_up(node_id, by_id):
     out = []
     while node_id and node_id in by_id:
@@ -253,6 +283,12 @@ def build_plan(s, snap_id, replace_intact):
              f"par={snap.parent_id or 0} data_rows={pd} runs={runs or '-'} srv.root={srv.root_snapshot_id}"))
 
     prov = provider_for(s, srv)
+    ident = vm_identity(prov, srv)
+    if ident:
+        L(("VS", ident[1]))
+        if not ident[0]:
+            L(("STOP", "cannot be sure this is the right VM - not touching it"))
+            return p
     hyp = prov.list_snapshots(srv.server_infra_ref)
     by_id = {h.id: h for h in hyp}
     old, how = locate(snap, hyp)
