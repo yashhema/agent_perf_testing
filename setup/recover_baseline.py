@@ -32,6 +32,10 @@ warnings.filterwarnings("ignore")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "orchestrator" / "src"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _readonly_guard import (                                        # noqa: E402
+    ReadOnlyHypervisor, guard_engine, guard_session,
+)
 from sqlalchemy import create_engine                                  # noqa: E402
 from sqlalchemy.orm import Session                                    # noqa: E402
 
@@ -146,11 +150,11 @@ def provider_for(s: Session, server: ServerORM):
         from orchestrator.config.credentials import CredentialsStore
         from orchestrator.infra.hypervisor import create_hypervisor_provider
         creds = CredentialsStore(str(REPO / "orchestrator" / "config" / "credentials.json"))
-        _providers[lab.id] = create_hypervisor_provider(
+        _providers[lab.id] = ReadOnlyHypervisor(create_hypervisor_provider(
             hypervisor_type=lab.hypervisor_type.value,
             url=lab.hypervisor_manager_url, port=lab.hypervisor_manager_port,
             credential=creds.get_hypervisor_credential(lab.hypervisor_type.value),
-        )
+        ))
     return _providers[lab.id]
 
 
@@ -308,14 +312,22 @@ def main() -> int:
 
     cfg = load_config(args.config)
     engine = create_engine(cfg.database.url)
+    guard_engine(engine)
     print(f"recover_baseline  {datetime.now():%Y-%m-%d %H:%M}  (read-only)")
-    with Session(engine) as s:
+    s = Session(engine, autoflush=False)
+    guard_session(s)
+    try:
         batches = active_batches(s)
         parent, _ = find_family(s, args.children, args.family)
         if parent is None:
             return 1
         results = per_server(s, parent, not args.no_vsphere)
         plan(s, parent, results, batches)
+    finally:
+        s.rollback()
+        s.close()
+        for p in _providers.values():
+            p.close()
     return 0
 
 

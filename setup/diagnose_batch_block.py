@@ -34,6 +34,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "orchestrator" / "src"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _readonly_guard import guard_engine, guard_session              # noqa: E402
 from sqlalchemy import create_engine                                  # noqa: E402
 from sqlalchemy.orm import Session                                    # noqa: E402
 
@@ -422,7 +424,9 @@ def main() -> int:
     cfg = load_config(args.config)
     db_url = args.db_url or cfg.database.url
     engine = create_engine(db_url)
-    with Session(engine) as session:
+    guard_engine(engine)
+    with Session(engine, autoflush=False) as session:
+        guard_session(session)
         if args.snaps:
             print_snaps(session, args.snaps, args.server_ids or [])
             return 0
