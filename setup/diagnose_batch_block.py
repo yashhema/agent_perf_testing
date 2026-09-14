@@ -366,6 +366,45 @@ def print_summary(session, server_ids) -> None:
     print("--- END ---")
 
 
+def print_snaps(session, snap_ids, server_ids) -> None:
+    """One short line per snapshot + per-server provider-id reuse check.
+
+    SNAP <id> s=<server> pid=<vSphere SnapshotTree.id> c=<created> par=<id> arch=<Y/N>
+         pd=<snapshot_profile_data rows> use=<runs using it as test/compare> name=<first 20>
+    DUP  s=<server> pid=<pid> rows=<ids>   -> same vSphere id registered twice (id reuse)
+    ROOTS s=<server> live=<n> ids=<first 8 ids>
+    """
+    from orchestrator.models.orm import SnapshotProfileDataORM
+    print("\n--- TYPE THESE LINES BACK ---")
+    for sid in snap_ids:
+        s = session.get(SnapshotORM, sid)
+        if s is None:
+            print(f"SNAP {sid} GONE(row deleted)")
+            continue
+        pd = (session.query(SnapshotProfileDataORM)
+              .filter(SnapshotProfileDataORM.snapshot_id == s.id).count())
+        uses = (session.query(BaselineTestRunTargetORM.baseline_test_run_id)
+                .filter((BaselineTestRunTargetORM.test_snapshot_id == s.id)
+                        | (BaselineTestRunTargetORM.compare_snapshot_id == s.id)).all())
+        use = ",".join(sorted({str(u[0]) for u in uses})) or "-"
+        print(f"SNAP {s.id} s={s.server_id} pid={s.provider_snapshot_id} "
+              f"c={s.created_at:%m-%d %H:%M} par={s.parent_id or 0} "
+              f"arch={'Y' if s.is_archived else 'N'} pd={pd} use={use} name={s.name[:20]}")
+
+    for srv_id in server_ids:
+        rows = session.query(SnapshotORM).filter(SnapshotORM.server_id == srv_id).all()
+        by_pid = defaultdict(list)
+        for r in rows:
+            by_pid[r.provider_snapshot_id].append(r.id)
+        for pid, ids in by_pid.items():
+            if len(ids) > 1:
+                print(f"DUP s={srv_id} pid={pid} rows={','.join(map(str, sorted(ids)))}")
+        live_roots = sorted(r.id for r in rows if r.parent_id is None and not r.is_archived)
+        print(f"ROOTS s={srv_id} live={len(live_roots)} total_rows={len(rows)} "
+              f"ids={','.join(map(str, live_roots[:8]))}")
+    print("--- END ---")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -376,12 +415,17 @@ def main() -> int:
     p.add_argument("--db-url", default=None)
     p.add_argument("--summary", action="store_true",
                    help="print only a few short coded lines (easy to re-type)")
+    p.add_argument("--snaps", type=int, nargs="+", default=None,
+                   help="print one short line per snapshot id (+ DUP/ROOTS for --server-ids)")
     args = p.parse_args()
 
     cfg = load_config(args.config)
     db_url = args.db_url or cfg.database.url
     engine = create_engine(db_url)
     with Session(engine) as session:
+        if args.snaps:
+            print_snaps(session, args.snaps, args.server_ids or [])
+            return 0
         if args.summary:
             print_summary(session, args.server_ids)
             return 0
