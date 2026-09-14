@@ -84,3 +84,6 @@ docs/
 # Logs
 logs/
 *.log
+
+# DB row backups written by setup/retake_baseline_keep_name.py
+backups/
