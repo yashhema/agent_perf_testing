@@ -3006,3 +3006,73 @@ harmless module-level defs.)
     - pyflakes clean; re-verified on the throwaway SQLite fixture, including a
       deliberately relative-jtl_path variant that reproduced the original false
       B5 FAIL and now renders the table plus the CWD warning.
+
+================================================================================
+2026-08-17  Server-side GCS export design document (DOCS ONLY -- no src change)
+================================================================================
+NEW  orchestrator/docs/GCS_EXPORT_SERVER_DESIGN.md (+ .docx, 682 KB)
+NEW  docs/gcs_export_screenshots/ (15 PNGs, live app)
+
+  Complete server-side-only description of the GCS export: on-disk results
+  layout and selection rules (calibration JTLs excluded by PATH), the counters
+  inside stats.json and the JTL columns, bucket layout, identity/version
+  resolution, plan -> execute -> record internals, status semantics,
+  gcs_export_events schema, the six API endpoints, the Tests-page UI with
+  screenshots, the three CLIs with real transcripts, retention, prod checklist
+  and a code reference index.
+
+  Screenshots/transcripts are from the real code: live orchestrator + real local
+  SQL Server DB, results_dir pointed at a synthetic tree with real file naming,
+  and google.cloud.storage replaced by a directory-backed stand-in on PYTHONPATH
+  so uploads/validation actually executed. No file under orchestrator/src was
+  modified.
+
+  TWO DEFECTS FOUND (documented, NOT fixed -- need approval):
+  1. services/gcs_export.py:459 baseline_exported() uses dry_run.is_(False),
+     which compiles to `dry_run IS 0` -- valid on PostgreSQL (prod), a T-SQL
+     syntax error on SQL Server. Every child/batch export 500s at the gate on
+     SQL Server. Fix = `GcsExportEventORM.dry_run == False`.
+  2. Identity path is <main agent>/<version>, so two agent sets sharing a main
+     agent+version (e.g. "Falcon Only" and "Falcon + Tanium") write to the SAME
+     bucket root -- the second export silently overwrites the first, and
+     Validate reports both runs ok. Reproduced: 168 objects uploaded, 126 in the
+     bucket, surviving manifest names only the later run.
+  Also noted: partial plans block healthy hosts, `bytes` is a 32-bit INT,
+  build_overview_tree() is dead since /data-export was deleted (2d2f500), and
+  RUNBOOK_User.md section 9 still documents that deleted page.
+
+  Local demo DB seeded (local only): installed_package_versions for batch 1, and
+  run 22 main_agent_id -> Defender so its path matches its agent set.
+
+================================================================================
+2026-09-20  Agent presence: process-table fallback for daemons with no service
+================================================================================
+MOD  src/orchestrator/services/agent_presence.py  (detect_agent + module doc)
+
+  Problem: PKWARE on Linux is installed, registered and running
+  (/usr/pkware/pkzip/bin/package) but validation fails, because
+  detect_agent() on Linux only ran
+      systemctl list-units --type=service --state=running | grep -iE <service_regex>
+  and PKWARE exposes NO systemd unit -> probe prints NONE -> running=false.
+  That fails both callers: test_batch_worker._verify_agents_running (snapshot
+  build) and the run-time presence gate in baseline_orchestrator._do_execution
+  (196a3d5). Meanwhile the STATS gates already matched service_regex against
+  the psutil process table, so the same regex was fine for capture and only
+  the presence probe looked in the wrong place.
+
+  Fix (option C, chosen by user): keep the service probe first; if it prints
+  NONE for a rule, match the same service_regex against the live process
+  list using the existing list_processes() + _match_procs() (the exact
+  psutil-faithful matcher the stats readiness gate uses, incl. Linux comm
+  truncation / Windows name+'.exe'). Process list fetched lazily once per
+  agent. Applies to Linux AND Windows symmetrically. Evidence string becomes
+  "PROCESS: <name> (pid N)"; the verify_running trace records the ps command
+  in probe_commands and prints "process fallback ..." lines so the log stays
+  self-explanatory; RESULT lines now say "service OR process".
+  No schema/DB/form change; existing service-backed agents are unaffected
+  (service probe still wins first).
+
+  pyflakes clean. Verified offline with a fake executor (systemd NONE,
+  ps shows 'package') -> running=true via fallback; and (no ps match) ->
+  running=false with the new RESULT wording. NOT yet run against a real
+  PKWARE target -- rerun the failing batch/run to confirm.

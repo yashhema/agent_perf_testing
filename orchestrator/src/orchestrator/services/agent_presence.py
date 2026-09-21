@@ -8,7 +8,11 @@ Shared by:
 
 The detection rule lives in agent_detection_rules:
   - os_regex     — matched against "{vendor_family} {os_family}" lower-cased
-  - service_regex — matched against running-service names on the target
+  - service_regex — matched against running-service names on the target;
+                    if no service matches, matched against live PROCESS names
+                    (same psutil-faithful matcher as the stats gate). Needed
+                    for agents that run as a plain daemon with no systemd unit
+                    / Windows service (e.g. PKWARE on Linux).
 
 Multi-process agents (Tanium, Falcon) MUST author service_regex as an
 alternation that covers every child process, e.g.
@@ -151,6 +155,19 @@ def detect_agent(session, executor, server, agent) -> AgentPresence:
     matched_ids = [r.id for r in matched_rules]
     probe_commands: List[str] = []
     last_raw = ""
+    # Process-table fallback (fetched lazily, once per agent). Some agents
+    # register no systemd unit / Windows service and run as a plain daemon
+    # (PKWARE on Linux: /usr/pkware/pkzip/bin/package), so the service probe
+    # prints NONE even though the agent is up. Same matcher as the stats gate
+    # (list_processes + _match_procs) so presence and capture agree.
+    procs_cache: Optional[List["ProcInfo"]] = None
+
+    def _procs() -> List["ProcInfo"]:
+        nonlocal procs_cache
+        if procs_cache is None:
+            procs_cache = list_processes(executor, os_family)
+        return procs_cache
+
     for rule in matched_rules:
         cmd = _build_probe_command(os_family, rule.service_regex)
         probe_commands.append(cmd)
@@ -190,12 +207,47 @@ def detect_agent(session, executor, server, agent) -> AgentPresence:
             f"  -> no RUNNING service matched service_regex "
             f"{rule.service_regex!r} (probe printed NONE / empty)."
         )
+        # Fallback: match the same regex against live process names.
+        proc_cmd = _build_list_processes_command(os_family)
+        if proc_cmd not in probe_commands:
+            probe_commands.append(proc_cmd)
+        procs = _procs()
+        trace.append(
+            f"  process fallback: {len(procs)} live process(es) via {proc_cmd}"
+        )
+        hits, bad = _match_procs([rule.service_regex], procs, os_family)
+        if bad:
+            trace.append(f"  process fallback: INVALID regex {bad}")
+        if hits:
+            evidence = "; ".join(
+                f"PROCESS: {h.name} (pid {h.pid})" for h in hits[:5]
+            )
+            trace.append(
+                f"  -> matched RUNNING process(es) vs service_regex "
+                f"{rule.service_regex!r}: {evidence}"
+            )
+            trace.append(
+                f"RESULT: running=true (via rule #{rule.id}, process "
+                "fallback — agent has no service unit)."
+            )
+            return AgentPresence(
+                agent_id=agent.id, agent_name=agent.name,
+                running=True, rule_id=rule.id, evidence=evidence,
+                raw_probe_output=last_raw,
+                os_str_used=os_str, matched_rule_ids=matched_ids,
+                probe_commands=probe_commands, diagnostics="\n".join(trace),
+            )
+        trace.append(
+            f"  -> no live process name matched service_regex "
+            f"{rule.service_regex!r} either."
+        )
 
     if matched_rules:
         trace.append(
             "RESULT: rule(s) matched the OS but no probe found a RUNNING "
-            "service -> running=false (agent installed but not running, or "
-            "service_regex does not match the running unit's name)."
+            "service OR process -> running=false (agent installed but not "
+            "running, or service_regex matches neither the unit name nor "
+            "the process name)."
         )
 
     return AgentPresence(
