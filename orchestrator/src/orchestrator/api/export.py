@@ -7,6 +7,9 @@ Every execute attempt is recorded as a GcsExportEventORM row (success or
 failure), so the status chips and error history come straight from the DB.
 Batch/child exports are gated: the parent baseline must have a successful
 export first (its data is the comparison base; children reference it).
+A real (execute) export runs in a background thread (services/gcs_export_jobs)
+and returns an event id at once; the UI polls GET /events/{id} for progress.
+Dry runs stay synchronous -- they only plan.
 """
 from __future__ import annotations
 
@@ -132,7 +135,58 @@ def export_status_map(session: Session = Depends(get_session)):
     return {"runs": run_latest, "batches": batch_latest}
 
 
+@router.get("/events/{event_id}")
+def export_event(event_id: int, session: Session = Depends(get_session)):
+    """One export event -- polled by the progress view while it is 'running'."""
+    from orchestrator.models.orm import GcsExportEventORM
+    ev = session.get(GcsExportEventORM, event_id)
+    if ev is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"export event {event_id} not found")
+    return gcs_export.event_row(ev)
+
+
+def _start_background(session, kind, target_id, body, user):
+    """Execute path: refuse a duplicate, write the 'running' event, start the
+    worker thread, return at once. Progress: GET /api/export/events/{id}."""
+    from orchestrator.services import gcs_export_jobs
+    cfg = _gcp_and_bucket()
+    _require_bucket(cfg, True)
+    live = (gcs_export.active_export(session, batch_id=target_id) if kind == "batch"
+            else gcs_export.active_export(session, run_id=target_id))
+    if live is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An export of this {kind} is already running "
+                   f"(event {live.id}, {live.progress_done or 0}/"
+                   f"{live.progress_total or '?'} objects).")
+    try:
+        event_id = gcs_export_jobs.start_export(
+            session, kind=kind, target_id=target_id, force=body.force, cfg=cfg,
+            results_dir=_results_dir(), gcp_config_path=_GCP_CONFIG_PATH,
+            triggered_by=getattr(user, "username", None))
+    except Exception as exc:                                         # noqa: BLE001
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=f"{type(exc).__name__}: {exc}")
+    return {"status": gcs_export.RUNNING, "event_id": event_id, "kind": kind,
+            "id": target_id}
+
+
+def _preview_client(cfg):
+    """GCS client for the dry-run overwrite check, or None when no bucket is
+    configured or credentials fail (the preview then just lacks that check)."""
+    if not cfg["bucket"]:
+        return None
+    try:
+        return gcs_export.gcs_client(cfg["gcp"], _GCP_CONFIG_PATH)
+    except Exception:                                                # noqa: BLE001
+        return None
+
+
 def _run_export(session, run_id, kind, body, user):
+    if body.execute:
+        return _start_background(session, kind, run_id, body, user)
     cfg = _gcp_and_bucket()
     _require_bucket(cfg, body.execute)
     try:
@@ -140,7 +194,8 @@ def _run_export(session, run_id, kind, body, user):
             session, run_id, kind=kind, gcp=cfg["gcp"], bucket=cfg["bucket"],
             prefix=cfg["prefix"], results_dir=_results_dir(),
             gcp_config_path=_GCP_CONFIG_PATH, execute=body.execute,
-            force=body.force, triggered_by=getattr(user, "username", None))
+            force=body.force, triggered_by=getattr(user, "username", None),
+            preview_client=_preview_client(cfg))
     except Exception as exc:                                         # noqa: BLE001
         session.rollback()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -181,6 +236,7 @@ def export_batch(batch_id: int, body: ExportRequest = ExportRequest(),
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f"batch {batch_id} not found")
         _require_parent_exported(session, batch.os_parent_test_id)
+        return _start_background(session, "batch", batch_id, body, user)
     cfg = _gcp_and_bucket()
     _require_bucket(cfg, body.execute)
     try:
@@ -188,7 +244,8 @@ def export_batch(batch_id: int, body: ExportRequest = ExportRequest(),
             session, batch_id, gcp=cfg["gcp"], bucket=cfg["bucket"],
             prefix=cfg["prefix"], results_dir=_results_dir(),
             gcp_config_path=_GCP_CONFIG_PATH, execute=body.execute,
-            force=body.force, triggered_by=getattr(user, "username", None))
+            force=body.force, triggered_by=getattr(user, "username", None),
+            preview_client=_preview_client(cfg))
     except Exception as exc:                                         # noqa: BLE001
         session.rollback()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

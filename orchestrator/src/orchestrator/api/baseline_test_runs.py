@@ -28,7 +28,6 @@ from orchestrator.api.schemas import (
     SnapshotGroupResponse,
     SnapshotProfileDataResponse,
     SnapshotResponse,
-    SnapshotTreeNode,
     TakeSnapshotRequest,
     ValidateSnapshotResponse,
 )
@@ -52,7 +51,6 @@ from orchestrator.models.orm import (
     SnapshotORM,
     SnapshotProfileDataORM,
     SubgroupDefinitionORM,
-    UserORM,
 )
 from orchestrator.services.auth import get_current_user
 
@@ -182,6 +180,18 @@ def list_baseline_test_runs(
     if state is not None:
         q = q.filter(BaselineTestRunORM.state == state)
     return q.order_by(BaselineTestRunORM.created_at.desc()).all()
+
+
+@router.get("/agent-labels")
+def agent_labels(session: Session = Depends(get_session)):
+    """{run_id: {agent, agent_set, batch_id, versions}} for every agent run --
+    drives the agent / version / agent-set filters and row labels on the Tests
+    page. Declared before /{run_id} so the literal path wins the match."""
+    from orchestrator.models.enums import BaselineTestType
+    from orchestrator.services.run_identity import agent_identity_map
+    runs = (session.query(BaselineTestRunORM)
+            .filter(BaselineTestRunORM.test_type != BaselineTestType.new_baseline).all())
+    return {str(k): v for k, v in agent_identity_map(session, runs).items()}
 
 
 @router.get("/{run_id}", response_model=BaselineTestRunResponse)
@@ -1373,7 +1383,7 @@ def retake_snapshot(
     # Step 4: Delete old snapshot on hypervisor
     try:
         provider.delete_snapshot(server.server_infra_ref, snapshot.provider_ref)
-    except Exception as e:
+    except Exception:
         # Non-fatal — old snapshot may already be gone
         pass
 

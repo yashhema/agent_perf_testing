@@ -1,0 +1,536 @@
+{% extends "base.html" %}
+{% block title %}GCP Data - Orchestrator{% endblock %}
+{% block page_header %}<strong>GCP Data</strong>{% endblock %}
+
+{% block content %}
+<style>
+  .gcp-filters .form-select, .gcp-filters .form-control { font-size: .85rem; }
+  #gcp-table td, #cov-table td { font-size: .85rem; vertical-align: middle; }
+  #gcp-table th, #cov-table th { font-size: .78rem; text-transform: uppercase; color: #555; white-space: nowrap; }
+  tr.cov-missing td:first-child { border-left: 4px solid #dc3545; }
+  tr.cov-ok td:first-child { border-left: 4px solid #198754; }
+  .pill-missing { background: #dc3545; color: #fff; }
+  .gcp-scroll { max-height: 520px; overflow: auto; }
+</style>
+
+<div class="alert alert-light border mb-3" style="font-size:.9rem">
+  <i class="bi bi-cloud me-1 text-primary"></i>
+  Data read straight from the common GCS bucket <code id="gcp-bucket">&hellip;</code>.
+  Charts and Excel use the same calculations as the Results page, run on the copies in the bucket.
+  <strong>Not in GCP</strong> lists completed runs with no successful upload.
+  <span class="float-end">
+    <small class="text-muted me-2" id="gcp-built"></small>
+    <button class="btn btn-sm btn-outline-primary" onclick="loadAll(true)"><i class="bi bi-arrow-clockwise me-1"></i>Refresh from bucket</button>
+  </span>
+</div>
+
+<!-- Search -->
+<div class="card shadow-sm mb-3">
+  <div class="card-body py-2 gcp-filters">
+    <div class="row g-2 align-items-end">
+      <div class="col-lg-2 col-md-6">
+        <label class="form-label small mb-0">Search</label>
+        <input class="form-control" id="f-text" placeholder="run name, host, agent set, run id&hellip;" oninput="applyFilters()">
+      </div>
+      <div class="col-lg-2 col-md-6">
+        <label class="form-label small mb-0">Baseline</label>
+        <select class="form-select" id="f-baseline" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <label class="form-label small mb-0">Agent</label>
+        <select class="form-select" id="f-agent" onchange="onAgentFilter()"></select>
+      </div>
+      <div class="col-lg-2 col-md-4">
+        <label class="form-label small mb-0">Agent set</label>
+        <select class="form-select" id="f-set" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <label class="form-label small mb-0">Version</label>
+        <select class="form-select" id="f-version" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <label class="form-label small mb-0">Pass / fail</label>
+        <select class="form-select" id="f-verdict" onchange="applyFilters()">
+          <option value="">All</option><option value="passed">Passed</option>
+          <option value="failed">Failed</option><option value="warning">Warning</option>
+          <option value="pending">Pending</option><option value="__none">No verdict</option>
+        </select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <label class="form-label small mb-0">Template</label>
+        <select class="form-select" id="f-template" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <label class="form-label small mb-0">Lab</label>
+        <select class="form-select" id="f-lab" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-2 col-md-4">
+        <label class="form-label small mb-0">Host</label>
+        <select class="form-select" id="f-host" onchange="applyFilters()"></select>
+      </div>
+      <div class="col-lg-1 col-md-4">
+        <button class="btn btn-sm btn-outline-secondary w-100" onclick="clearFilters()">Clear</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<ul class="nav nav-tabs" role="tablist">
+  <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-data" id="tabbtn-data">Data in GCP <span class="badge bg-secondary" id="cnt-data">0</span></button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-cov" id="tabbtn-cov"><i class="bi bi-cloud-slash me-1 text-danger"></i>Not in GCP <span class="badge bg-danger" id="cnt-missing">0</span></button></li>
+</ul>
+<div class="tab-content border border-top-0 bg-white mb-3">
+  <!-- Data in GCP -->
+  <div class="tab-pane fade show active p-2" id="tab-data">
+    <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+      <button class="btn btn-sm btn-primary" id="btn-chart" onclick="openReport()" disabled><i class="bi bi-graph-up me-1"></i>Chart selected</button>
+      <button class="btn btn-sm btn-outline-primary" onclick="compareVersions()" title="Select every version of the chosen agent (narrow with Agent set / Host) and chart them together"><i class="bi bi-layers me-1"></i>Compare versions</button>
+      <button class="btn btn-sm btn-success" id="btn-xlsx" onclick="downloadXlsx()" disabled><i class="bi bi-file-earmark-excel me-1"></i>Excel for selected</button>
+      <button class="btn btn-sm btn-outline-secondary" onclick="selectNone()">Clear selection</button>
+      <small class="text-muted" id="sel-info"></small>
+      <small class="text-danger ms-auto" id="gcp-error"></small>
+    </div>
+    <div class="gcp-scroll">
+      <table class="table table-sm table-hover mb-0" id="gcp-table">
+        <thead class="table-light sticky-top"><tr>
+          <th><input type="checkbox" class="form-check-input" id="sel-all" onchange="selectAllVisible(this.checked)"></th>
+          <th>Baseline</th><th>Kind</th><th>Agent</th><th>Version</th><th>Agent set</th>
+          <th>Verdict</th><th>Host</th><th>Template</th><th>LPs / cycles</th><th>Files</th><th>Size</th><th>Exported</th>
+        </tr></thead>
+        <tbody id="gcp-body"><tr><td colspan="13" class="text-muted text-center py-4">Loading&hellip;</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Coverage -->
+  <div class="tab-pane fade p-2" id="tab-cov">
+    <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+      <select class="form-select form-select-sm" style="width:auto" id="f-cov" onchange="renderCoverage()">
+        <option value="missing">Not in GCP only</option>
+        <option value="all">All completed runs</option>
+        <option value="ok">In GCP only</option>
+      </select>
+      <small class="text-muted">A run counts as in GCP once a successful upload is recorded <em>and</em> the bucket still holds it. Export from the <a href="/os-level-tests">Tests</a> page.</small>
+      <small class="text-warning ms-auto" id="cov-bucket-note"></small>
+    </div>
+    <div class="gcp-scroll">
+      <table class="table table-sm mb-0" id="cov-table">
+        <thead class="table-light sticky-top"><tr>
+          <th>GCP status</th><th>Run</th><th>Kind</th><th>Baseline</th><th>Agent</th><th>Version</th>
+          <th>Agent set</th><th>Verdict</th><th>Hosts</th><th>Completed</th><th>Last upload</th>
+        </tr></thead>
+        <tbody id="cov-body"><tr><td colspan="11" class="text-muted text-center py-4">Loading&hellip;</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Report -->
+<div class="card shadow-sm mb-4 d-none" id="report-card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <h6 class="mb-0"><i class="bi bi-graph-up me-1"></i>Report &mdash; <span id="report-title"></span></h6>
+    <button class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('report-card').classList.add('d-none')">Close</button>
+  </div>
+  <div class="card-body">
+    <div class="row g-2 align-items-end mb-2 gcp-filters">
+      <div class="col-md-2"><label class="form-label small mb-0">Load profile</label><select class="form-select" id="r-lp"></select></div>
+      <div class="col-md-1"><label class="form-label small mb-0">Cycle</label><select class="form-select" id="r-cycle"></select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">Series</label>
+        <select class="form-select" id="r-kind" onchange="onKindChange()">
+          <option value="system">System (whole host)</option>
+          <option value="agent">Agent processes</option>
+          <option value="process">Single process</option>
+        </select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">Metric</label><select class="form-select" id="r-metric"></select></div>
+      <div class="col-md-2 d-none" id="r-agent-wrap"><label class="form-label small mb-0">Agent</label><select class="form-select" id="r-agent"></select></div>
+      <div class="col-md-2 d-none" id="r-proc-wrap"><label class="form-label small mb-0">Process</label><select class="form-select" id="r-proc"></select></div>
+      <div class="col-md-1">
+        <div class="form-check"><input class="form-check-input" type="checkbox" id="r-base" checked><label class="form-check-label small" for="r-base">Baseline</label></div>
+      </div>
+      <div class="col-md-1"><button class="btn btn-sm btn-primary w-100" onclick="drawChart()">Draw</button></div>
+    </div>
+    <div id="r-chart" style="height:420px"></div>
+    <div id="r-notes" class="small text-muted mb-2"></div>
+    <table class="table table-sm small" id="r-summary"></table>
+
+    <hr>
+    <h6 class="mb-2">Transactions (per operation, all cycles pooled, vs baseline)</h6>
+    <div class="row g-2 align-items-end mb-2 gcp-filters">
+      <div class="col-md-5"><label class="form-label small mb-0">Dataset</label><select class="form-select" id="t-ds"></select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">Load profile</label><select class="form-select" id="t-lp"></select></div>
+      <div class="col-md-1"><button class="btn btn-sm btn-outline-primary w-100" onclick="loadTransactions()">Show</button></div>
+    </div>
+    <div id="t-out" class="small"></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+<script>
+const METRICS = [
+  ['cpu_percent', 'CPU %', ['system', 'agent', 'process']],
+  ['memory_percent', 'Memory %', ['system', 'agent', 'process']],
+  ['memory_used_mb', 'Memory used (MB)', ['system']],
+  ['disk_read_rate_mbps', 'Disk read (MB/s)', ['system', 'agent', 'process']],
+  ['disk_write_rate_mbps', 'Disk write (MB/s)', ['system', 'agent', 'process']],
+  ['network_sent_rate_mbps', 'Network send (MB/s)', ['system']],
+  ['network_recv_rate_mbps', 'Network recv (MB/s)', ['system']],
+];
+let _datasets = [], _visible = [], _coverage = [], _selected = new Set();
+let _detail = {};          // root -> /dataset response (lazy)
+
+function fmtBytes(n) {
+  if (!n) return '0';
+  const u = ['B', 'KB', 'MB', 'GB']; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+function verdictBadge(v) {
+  if (!v) return '<span class="text-muted">&ndash;</span>';
+  const cls = {passed: 'success', failed: 'danger', warning: 'warning text-dark', pending: 'secondary'}[v] || 'secondary';
+  return `<span class="badge bg-${cls}">${escHtml(v)}</span>`;
+}
+function opts(sel, values, allLabel) {
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">${allLabel}</option>` +
+    values.map(v => `<option value="${escHtml(v[0])}">${escHtml(v[1])}</option>`).join('');
+  if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+function uniq(arr) { return [...new Set(arr.filter(x => x !== null && x !== undefined && x !== ''))].sort(); }
+
+// ---------------------------------------------------------------- loading
+async function loadAll(refresh) {
+  document.getElementById('gcp-error').textContent = '';
+  try {
+    const cat = await API.get('/api/gcs-data/catalog' + (refresh ? '?refresh=true' : ''));
+    _datasets = cat.datasets;
+    document.getElementById('gcp-bucket').textContent = `gs://${cat.bucket}/${cat.prefix}`;
+    document.getElementById('gcp-built').textContent =
+      `${cat.datasets.length} datasets, ${cat.object_count} objects · listed ${new Date(cat.built_at * 1000).toLocaleTimeString()}`;
+    if (cat.errors && cat.errors.length)
+      document.getElementById('gcp-error').textContent = `${cat.errors.length} manifest(s) unreadable`;
+  } catch (e) {
+    _datasets = [];
+    document.getElementById('gcp-body').innerHTML =
+      `<tr><td colspan="13" class="text-danger py-3">Cannot read the bucket: ${escHtml(e.message)}</td></tr>`;
+  }
+  try {
+    const cov = await API.get('/api/gcs-data/coverage');
+    _coverage = cov.runs;
+    document.getElementById('cov-bucket-note').textContent =
+      cov.bucket_error ? `Bucket not checked (${cov.bucket_error}) -- status is from the upload log only.` : '';
+  } catch (e) {
+    _coverage = [];
+    document.getElementById('cov-body').innerHTML =
+      `<tr><td colspan="11" class="text-danger py-3">${escHtml(e.message)}</td></tr>`;
+  }
+  buildFacets();
+  applyFilters();
+}
+
+function buildFacets() {
+  const both = [..._datasets, ..._coverage];
+  const baselines = new Map();
+  _datasets.forEach(d => { if (d.baseline_id) baselines.set(`${d.lab}|${d.template}|${d.baseline_id}`, (d.baseline_name || 'Baseline ' + d.baseline_id) + (d.lab !== 'server' ? ` (${d.lab})` : '')); });
+  _coverage.forEach(r => { if (r.baseline_run_id) { const k = `server|${r.template}|${r.baseline_run_id}`; if (!baselines.has(k)) baselines.set(k, r.baseline_name || 'Baseline ' + r.baseline_run_id); } });
+  opts(document.getElementById('f-baseline'), [...baselines.entries()].sort((a, b) => a[1].localeCompare(b[1])), 'All baselines');
+  opts(document.getElementById('f-agent'), uniq(both.map(d => d.agent)).map(a => [a, a]), 'All agents');
+  opts(document.getElementById('f-template'), uniq(both.map(d => d.template)).map(a => [a, a]), 'All');
+  opts(document.getElementById('f-set'), uniq(both.map(d => d.agent_set)).map(a => [a, a]), 'All sets');
+  opts(document.getElementById('f-host'), uniq(_datasets.map(d => d.host).concat(_coverage.flatMap(r => r.hosts || []))).map(a => [a, a]), 'All hosts');
+  opts(document.getElementById('f-lab'), uniq(_datasets.map(d => d.lab)).concat(_coverage.length ? ['server'] : []).filter((v, i, a) => a.indexOf(v) === i).map(a => [a, a]), 'All');
+  onAgentFilter(true);
+}
+
+function onAgentFilter(skipApply) {
+  const a = document.getElementById('f-agent').value;
+  const both = [..._datasets.map(d => [d.agent, d.version]),
+                ..._coverage.flatMap(r => (r.versions || []).map(v => [r.agent, v]))];
+  opts(document.getElementById('f-version'),
+       uniq(both.filter(x => !a || x[0] === a).map(x => x[1])).map(v => [v, v]), 'All');
+  if (!skipApply) applyFilters();
+}
+
+function clearFilters() {
+  ['f-text', 'f-baseline', 'f-agent', 'f-set', 'f-version', 'f-verdict', 'f-template', 'f-lab', 'f-host']
+    .forEach(id => { document.getElementById(id).value = ''; });
+  onAgentFilter();
+}
+
+// One predicate for both tabs. `row` is normalised by the caller.
+function matches(row) {
+  const f = id => document.getElementById(id).value;
+  const text = f('f-text').trim().toLowerCase();
+  if (text && !row.hay.toLowerCase().includes(text)) return false;
+  if (f('f-baseline') && row.baseKey !== f('f-baseline')) return false;
+  if (f('f-agent') && row.agent !== f('f-agent')) return false;
+  if (f('f-set') && row.agent_set !== f('f-set')) return false;
+  if (f('f-host') && !(row.hosts || []).includes(f('f-host'))) return false;
+  if (f('f-version') && !(row.versions || []).includes(f('f-version'))) return false;
+  const v = f('f-verdict');
+  if (v === '__none' ? !!row.verdict : (v && row.verdict !== v)) return false;
+  if (f('f-template') && row.template !== f('f-template')) return false;
+  if (f('f-lab') && row.lab !== f('f-lab')) return false;
+  return true;
+}
+
+function applyFilters() {
+  _visible = _datasets.filter(d => matches({
+    hay: [d.run_name, d.host, d.agent_set, d.run_id, d.agent, d.version, d.baseline_name, d.root].join(' '),
+    baseKey: d.baseline_id ? `${d.lab}|${d.template}|${d.baseline_id}` : '',
+    agent: d.agent, versions: [d.version], verdict: d.verdict, template: d.template, lab: d.lab,
+    agent_set: d.agent_set, hosts: [d.host],
+  }));
+  renderData();
+  renderCoverage();
+}
+
+// ---------------------------------------------------------------- data tab
+function renderData() {
+  document.getElementById('cnt-data').textContent = _visible.length;
+  const body = document.getElementById('gcp-body');
+  if (!_visible.length) {
+    body.innerHTML = `<tr><td colspan="13" class="text-muted text-center py-4">${_datasets.length ? 'No dataset matches the search.' : 'Nothing in the bucket yet.'}</td></tr>`;
+    updateSel(); return;
+  }
+  body.innerHTML = _visible.map(d => {
+    const kind = d.kind === 'baseline' ? '<span class="badge bg-dark">baseline</span>' : '<span class="badge bg-info text-dark">agent</span>';
+    const lps = (d.load_profiles || []).length ? d.load_profiles.length + ' LP' : '-';
+    const warn = d.complete ? '' : ' <i class="bi bi-exclamation-triangle-fill text-warning" title="Incomplete upload: no completion marker or manifest"></i>';
+    const vNote = d.verdict_at_export && d.verdict_at_export !== d.verdict ? ` <small class="text-muted" title="verdict when exported">(was ${escHtml(d.verdict_at_export)})</small>` : '';
+    return `<tr>
+      <td><input type="checkbox" class="form-check-input" ${_selected.has(d.root) ? 'checked' : ''} onchange="toggleSel('${escHtml(d.root)}', this.checked)"></td>
+      <td>${escHtml(d.baseline_name || (d.baseline_id ? 'Baseline ' + d.baseline_id : '-'))}${d.kind === 'agent' && !d.baseline_available ? ' <i class="bi bi-exclamation-circle text-danger" title="Its baseline is not in the bucket -- no deltas"></i>' : ''}</td>
+      <td>${kind}${d.lab !== 'server' ? ` <span class="badge bg-light text-dark border">${escHtml(d.lab)}</span>` : ''}</td>
+      <td>${escHtml(d.agent || '-')}</td>
+      <td><code>${escHtml(d.version || '-')}</code></td>
+      <td>${escHtml(d.agent_set || '-')}</td>
+      <td>${verdictBadge(d.verdict)}${vNote}</td>
+      <td>${escHtml(d.host || '-')}</td>
+      <td><small>${escHtml(d.template || '-')}</small></td>
+      <td><small>${lps} &times; ${d.cycle_count || '?'}</small></td>
+      <td><small>${d.stats_count} stats / ${d.jtl_count} txn</small>${warn}</td>
+      <td><small>${fmtBytes(d.bytes)}</small></td>
+      <td><small title="run ${escHtml(String(d.run_id || ''))} · ${escHtml(d.root)}">${d.exported_at ? fmtDate(d.exported_at) : '-'}</small></td>
+    </tr>`;
+  }).join('');
+  updateSel();
+}
+
+function toggleSel(root, on) { on ? _selected.add(root) : _selected.delete(root); updateSel(); }
+function selectAllVisible(on) { _visible.forEach(d => on ? _selected.add(d.root) : _selected.delete(d.root)); renderData(); }
+function selectNone() { _selected.clear(); renderData(); }
+function updateSel() {
+  const n = _selected.size;
+  document.getElementById('btn-chart').disabled = !n;
+  document.getElementById('btn-xlsx').disabled = !n;
+  document.getElementById('sel-info').textContent = n ? `${n} selected` : 'Tick datasets to chart or export them (baselines are added automatically).';
+}
+
+// ---------------------------------------------------------------- coverage tab
+function covStatus(r) {
+  const ev = r.export;
+  if (ev && ev.status === 'running') {
+    const p = ev.progress_total ? ` ${ev.progress_done || 0}/${ev.progress_total}` : '';
+    return ev.stalled ? ['missing', `<span class="badge bg-warning text-dark">Upload stalled${p}</span>`]
+                      : ['missing', `<span class="badge bg-primary">Uploading${p}</span>`];
+  }
+  if (r.in_gcp && r.in_bucket === false)
+    return ['missing', '<span class="badge pill-missing" title="An upload succeeded, but the bucket no longer holds this run (overwritten by another run of the same agent + version, or deleted)"><i class="bi bi-exclamation-octagon me-1"></i>Missing from bucket</span>'];
+  if (r.in_gcp) return ['ok', '<span class="badge bg-success"><i class="bi bi-cloud-check me-1"></i>In GCP</span>'];
+  const why = ev && ev.status !== 'dry_run' ? ` title="Last attempt: ${escHtml(ev.status)}${ev.error_message ? ' -- ' + escHtml(ev.error_message) : ''}"` : '';
+  const label = ev && ['failed', 'partial', 'interrupted'].includes(ev.status) ? `NOT IN GCP (${ev.status})` : 'NOT IN GCP';
+  return ['missing', `<span class="badge pill-missing"${why}><i class="bi bi-cloud-slash me-1"></i>${label}</span>`];
+}
+
+function renderCoverage() {
+  const mode = document.getElementById('f-cov').value;
+  const rows = _coverage.filter(r => matches({
+    hay: [r.name, r.run_id, (r.hosts || []).join(' '), r.agent_set, r.agent, (r.versions || []).join(' '), r.baseline_name].join(' '),
+    baseKey: r.baseline_run_id ? `server|${r.template}|${r.baseline_run_id}` : '',
+    agent: r.agent, versions: r.versions, verdict: r.verdict, template: r.template, lab: 'server',
+    agent_set: r.agent_set, hosts: r.hosts,
+  })).map(r => ({r, st: covStatus(r)}));
+  const missing = rows.filter(x => x.st[0] === 'missing');
+  document.getElementById('cnt-missing').textContent = missing.length;
+  const shown = mode === 'all' ? rows : rows.filter(x => x.st[0] === mode);
+  const body = document.getElementById('cov-body');
+  if (!shown.length) {
+    body.innerHTML = `<tr><td colspan="11" class="text-muted text-center py-4">${mode === 'missing' ? 'Every matching completed run is in GCP.' : 'No matching runs.'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = shown.map(({r, st}) => `<tr class="cov-${st[0]}">
+    <td>${st[1]}</td>
+    <td><a href="/baseline-tests/${r.run_id}/results" title="Results">#${r.run_id}</a> ${escHtml(r.name || '')}</td>
+    <td>${r.kind === 'baseline' ? '<span class="badge bg-dark">baseline</span>' : '<span class="badge bg-info text-dark">agent</span>'}</td>
+    <td>${escHtml(r.baseline_name || (r.baseline_run_id ? '#' + r.baseline_run_id : '-'))}</td>
+    <td>${escHtml(r.agent || '-')}</td>
+    <td>${(r.versions || []).map(v => `<code>${escHtml(v)}</code>`).join(' ') || '-'}</td>
+    <td>${escHtml(r.agent_set || '-')}</td>
+    <td>${verdictBadge(r.verdict)}</td>
+    <td><small>${escHtml((r.hosts || []).join(', '))}</small></td>
+    <td><small>${r.completed_at ? fmtDate(r.completed_at) : '-'}</small></td>
+    <td><small>${r.last_exported_at ? fmtDate(r.last_exported_at) : '<span class="text-danger">never</span>'}</small></td>
+  </tr>`).join('');
+}
+
+// Pick an Agent (optionally Agent set / Host) and chart every version of it.
+function compareVersions() {
+  if (!document.getElementById('f-agent').value) {
+    showToast('Choose an Agent first (and optionally an Agent set and Host).', 'warning');
+    return;
+  }
+  const rows = _visible.filter(d => d.kind === 'agent');
+  const versions = uniq(rows.map(d => d.version));
+  if (versions.length < 2) {
+    showToast(`Only ${versions.length} version of this agent matches the current filters.`, 'warning');
+  }
+  const hosts = uniq(rows.map(d => d.host));
+  if (hosts.length > 1) {
+    showToast(`${rows.length} datasets on ${hosts.length} hosts -- pick a Host to compare versions on one server.`, 'info');
+  }
+  _selected = new Set(rows.map(d => d.root));
+  renderData();
+  openReport();
+}
+
+// ---------------------------------------------------------------- report
+function selectedDatasets() { return _datasets.filter(d => _selected.has(d.root)); }
+
+async function openReport() {
+  const sel = selectedDatasets();
+  if (!sel.length) return;
+  document.getElementById('report-card').classList.remove('d-none');
+  document.getElementById('report-title').textContent =
+    sel.length === 1 ? sel[0].label : `${sel.length} datasets`;
+  await Promise.all(sel.filter(d => !_detail[d.root]).map(async d => {
+    try { _detail[d.root] = await API.get('/api/gcs-data/dataset?root=' + encodeURIComponent(d.root)); }
+    catch (e) { showToast(e.message, 'danger'); }
+  }));
+  const lpNames = {}, lps = new Set(); let maxCycle = 1; const agents = new Set();
+  sel.forEach(d => {
+    const det = _detail[d.root] || {};
+    Object.assign(lpNames, det.load_profile_names || {});
+    (det.stats_files || []).forEach(f => { lps.add(f.lp === null ? '' : String(f.lp)); maxCycle = Math.max(maxCycle, f.cycle || 1); });
+    (det.agents || []).forEach(a => agents.add(a.name));
+  });
+  const lpSel = document.getElementById('r-lp');
+  lpSel.innerHTML = [...lps].sort((a, b) => Number(a) - Number(b)).map(lp =>
+    `<option value="${lp}">${escHtml(lp === '' ? 'single run' : (lpNames[lp] || 'LP ' + lp))}</option>`).join('');
+  document.getElementById('r-cycle').innerHTML =
+    Array.from({length: maxCycle}, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
+  document.getElementById('r-agent').innerHTML = '<option value="*">All agents (sum)</option>' +
+    [...agents].sort().map(a => `<option value="${escHtml(a)}">${escHtml(a)}</option>`).join('');
+  document.getElementById('t-ds').innerHTML = sel.map(d =>
+    `<option value="${escHtml(d.root)}">${escHtml(d.label)}</option>`).join('');
+  document.getElementById('t-lp').innerHTML = lpSel.innerHTML;
+  onKindChange();
+  await drawChart();
+  document.getElementById('report-card').scrollIntoView({behavior: 'smooth'});
+}
+
+async function onKindChange() {
+  const kind = document.getElementById('r-kind').value;
+  document.getElementById('r-agent-wrap').classList.toggle('d-none', kind !== 'agent');
+  document.getElementById('r-proc-wrap').classList.toggle('d-none', kind !== 'process');
+  const met = document.getElementById('r-metric'); const cur = met.value;
+  met.innerHTML = METRICS.filter(m => m[2].includes(kind)).map(m => `<option value="${m[0]}">${m[1]}</option>`).join('');
+  if ([...met.options].some(o => o.value === cur)) met.value = cur;
+  if (kind === 'process') {
+    const first = selectedDatasets()[0];
+    const lp = document.getElementById('r-lp').value, cy = document.getElementById('r-cycle').value;
+    try {
+      const r = await API.get(`/api/gcs-data/processes?root=${encodeURIComponent(first.root)}` + (lp !== '' ? `&lp=${lp}` : '') + `&cycle=${cy}`);
+      document.getElementById('r-proc').innerHTML = r.processes.map(p =>
+        `<option value="${escHtml(p.name)}">${escHtml(p.name)}</option>`).join('') || '<option value="">(no processes captured)</option>';
+    } catch (e) { showToast(e.message, 'danger'); }
+  }
+}
+
+async function drawChart() {
+  const sel = selectedDatasets();
+  const kind = document.getElementById('r-kind').value;
+  const lp = document.getElementById('r-lp').value;
+  const q = new URLSearchParams();
+  sel.forEach(d => q.append('roots', d.root));
+  if (lp !== '') q.set('lp', lp);
+  q.set('cycle', document.getElementById('r-cycle').value);
+  q.set('metric', document.getElementById('r-metric').value);
+  q.set('kind', kind);
+  q.set('include_baseline', document.getElementById('r-base').checked);
+  if (kind === 'agent') q.set('agent', document.getElementById('r-agent').value);
+  if (kind === 'process') q.set('process', document.getElementById('r-proc').value);
+  const chart = document.getElementById('r-chart');
+  chart.innerHTML = '<div class="text-muted p-4">Loading from bucket&hellip; (first load downloads the files)</div>';
+  let res;
+  try { res = await API.get('/api/gcs-data/series?' + q.toString()); }
+  catch (e) { chart.innerHTML = `<div class="alert alert-danger">${escHtml(e.message)}</div>`; return; }
+  chart.innerHTML = '';
+  const metricLabel = document.getElementById('r-metric').selectedOptions[0].textContent;
+  Plotly.newPlot(chart, res.series.map(s => ({
+    x: s.x, y: s.y, name: s.label, type: 'scatter', mode: 'lines',
+    line: s.is_baseline ? {dash: 'dot', width: 2, color: '#6c757d'} : {width: 1.5},
+  })), {
+    margin: {t: 20, r: 10, b: 40, l: 55}, legend: {orientation: 'h', y: -0.2},
+    xaxis: {title: 'elapsed (s)'}, yaxis: {title: metricLabel, rangemode: 'tozero'},
+  }, {responsive: true, displaylogo: false});
+  const notes = (res.notes || []).concat(res.cpu_note ? [res.cpu_note] : []);
+  document.getElementById('r-notes').innerHTML = notes.map(n => `<div><i class="bi bi-info-circle me-1"></i>${escHtml(n)}</div>`).join('');
+  const base = res.series.find(s => s.is_baseline);
+  const pct = (b, t) => (b && t !== null && b.avg) ? ((t - b.avg) / b.avg * 100).toFixed(1) + ' %' : '-';
+  document.getElementById('r-summary').innerHTML = res.series.length ? `
+    <thead><tr><th>Series</th><th>File</th><th>Avg</th><th>p95</th><th>Max</th><th>&Delta; avg vs baseline</th></tr></thead>
+    <tbody>${res.series.map(s => `<tr${s.is_baseline ? ' class="table-light"' : ''}>
+      <td>${escHtml(s.label)}</td><td><code>${escHtml(s.file)}</code></td>
+      <td>${s.summary.avg ?? '-'}</td><td>${s.summary.p95 ?? '-'}</td><td>${s.summary.max ?? '-'}</td>
+      <td>${s.is_baseline ? '' : pct(base && base.summary, s.summary.avg)}</td></tr>`).join('')}</tbody>` : '';
+}
+
+async function loadTransactions() {
+  const root = document.getElementById('t-ds').value, lp = document.getElementById('t-lp').value;
+  const out = document.getElementById('t-out');
+  out.innerHTML = '<span class="text-muted">Loading JTLs from bucket&hellip;</span>';
+  let r;
+  try { r = await API.get(`/api/gcs-data/transactions?root=${encodeURIComponent(root)}` + (lp !== '' ? `&lp=${lp}` : '')); }
+  catch (e) { out.innerHTML = `<div class="alert alert-danger">${escHtml(e.message)}</div>`; return; }
+  const d = (v, sfx) => v === null || v === undefined ? '-' : `${v > 0 ? '+' : ''}${v}${sfx}`;
+  const cls = v => v === null || v === undefined ? '' : (v > 10 ? 'text-danger fw-bold' : v < -10 ? 'text-success' : '');
+  out.innerHTML = (r.notes || []).map(n => `<div class="text-warning"><i class="bi bi-exclamation-triangle me-1"></i>${escHtml(n)}</div>`).join('') +
+    (r.rows.length ? `<table class="table table-sm table-bordered mt-1"><thead class="table-light"><tr>
+      <th>Operation</th><th>Base n</th><th>n</th><th>Base avg</th><th>Avg</th><th>&Delta; avg</th>
+      <th>Base p95</th><th>p95</th><th>&Delta; p95</th><th>Base p99</th><th>p99</th><th>&Delta; p99</th><th>Err %</th></tr></thead><tbody>` +
+    r.rows.map(x => { const b = x.base || {}, t = x.test || {};
+      return `<tr${x.real_latency ? '' : ' class="text-muted"'}>
+        <td>${escHtml(x.label)} ${x.is_probe ? '<span class="badge bg-primary">probe</span>' : x.real_latency ? '<span class="badge bg-secondary">control</span>' : '<small>(pinned)</small>'}</td>
+        <td>${b.count ?? '-'}</td><td>${t.count ?? '-'}</td><td>${b.avg_ms ?? '-'}</td><td>${t.avg_ms ?? '-'}</td>
+        <td class="${cls(x.delta_pct_avg_ms)}">${d(x.delta_pct_avg_ms, ' %')}</td>
+        <td>${b.p95_ms ?? '-'}</td><td>${t.p95_ms ?? '-'}</td><td class="${cls(x.delta_pct_p95_ms)}">${d(x.delta_pct_p95_ms, ' %')}</td>
+        <td>${b.p99_ms ?? '-'}</td><td>${t.p99_ms ?? '-'}</td><td class="${cls(x.delta_pct_p99_ms)}">${d(x.delta_pct_p99_ms, ' %')}</td>
+        <td>${t.error_rate_percent ?? '-'}</td></tr>`; }).join('') + '</tbody></table>' : '') +
+    `<div class="text-muted">Cycles pooled: ${(r.cycles || []).join(', ') || '-'} &middot; baseline cycles: ${(r.base_cycles || []).join(', ') || '-'}. Only <em>file</em> (probe) and <em>networkclient</em> (control) have agent-sensitive latency; other operations are time-pinned.</div>`;
+}
+
+async function downloadXlsx() {
+  const sel = selectedDatasets();
+  const q = new URLSearchParams(); sel.forEach(d => q.append('roots', d.root));
+  const btn = document.getElementById('btn-xlsx'); const old = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Building&hellip;';
+  try {
+    const resp = await fetch('/api/gcs-data/export.xlsx?' + q.toString(), {headers: {'Authorization': 'Bearer ' + API.token}});
+    if (resp.status === 401) { localStorage.removeItem('auth_token'); window.location.href = '/login'; return; }
+    if (!resp.ok) { let detail = resp.statusText; try { detail = (await resp.json()).detail || detail; } catch (e) {} showToast('Excel failed: ' + detail, 'danger'); return; }
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename="([^"]+)"/);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(await resp.blob());
+    a.download = m ? m[1] : 'gcp-data.xlsx';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } catch (e) { showToast('Excel failed: ' + e.message, 'danger'); }
+  finally { btn.innerHTML = old; updateSel(); }
+}
+
+document.addEventListener('DOMContentLoaded', () => loadAll(false));
+</script>
+{% endblock %}

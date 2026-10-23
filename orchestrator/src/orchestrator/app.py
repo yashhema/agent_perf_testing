@@ -174,6 +174,28 @@ def _cleanup_orphaned_batches():
         session.close()
 
 
+def _cleanup_orphaned_exports():
+    """Flip GCS export events left 'running' by a previous instance to
+    'interrupted'. Exports run in an in-process thread, so none can still be
+    going after a restart; without this they would look running forever."""
+    from orchestrator.models.database import SessionLocal
+    from orchestrator.services import gcs_export
+
+    session = SessionLocal()
+    try:
+        n = gcs_export.mark_interrupted(
+            session, "orchestrator restarted while the export was running -- "
+                     "re-run the export")
+        if n:
+            session.commit()
+            logger.warning("Marked %d running GCS export(s) as interrupted", n)
+    except Exception as e:
+        logger.error("Failed to clean up running GCS exports: %s", e)
+        session.rollback()
+    finally:
+        session.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
@@ -192,6 +214,7 @@ async def lifespan(app: FastAPI):
     # Detect orphaned test runs from previous orchestrator instance
     _cleanup_orphaned_runs()
     _cleanup_orphaned_batches()
+    _cleanup_orphaned_exports()
 
     logger.info("Orchestrator startup complete")
     yield
@@ -234,6 +257,7 @@ def create_app() -> FastAPI:
     from orchestrator.api.default_charts import router as default_charts_router
     from orchestrator.api.file_bundle import router as file_bundle_router
     from orchestrator.api.export import router as export_router
+    from orchestrator.api.gcs_data import router as gcs_data_router
     application.include_router(auth_router)
     application.include_router(admin_router)
     application.include_router(test_runs_router)
@@ -244,6 +268,7 @@ def create_app() -> FastAPI:
     application.include_router(default_charts_router)
     application.include_router(file_bundle_router)
     application.include_router(export_router)
+    application.include_router(gcs_data_router)
 
     # Register web UI routes
     from orchestrator.web.views import router as web_router

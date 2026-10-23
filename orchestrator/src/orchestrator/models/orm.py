@@ -1155,7 +1155,9 @@ class GcsExportEventORM(Base):
     baseline_test_run_id = Column(
         Integer, ForeignKey("baseline_test_runs.id"), nullable=True)
     batch_id = Column(Integer, ForeignKey("test_batches.id"), nullable=True)
-    # status: success | partial | failed | dry_run  (CHECK ck_gcs_export_status)
+    # status: success | partial | failed | dry_run | running | interrupted
+    # (CHECK ck_gcs_export_status). 'running' rows are written at the start of
+    # a background export; startup flips leftovers to 'interrupted'.
     status = Column(String(16), nullable=False)
     bucket = Column(String(255), nullable=True)
     prefix = Column(String(255), nullable=True)
@@ -1170,6 +1172,12 @@ class GcsExportEventORM(Base):
     triggered_by = Column(String(100), nullable=True)   # username from session
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    # Live progress of a background export (add_gcs_export_progress.sql).
+    # Objects uploaded so far / planned; detail = current host + file.
+    progress_done = Column(Integer, nullable=True)
+    progress_total = Column(Integer, nullable=True)
+    progress_detail = Column(String(512), nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)      # last progress write
 
     baseline_test_run = relationship("BaselineTestRunORM")
     batch = relationship("TestBatchORM")

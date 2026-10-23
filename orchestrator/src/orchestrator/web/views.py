@@ -362,6 +362,11 @@ async def os_level_tests(request: Request):
     return templates.TemplateResponse("baseline_tests/os_level_tests.html", {"request": request})
 
 
+@router.get("/gcp-data", response_class=HTMLResponse)
+async def gcp_data(request: Request):
+    return templates.TemplateResponse("baseline_tests/gcp_data.html", {"request": request})
+
+
 @router.get("/agent-set-tests", response_class=HTMLResponse)
 async def agent_set_tests(request: Request):
     return templates.TemplateResponse("baseline_tests/agent_set_tests.html", {"request": request})

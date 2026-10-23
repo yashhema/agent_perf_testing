@@ -15,6 +15,19 @@
     <h6 class="mb-0">OS Level Tests</h6>
     <button class="btn btn-sm btn-primary" onclick="showCreateOsTest()"><i class="bi bi-plus me-1"></i>New OS Level Test</button>
   </div>
+  <div class="px-3 py-2 border-bottom bg-light d-flex flex-wrap gap-2 align-items-center" style="font-size:.85rem">
+    <i class="bi bi-funnel text-muted"></i>
+    <input class="form-control form-control-sm" style="width:260px" id="top-q" placeholder="Search baselines, agents, versions&hellip;" oninput="onTopFilter()">
+    <select class="form-select form-select-sm" style="width:auto" id="top-state" onchange="onTopFilter()">
+      <option value="">All baselines</option><option value="completed">Completed</option>
+      <option value="running">Running</option><option value="failed">Failed / cancelled</option>
+    </select>
+    <div class="form-check form-switch mb-0">
+      <input class="form-check-input" type="checkbox" id="top-hide-failed" onchange="onTopFilter()">
+      <label class="form-check-label" for="top-hide-failed">Hide failed baselines</label>
+    </div>
+    <small class="text-muted ms-auto" id="top-count"></small>
+  </div>
   <div class="card-body p-0">
     <div id="os-tests-container">
       <div class="text-center text-muted py-4">Loading...</div>
@@ -194,26 +207,81 @@ let _targets = [], _loadgens = [];
 let _allTests = [], _agentSets = [];
 let _parentTest = null, _snapServerId = null;
 let _exportStatus = { runs: {}, batches: {} };   // latest GCS export status per run/batch
+let _expanded = new Set();                       // baseline rows the user opened
+let _labels = {};                                // run_id -> {agent, agent_set, batch_id, versions}
+let _childMap = {}, _batchMap = {};              // baseline id -> child runs / grouped tests
+let _childFilters = {};                          // baseline id -> filter values (see _cf)
+let _topFilter = { q: '', state: '', hideFailed: false };
+const _TERMINAL = ['completed', 'failed', 'cancelled'];
+
+// Filters survive reloads (per browser); storage can be unavailable.
+function _saveFilters() {
+  try { localStorage.setItem('osTestsFilters', JSON.stringify({ top: _topFilter, child: _childFilters })); } catch (e) {}
+}
+function _loadFilters() {
+  try {
+    const f = JSON.parse(localStorage.getItem('osTestsFilters') || '{}');
+    if (f.top) _topFilter = { ..._topFilter, ...f.top };
+    if (f.child) _childFilters = f.child;
+  } catch (e) {}
+}
+function _cf(id) {
+  return { q: '', agent: '', version: '', set: '', state: '', hideFailed: false, verdict: '', gcp: '', ...(_childFilters[id] || {}) };
+}
+function _stateBucket(state) {
+  if (state === 'completed') return 'completed';
+  if (state === 'failed') return 'failed';
+  if (state === 'cancelled') return 'cancelled';
+  return 'running';
+}
+let _exportPoll = null;                          // status-map refresh while uploads run
+
+function _progressText(ev) {
+  return ev.progress_total ? ` ${ev.progress_done || 0}/${ev.progress_total}` : '';
+}
 
 // Export-status chip. `validated: true` (set after a successful Validate) means
 // the bucket was just checked and everything is present -- that beats a stale
-// event status like an old 'partial'.
-function exportChip(ev) {
+// event status like an old 'partial'. `exportable` = the row is completed, so
+// a missing upload is a real gap and gets the red "Not in GCP" marker; rows
+// that cannot be exported (running/failed tests) get no chip at all.
+function exportChip(ev, exportable) {
   if (!ev) {
-    return '<span class="badge rounded-pill bg-light text-muted border ms-1" title="Not exported to storage"><i class="bi bi-cloud-slash me-1"></i>Not exported</span>';
+    return exportable
+      ? '<span class="badge rounded-pill bg-danger ms-1" title="Completed but never uploaded to GCP storage"><i class="bi bi-cloud-slash me-1"></i>Not in GCP</span>'
+      : '';
   }
   if (ev.validated) {
     return '<span class="badge rounded-pill bg-success ms-1" title="Validated: all expected files are present in the bucket"><i class="bi bi-patch-check me-1"></i>Exported &#10003;</span>';
+  }
+  if (ev.status === 'running') {
+    return ev.stalled
+      ? `<span class="badge rounded-pill bg-warning text-dark ms-1" title="No upload progress for 10+ minutes -- ${escHtml(ev.progress_detail || '')}"><i class="bi bi-hourglass-split me-1"></i>Upload stalled${_progressText(ev)}</span>`
+      : `<span class="badge rounded-pill bg-primary ms-1" title="${escHtml(ev.progress_detail || 'uploading')}"><span class="spinner-border spinner-border-sm me-1" style="width:.7rem;height:.7rem"></span>Uploading${_progressText(ev)}</span>`;
   }
   const m = ({
     success: ['success', 'cloud-check', 'Exported'],
     partial: ['warning text-dark', 'cloud-arrow-up', 'Partial'],
     failed:  ['danger', 'exclamation-triangle', 'Export failed'],
+    interrupted: ['warning text-dark', 'exclamation-triangle', 'Upload interrupted'],
     dry_run: ['info text-dark', 'cloud', 'Preview'],
   })[ev.status] || ['secondary', 'cloud', ev.status];
   const when = ev.exported_at ? fmtDate(ev.exported_at) : '';
   const tip = ev.error_message ? ev.error_message : (m[2] + (when ? ' ' + when : ''));
   return `<span class="badge rounded-pill bg-${m[0]} ms-1" title="${escHtml(tip)}"><i class="bi bi-${m[1]} me-1"></i>${m[2]}</span>`;
+}
+
+// While any upload is running, re-read the status map every 5 s so the
+// chips move on their own (the dialog may have been closed).
+function _scheduleExportPoll() {
+  const all = [...Object.values(_exportStatus.runs || {}), ...Object.values(_exportStatus.batches || {})];
+  const running = all.some(ev => ev && ev.status === 'running');
+  if (running && !_exportPoll) {
+    _exportPoll = setInterval(refreshExportStatus, 5000);
+  } else if (!running && _exportPoll) {
+    clearInterval(_exportPoll);
+    _exportPoll = null;
+  }
 }
 
 function _baselineExportedOk(runId) {
@@ -226,14 +294,16 @@ function _baselineExportedOk(runId) {
 function exportBtns(kind, id, parentRunId) {
   const gated = kind !== 'baseline' && !_baselineExportedOk(parentRunId);
   const exp = gated
-    ? `<button class="btn btn-sm btn-outline-success me-1" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up"></i></button>`
-    : `<button class="btn btn-sm btn-outline-success me-1" onclick="openExportModal('${kind}', ${id})" title="Export to GCS storage"><i class="bi bi-cloud-arrow-up"></i></button>`;
+    ? `<button class="btn btn-sm btn-outline-success" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`
+    : `<button class="btn btn-sm btn-success" onclick="openExportModal('${kind}', ${id})" title="Export to GCS storage"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
   return exp
-    + `<button class="btn btn-sm btn-outline-info me-1" onclick="openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
-    + `<button class="btn btn-sm btn-outline-secondary me-1" onclick="openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button>`;
+    + `<button class="btn btn-sm btn-outline-info" onclick="openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
+    + `<button class="btn btn-sm btn-outline-secondary" onclick="openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button>`;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  _loadFilters();
+  _applyTopFilterInputs();
   try {
     [_labs, _allServers, _loadProfiles, _agentSets] = await Promise.all([
       API.get('/api/admin/labs'),
@@ -275,6 +345,9 @@ async function loadOsTests() {
     try {
       _exportStatus = await API.get('/api/export/status-map');
     } catch { _exportStatus = { runs: {}, batches: {} }; }
+    try {
+      _labels = await API.get('/api/baseline-tests/agent-labels');
+    } catch { _labels = {}; }
     renderOsTests();
   } catch (e) { showToast('Failed to load tests: ' + e.message, 'danger'); }
 }
@@ -286,22 +359,32 @@ async function renderOsTests() {
     return;
   }
 
-  const childMap = {};
+  // Remember which filter input had focus: a re-render (status polling)
+  // replaces the DOM and would otherwise drop the caret mid-typing.
+  const focused = document.activeElement && document.activeElement.id &&
+    document.activeElement.id.startsWith('cf-') ? document.activeElement.id : null;
+
+  _childMap = {};
   _allTests.filter(t => t.parent_run_id).forEach(t => {
-    if (!childMap[t.parent_run_id]) childMap[t.parent_run_id] = [];
-    childMap[t.parent_run_id].push(t);
+    (_childMap[t.parent_run_id] = _childMap[t.parent_run_id] || []).push(t);
+  });
+  _batchMap = {};
+  _allBatches.forEach(b => {
+    (_batchMap[b.os_parent_test_id] = _batchMap[b.os_parent_test_id] || []).push(b);
   });
 
-  const batchMap = {};
-  _allBatches.forEach(b => {
-    if (!batchMap[b.os_parent_test_id]) batchMap[b.os_parent_test_id] = [];
-    batchMap[b.os_parent_test_id].push(b);
-  });
+  const shown = _osTests.filter(_baselineVisible);
+  document.getElementById('top-count').textContent =
+    shown.length === _osTests.length ? `${_osTests.length} baselines` : `showing ${shown.length} of ${_osTests.length} baselines`;
+  if (!shown.length) {
+    container.innerHTML = '<div class="text-center text-muted py-4">No baseline matches the filter.</div>';
+    return;
+  }
 
   let html = '';
-  for (const t of _osTests) {
-    const children = childMap[t.id] || [];
-    const batches = batchMap[t.id] || [];
+  for (const t of shown) {
+    const children = _childMap[t.id] || [];
+    const batches = _batchMap[t.id] || [];
     const stateClass = t.state === 'completed' ? 'success' : t.state === 'failed' ? 'danger' : t.state === 'cancelled' ? 'secondary' : 'primary';
     const serverNames = (t.targets || []).map(tgt => {
       const s = _allServers.find(x => x.id === tgt.target_id);
@@ -311,21 +394,21 @@ async function renderOsTests() {
 
     html += `
     <div class="border-bottom">
-      <div class="px-3 py-2 d-flex justify-content-between align-items-center" style="cursor:pointer" onclick="toggleChildren(${t.id})">
+      <div class="px-3 py-2 d-flex flex-wrap justify-content-between align-items-center gap-2" style="cursor:pointer" onclick="toggleChildren(${t.id})">
         <div>
-          <i class="bi bi-chevron-right me-1" id="chevron-${t.id}"></i>
+          <i class="bi bi-chevron-${_expanded.has(t.id) ? 'down' : 'right'} me-1" id="chevron-${t.id}"></i>
           <strong>${escHtml(t.name || 'Test #' + t.id)}</strong>
           <span class="badge bg-${stateClass} ms-2">${t.state}</span>
           <span class="badge bg-info ms-1">${children.length} agent set test${children.length !== 1 ? 's' : ''}</span>
           ${batches.length > 0 ? `<span class="badge bg-dark ms-1">${batches.length} grouped test${batches.length !== 1 ? 's' : ''}</span>` : ''}
-          ${exportChip(_exportStatus.runs[t.id])}
+          ${exportChip(_exportStatus.runs[t.id], t.state === 'completed')}
           <br>
           <small class="text-muted ms-4">
             Servers: ${escHtml(serverNames)} | LPs: ${escHtml(lpNames)} | Cycles: ${t.cycle_count || '-'}
             | Created: ${fmtDate(t.created_at)}
           </small>
         </div>
-        <div class="text-nowrap" onclick="event.stopPropagation()">
+        <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto" onclick="event.stopPropagation()">
           ${t.state === 'completed' ? `<button class="btn btn-sm btn-success me-1" onclick="showCreateAgentTest(${t.id})" title="Create Agent Set Test using this baseline"><i class="bi bi-plus me-1"></i>Agent Set Test</button>` : ''}
           ${t.state === 'completed' ? `<a class="btn btn-sm btn-dark me-1" href="/admin/test-batches/new?parent_id=${t.id}" title="Create Grouped Test using this baseline"><i class="bi bi-collection me-1"></i>Grouped Test</a>` : ''}
           <a href="/baseline-tests/${t.id}/dashboard" class="btn btn-sm btn-outline-primary me-1" title="View Dashboard"><i class="bi bi-speedometer2"></i></a>
@@ -333,54 +416,226 @@ async function renderOsTests() {
           ${t.state === 'completed' ? exportBtns('baseline', t.id, null) : ''}
         </div>
       </div>
-      <div id="children-${t.id}" style="display:none; background:#f8f9fa">
-        ${children.length === 0
-          ? '<div class="px-4 py-2 text-muted" style="font-size:.85rem">No Agent Set Tests yet. Complete this baseline first, then create Agent Set Tests.</div>'
-          : children.map(c => {
-              const cStateClass = c.state === 'completed' ? 'success' : c.state === 'failed' ? 'danger' : c.state === 'cancelled' ? 'secondary' : 'primary';
-              return `<div class="px-4 py-2 border-top d-flex justify-content-between align-items-center" style="font-size:.9rem">
-                <div>
-                  <i class="bi bi-shield-check text-info me-1"></i>
-                  <strong>${escHtml(c.name || 'Test #' + c.id)}</strong>
-                  <span class="badge bg-${cStateClass} ms-1">${c.state}</span>
-                  ${exportChip(_exportStatus.runs[c.id])}
-                  <small class="text-muted ms-2">${fmtDate(c.created_at)}</small>
-                </div>
-                <div class="text-nowrap">
-                  <a href="/baseline-tests/${c.id}/dashboard" class="btn btn-sm btn-outline-primary me-1"><i class="bi bi-speedometer2"></i></a>
-                  ${c.state === 'completed' ? `<a href="/baseline-tests/${c.id}/results" class="btn btn-sm btn-outline-secondary me-1"><i class="bi bi-bar-chart"></i></a>` : ''}
-                  ${c.state === 'completed' ? exportBtns('individual', c.id, t.id) : ''}
-                </div>
-              </div>`;
-            }).join('')
-        }
-        ${batches.length > 0 ? `
-          <div class="px-4 py-1 border-top bg-white" style="font-size:.75rem; text-transform:uppercase; color:#666">
-            <i class="bi bi-collection me-1"></i>Grouped Tests
-          </div>
-          ${batches.map(b => {
-            const bCls = b.status === 'completed' ? 'success' : (b.status === 'failed' || b.status === 'cancelled') ? 'danger' : 'primary';
-            return `<div class="px-4 py-2 border-top d-flex justify-content-between align-items-center" style="font-size:.9rem">
-              <div>
-                <i class="bi bi-collection text-dark me-1"></i>
-                <strong>${escHtml(b.name || 'Grouped Test #' + b.id)}</strong>
-                <span class="badge bg-${bCls} ms-1">${b.status}</span>
-                ${exportChip(_exportStatus.batches[b.id])}
-                <small class="text-muted ms-2">${fmtDate(b.created_at)}</small>
-                <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
-              </div>
-              <div class="text-nowrap">
-                <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark me-1" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
-                ${b.status === 'completed' ? exportBtns('batch', b.id, t.id) : ''}
-              </div>
-            </div>`;
-          }).join('')}
-        ` : ''}
+      <div id="children-${t.id}" style="display:${_expanded.has(t.id) ? '' : 'none'}; background:#f8f9fa">
+        ${children.length || batches.length ? childFilterBar(t.id) : ''}
+        <div id="childlist-${t.id}">${renderChildList(t.id)}</div>
       </div>
     </div>`;
   }
 
   container.innerHTML = html;
+  if (focused && document.getElementById(focused)) {
+    const el = document.getElementById(focused);
+    el.focus();
+    if (el.setSelectionRange && typeof el.value === 'string') el.setSelectionRange(el.value.length, el.value.length);
+  }
+  _scheduleExportPoll();
+}
+
+// ---------------------------------------------------------------- filters
+function _childHay(c) {
+  const l = _labels[c.id] || {};
+  return [c.name, c.id, l.agent, l.agent_set || c.agent_set_name, (l.versions || []).join(' ')].join(' ').toLowerCase();
+}
+
+function _baselineVisible(t) {
+  const f = _topFilter;
+  const b = _stateBucket(t.state);
+  if (f.hideFailed && (b === 'failed' || b === 'cancelled')) return false;
+  if (f.state === 'failed' ? !(b === 'failed' || b === 'cancelled') : (f.state && b !== f.state)) return false;
+  const q = (f.q || '').trim().toLowerCase();
+  if (q) {
+    const own = [t.name, t.id].join(' ').toLowerCase();
+    const kids = (_childMap[t.id] || []).some(c => _childHay(c).includes(q));
+    const groups = (_batchMap[t.id] || []).some(g => (g.name || '').toLowerCase().includes(q));
+    if (!own.includes(q) && !kids && !groups) return false;
+  }
+  return true;
+}
+
+function _childVisible(c, f) {
+  const l = _labels[c.id] || {};
+  const b = _stateBucket(c.state);
+  if (f.hideFailed && (b === 'failed' || b === 'cancelled')) return false;
+  if (f.state && b !== f.state) return false;
+  if (f.agent && l.agent !== f.agent) return false;
+  if (f.version && !(l.versions || []).includes(f.version)) return false;
+  if (f.set && (l.agent_set || c.agent_set_name) !== f.set) return false;
+  if (f.verdict === '__none' ? !!c.verdict : (f.verdict && c.verdict !== f.verdict)) return false;
+  if (f.gcp === 'missing') {
+    const ev = _exportStatus.runs[c.id];
+    if (c.state !== 'completed' || (ev && ev.status === 'success')) return false;
+  }
+  const q = (f.q || '').trim().toLowerCase();
+  if (q && !_childHay(c).includes(q)) return false;
+  return true;
+}
+
+function _sel(bid, key, label, values, cur) {
+  return `<select class="form-select form-select-sm" style="width:auto" id="cf-${bid}-${key}" data-key="${key}" data-bid="${bid}" onchange="onChildFilter(this)" title="${label}">
+    <option value="">${label}</option>
+    ${(cur && !values.some(v => v[0] === cur) ? values.concat([[cur, cur + ' (no match)']]) : values)
+      .map(v => `<option value="${escHtml(v[0])}"${v[0] === cur ? ' selected' : ''}>${escHtml(v[1])}</option>`).join('')}
+  </select>`;
+}
+
+// Filter bar above one baseline's agent tests + grouped tests.
+function childFilterBar(id) {
+  const f = _cf(id);
+  const kids = _childMap[id] || [];
+  const uniqSorted = a => [...new Set(a.filter(Boolean))].sort();
+  const agents = uniqSorted(kids.map(c => (_labels[c.id] || {}).agent));
+  const versions = uniqSorted(kids.filter(c => !f.agent || (_labels[c.id] || {}).agent === f.agent)
+                                  .flatMap(c => (_labels[c.id] || {}).versions || []));
+  const sets = uniqSorted(kids.map(c => (_labels[c.id] || {}).agent_set || c.agent_set_name));
+  return `<div class="px-4 py-2 border-top bg-white d-flex flex-wrap gap-2 align-items-center" style="font-size:.8rem" onclick="event.stopPropagation()">
+    <i class="bi bi-funnel text-muted"></i>
+    <input class="form-control form-control-sm" style="width:200px" id="cf-${id}-q" data-key="q" data-bid="${id}" value="${escHtml(f.q)}" placeholder="Search name, agent, version&hellip;" oninput="onChildFilter(this)">
+    ${_sel(id, 'agent', 'Main agent', agents.map(a => [a, a]), f.agent)}
+    ${_sel(id, 'version', 'Version', versions.map(v => [v, v]), f.version)}
+    ${_sel(id, 'set', 'Agent set', sets.map(v => [v, v]), f.set)}
+    ${_sel(id, 'state', 'Any state', [['running', 'Running / in progress'], ['completed', 'Completed'], ['failed', 'Failed'], ['cancelled', 'Cancelled']], f.state)}
+    ${_sel(id, 'verdict', 'Any verdict', [['passed', 'Passed'], ['failed', 'Failed'], ['warning', 'Warning'], ['pending', 'Pending'], ['__none', 'No verdict']], f.verdict)}
+    ${_sel(id, 'gcp', 'GCP: any', [['missing', 'Not in GCP only']], f.gcp)}
+    <div class="form-check form-switch mb-0">
+      <input class="form-check-input" type="checkbox" id="cf-${id}-hideFailed" data-key="hideFailed" data-bid="${id}"${f.hideFailed ? ' checked' : ''} onchange="onChildFilter(this)">
+      <label class="form-check-label" for="cf-${id}-hideFailed">Hide failed</label>
+    </div>
+    <button class="btn btn-sm btn-link p-0" onclick="resetChildFilter(${id})">Reset</button>
+    <small class="text-muted ms-auto" id="cf-${id}-count">${_countText(id)}</small>
+  </div>`;
+}
+
+function _visibleGroups(id, f, kids) {
+  const agentFilterOn = f.agent || f.version || f.set || f.verdict || f.gcp;
+  const keepBatchIds = new Set(kids.map(c => (_labels[c.id] || {}).batch_id).filter(Boolean));
+  const q = (f.q || '').trim().toLowerCase();
+  return (_batchMap[id] || []).filter(b => {
+    const st = _stateBucket(b.status);
+    if (f.hideFailed && (st === 'failed' || st === 'cancelled')) return false;
+    if (f.state && st !== f.state) return false;
+    // Agent / version / set / verdict / GCP filters: keep a grouped test when
+    // one of its child runs matches.
+    if (agentFilterOn && !keepBatchIds.has(b.id)) return false;
+    if (q && !(b.name || '').toLowerCase().includes(q) && !keepBatchIds.has(b.id)) return false;
+    return true;
+  });
+}
+
+function _countText(id) {
+  const f = _cf(id);
+  const children = _childMap[id] || [], batches = _batchMap[id] || [];
+  const kids = children.filter(c => _childVisible(c, f));
+  const groups = _visibleGroups(id, f, kids);
+  return `showing ${kids.length} of ${children.length} agent tests` +
+    (batches.length ? ` · ${groups.length} of ${batches.length} grouped` : '');
+}
+
+function onChildFilter(el) {
+  const id = Number(el.dataset.bid), key = el.dataset.key;
+  const f = _cf(id);
+  f[key] = el.type === 'checkbox' ? el.checked : el.value;
+  if (key === 'agent') f.version = '';          // versions depend on the agent
+  _childFilters[id] = f;
+  _saveFilters();
+  if (key === 'agent') {
+    // rebuild the bar so the Version list matches the chosen agent
+    const bar = el.closest('div.px-4');
+    bar.outerHTML = childFilterBar(id);
+  }
+  document.getElementById(`childlist-${id}`).innerHTML = renderChildList(id);
+  const cnt = document.getElementById(`cf-${id}-count`);
+  if (cnt) cnt.textContent = _countText(id);
+}
+
+function resetChildFilter(id) {
+  delete _childFilters[id];
+  _saveFilters();
+  renderOsTests();
+}
+
+function onTopFilter() {
+  _topFilter = {
+    q: document.getElementById('top-q').value,
+    state: document.getElementById('top-state').value,
+    hideFailed: document.getElementById('top-hide-failed').checked,
+  };
+  _saveFilters();
+  renderOsTests();
+}
+
+function _verdictBadge(v) {
+  if (!v) return '';
+  const cls = { passed: 'success', failed: 'danger', warning: 'warning text-dark', pending: 'secondary' }[v] || 'secondary';
+  return `<span class="badge bg-${cls} ms-1" title="Verdict">${escHtml(v)}</span>`;
+}
+
+// The agent tests + grouped tests under one baseline, filtered.
+function renderChildList(id) {
+  const f = _cf(id);
+  const children = _childMap[id] || [];
+  const kids = children.filter(c => _childVisible(c, f));
+  const groups = _visibleGroups(id, f, kids);
+
+  let h = '';
+  if (!children.length) {
+    h += '<div class="px-4 py-2 text-muted" style="font-size:.85rem">No Agent Set Tests yet. Complete this baseline first, then create Agent Set Tests.</div>';
+  } else if (!kids.length) {
+    h += '<div class="px-4 py-2 text-muted" style="font-size:.85rem">No agent test matches the filter.</div>';
+  }
+  h += kids.map(c => {
+    const l = _labels[c.id] || {};
+    const cStateClass = c.state === 'completed' ? 'success' : c.state === 'failed' ? 'danger' : c.state === 'cancelled' ? 'secondary' : 'primary';
+    const who = l.agent
+      ? `<span class="badge bg-light text-dark border ms-1" title="Main agent and installed version">${escHtml(l.agent)} ${(l.versions || []).map(v => `<code>${escHtml(v)}</code>`).join(' ') || '<span class="text-muted">version ?</span>'}</span>`
+      : '';
+    const set = (l.agent_set || c.agent_set_name) ? `<small class="text-muted ms-1" title="Agent set"><i class="bi bi-boxes me-1"></i>${escHtml(l.agent_set || c.agent_set_name)}</small>` : '';
+    return `<div class="px-4 py-2 border-top d-flex flex-wrap justify-content-between align-items-center gap-2" style="font-size:.9rem">
+      <div>
+        <i class="bi bi-shield-check text-info me-1"></i>
+        <strong>${escHtml(c.name || 'Test #' + c.id)}</strong>
+        <span class="badge bg-${cStateClass} ms-1">${c.state}</span>
+        ${_verdictBadge(c.verdict)}
+        ${who}${set}
+        ${exportChip(_exportStatus.runs[c.id], c.state === 'completed')}
+        <small class="text-muted ms-2">${fmtDate(c.created_at)}</small>
+      </div>
+      <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto">
+        <a href="/baseline-tests/${c.id}/dashboard" class="btn btn-sm btn-outline-primary me-1"><i class="bi bi-speedometer2"></i></a>
+        ${c.state === 'completed' ? `<a href="/baseline-tests/${c.id}/results" class="btn btn-sm btn-outline-secondary me-1"><i class="bi bi-bar-chart"></i></a>` : ''}
+        ${c.state === 'completed' ? exportBtns('individual', c.id, id) : ''}
+      </div>
+    </div>`;
+  }).join('');
+  if (groups.length) {
+    h += `<div class="px-4 py-1 border-top bg-white" style="font-size:.75rem; text-transform:uppercase; color:#666">
+        <i class="bi bi-collection me-1"></i>Grouped Tests
+      </div>`;
+    h += groups.map(b => {
+      const bCls = b.status === 'completed' ? 'success' : (b.status === 'failed' || b.status === 'cancelled') ? 'danger' : 'primary';
+      return `<div class="px-4 py-2 border-top d-flex flex-wrap justify-content-between align-items-center gap-2" style="font-size:.9rem">
+        <div>
+          <i class="bi bi-collection text-dark me-1"></i>
+          <strong>${escHtml(b.name || 'Grouped Test #' + b.id)}</strong>
+          <span class="badge bg-${bCls} ms-1">${b.status}</span>
+          ${exportChip(_exportStatus.batches[b.id], b.status === 'completed')}
+          <small class="text-muted ms-2">${fmtDate(b.created_at)}</small>
+          <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
+        </div>
+        <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto">
+          <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark me-1" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
+          ${b.status === 'completed' ? exportBtns('batch', b.id, id) : ''}
+        </div>
+      </div>`;
+    }).join('');
+  }
+  return h;
+}
+
+function _applyTopFilterInputs() {
+  document.getElementById('top-q').value = _topFilter.q || '';
+  document.getElementById('top-state').value = _topFilter.state || '';
+  document.getElementById('top-hide-failed').checked = !!_topFilter.hideFailed;
 }
 
 function toggleChildren(testId) {
@@ -389,9 +644,11 @@ function toggleChildren(testId) {
   if (el.style.display === 'none') {
     el.style.display = '';
     ch.className = 'bi bi-chevron-down me-1';
+    _expanded.add(testId);
   } else {
     el.style.display = 'none';
     ch.className = 'bi bi-chevron-right me-1';
+    _expanded.delete(testId);
   }
 }
 
@@ -415,8 +672,16 @@ function renderRunPreview(r) {
   let h = `<div class="mb-1"><strong>Run ${r.run_id}</strong> (${escHtml(r.kind || '')})</div>`;
   (r.warnings || []).forEach(w => h += `<div class="text-warning small">warn: ${escHtml(w)}</div>`);
   (r.errors || []).forEach(e => h += `<div class="text-danger small">error: ${escHtml(e)}</div>`);
+  const ow = {};
+  (r.overwrites || []).forEach(o => { ow[o.host] = o; });
   Object.entries(r.hosts || {}).forEach(([host, hp]) => {
     h += `<div class="small ms-2"><i class="bi bi-hdd me-1"></i>${escHtml(host)}: ${hp.files.length} files &rarr; <code>${escHtml(hp.run_root)}</code></div>`;
+    const o = ow[host];
+    if (o) {
+      h += o.level === 'replace'
+        ? `<div class="alert alert-warning py-1 px-2 my-1 ms-4 small"><i class="bi bi-exclamation-triangle-fill me-1"></i>${escHtml(o.message)}</div>`
+        : `<div class="small text-muted ms-4"><i class="bi bi-info-circle me-1"></i>${escHtml(o.message)}</div>`;
+    }
   });
   return h;
 }
@@ -433,8 +698,10 @@ async function openExportModal(kind, id) {
   }
   const subs = kind === 'batch' ? (prev.sub || []) : [prev];
   const planned = subs.some(s => s.planned);
+  const replacing = subs.reduce((n, s) => n + (s.overwrites || []).filter(o => o.level === 'replace').length, 0);
   document.getElementById('gcs-modal-body').innerHTML =
     '<div class="mb-2 text-muted small">Dry-run preview &mdash; nothing uploaded yet.</div>'
+    + (replacing ? `<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle-fill me-1"></i><strong>${replacing} folder(s) already hold another run's data</strong> and will be replaced by this upload (same template, main agent, version, agent set and server). See the yellow notes below.</div>` : '')
     + subs.map(renderRunPreview).join('<hr class="my-2">');
   document.getElementById('gcs-modal-footer').innerHTML = planned ? `
     <div class="form-check me-auto">
@@ -446,9 +713,14 @@ async function openExportModal(kind, id) {
     : '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
 }
 
+// A real upload runs in the background on the server: the POST returns an
+// event id at once and this dialog polls it for live progress. Closing the
+// dialog does not stop the upload -- the row chip keeps showing it.
+let _progressTimer = null;
+
 async function runExport(kind, id) {
   const force = document.getElementById('gcs-force')?.checked || false;
-  document.getElementById('gcs-modal-body').innerHTML = '<div class="text-muted">Uploading&hellip;</div>';
+  document.getElementById('gcs-modal-body').innerHTML = '<div class="text-muted">Starting upload&hellip;</div>';
   document.getElementById('gcs-modal-footer').innerHTML = '';
   let res;
   try {
@@ -459,17 +731,56 @@ async function runExport(kind, id) {
     await refreshExportStatus();
     return;
   }
-  const cls = res.status === 'success' ? 'success' : res.status === 'partial' ? 'warning' : 'danger';
-  let h = `<div class="alert alert-${cls}">Status: <strong>${escHtml(String(res.status).toUpperCase())}</strong> &mdash; ${res.files_uploaded || 0} objects, ${(res.bytes || 0).toLocaleString()} B</div>`;
-  const subs = kind === 'batch' ? (res.sub || []) : [res];
-  subs.forEach(s => {
-    (s.host_errors || []).forEach(e => h += `<div class="text-danger small">run ${e.run_id} ${escHtml(e.host || '')}: ${escHtml(e.message)}</div>`);
-    (s.skips || []).forEach(e => h += `<div class="text-muted small">run ${e.run_id} ${escHtml(e.host || '')}: ${escHtml(e.message)}</div>`);
-    (s.errors || []).forEach(e => h += `<div class="text-danger small">run ${s.run_id}: ${escHtml(e)}</div>`);
-  });
-  document.getElementById('gcs-modal-body').innerHTML = h;
-  document.getElementById('gcs-modal-footer').innerHTML = '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+  document.getElementById('gcs-modal-footer').innerHTML =
+    '<small class="text-muted me-auto">You can close this window &mdash; the upload continues and the row shows its progress.</small>'
+    + '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
   await refreshExportStatus();
+  watchExport(res.event_id);
+}
+
+function _fmtElapsed(fromIso) {
+  if (!fromIso) return '';
+  const sec = Math.max(0, Math.round((Date.now() - new Date(fromIso + (fromIso.endsWith('Z') ? '' : 'Z')).getTime()) / 1000));
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
+}
+
+function watchExport(eventId) {
+  if (_progressTimer) clearInterval(_progressTimer);
+  const modalEl = document.getElementById('gcs-modal');
+  const stop = () => { if (_progressTimer) { clearInterval(_progressTimer); _progressTimer = null; } };
+  modalEl.addEventListener('hidden.bs.modal', stop, { once: true });
+  const tick = async () => {
+    let ev;
+    try { ev = await API.get(`/api/export/events/${eventId}`); }
+    catch (e) {
+      document.getElementById('gcs-modal-body').innerHTML = `<div class="alert alert-warning mb-0">Cannot read progress: ${escHtml(e.message)}</div>`;
+      return;
+    }
+    const body = document.getElementById('gcs-modal-body');
+    if (ev.status === 'running') {
+      const total = ev.progress_total || 0, done = ev.progress_done || 0;
+      const pct = total ? Math.floor(done * 100 / total) : 0;
+      const stalled = ev.stalled
+        ? `<div class="alert alert-warning py-2 mt-2 mb-0"><i class="bi bi-hourglass-split me-1"></i>No progress for over 10 minutes &mdash; the upload may be stuck (a very large file can also take this long). Check the orchestrator log; restarting the orchestrator marks it <em>interrupted</em>.</div>`
+        : '';
+      body.innerHTML = `
+        <div class="d-flex justify-content-between small mb-1"><span><strong>Uploading</strong> &mdash; ${done} of ${total || '?'} objects</span><span class="text-muted">elapsed ${_fmtElapsed(ev.started_at)}</span></div>
+        <div class="progress mb-2" style="height:20px"><div class="progress-bar progress-bar-striped progress-bar-animated${ev.stalled ? ' bg-warning' : ''}" style="width:${pct}%">${pct}%</div></div>
+        <div class="small text-muted"><i class="bi bi-arrow-right-short"></i>${escHtml(ev.progress_detail || '')}</div>
+        <div class="small text-muted">last update ${_fmtElapsed(ev.heartbeat_at)} ago</div>${stalled}`;
+      return;
+    }
+    stop();
+    const cls = ev.status === 'success' ? 'success' : ev.status === 'partial' ? 'warning' : 'danger';
+    let h = `<div class="alert alert-${cls}">Status: <strong>${escHtml(String(ev.status).toUpperCase())}</strong> &mdash; ${ev.files_uploaded || 0} objects, ${(ev.bytes || 0).toLocaleString()} B</div>`;
+    if (ev.error_message) h += `<div class="text-danger small mb-1">${escHtml(ev.error_message)}</div>`;
+    (ev.error_detail || []).forEach(d => h += `<div class="small ${d.stage === 'skip' ? 'text-muted' : 'text-danger'}">[${escHtml(d.stage || '?')}] ${d.run_id ? 'run ' + d.run_id + ' ' : ''}${escHtml(d.host || '')}: ${escHtml(d.message || '')}</div>`);
+    body.innerHTML = h;
+    document.getElementById('gcs-modal-footer').innerHTML = '<button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>';
+    await refreshExportStatus();
+  };
+  tick();
+  _progressTimer = setInterval(tick, 2000);
 }
 
 async function openValidateModal(kind, id) {
@@ -532,9 +843,10 @@ async function openHistoryModal(kind, id) {
   }
   let h = '';
   rows.forEach(ev => {
-    const cls = ev.status === 'success' ? 'success' : ev.status === 'partial' ? 'warning text-dark' : ev.status === 'dry_run' ? 'info text-dark' : 'danger';
+    const cls = ev.status === 'success' ? 'success' : ['partial', 'interrupted'].includes(ev.status) ? 'warning text-dark' : ev.status === 'dry_run' ? 'info text-dark' : ev.status === 'running' ? 'primary' : 'danger';
+    const prog = ev.status === 'running' ? ` <small>${ev.progress_done || 0}/${ev.progress_total || '?'}${ev.stalled ? ' &mdash; <strong>stalled</strong>' : ''} &middot; ${escHtml(ev.progress_detail || '')}</small>` : '';
     h += `<div class="border-bottom py-2">
-      <span class="badge bg-${cls}">${escHtml(ev.status)}</span>
+      <span class="badge bg-${cls}">${escHtml(ev.status)}</span>${prog}
       ${ev.forced ? '<span class="badge bg-dark ms-1">forced</span>' : ''}
       <small class="text-muted ms-2">${fmtDate(ev.completed_at)} &middot; by ${escHtml(ev.triggered_by || '?')}</small>
       <small class="ms-2">${ev.files_uploaded} objects, ${(ev.bytes || 0).toLocaleString()} B</small>

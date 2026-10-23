@@ -61,6 +61,9 @@ def _version_of(rel_parts: List[str]) -> Optional[Tuple[str, str, str, str]]:
     Returns (lab, template, agent, version) for an agent-version object, or
     None for anything that is not one (baselines, markers above the version,
     malformed paths). Layout: <lab>/<template>/<agent>/<version>/<host>/...
+    (server exports since schema 1.1 add an agent-set level below the version:
+    <agent>/<version>/<agent set>/<host>/ -- only the first four parts are
+    used, so a dropped version removes every agent set under it).
     """
     if len(rel_parts) < 5:
         return None

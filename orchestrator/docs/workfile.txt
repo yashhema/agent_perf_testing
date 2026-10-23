@@ -3076,3 +3076,205 @@ MOD  src/orchestrator/services/agent_presence.py  (detect_agent + module doc)
   ps shows 'package') -> running=true via fallback; and (no ps match) ->
   running=false with the new RESULT wording. NOT yet run against a real
   PKWARE target -- rerun the failing batch/run to confirm.
+
+================================================================================
+2026-10-23  GCS export: background upload + live progress; GCP Data page;
+            "Not in GCP" marker; Export button visible on narrow screens
+================================================================================
+Requested by user: (1) Export button not visible on the Tests page,
+(2) upload showed only "Uploading..." with no status -- a hang was invisible,
+(3) a page to browse / chart / Excel the data that is IN the GCS bucket,
+(4) search by baseline, agent, agent version, pass/fail, (5) a clear marker
+for data that is not uploaded.
+
+Diagnosis of (1): the button was rendered, but the row's button group was
+`text-nowrap`, so on a narrow window the Export / Validate / History icons
+ran off the right edge (user's screenshot). Nothing in 9c9d37d..6cc068a
+touched the exporter (zero diff on gcs_export.py / api/export.py / ORM / CLIs);
+the new server-steady-transactional template exports under its own
+server/server-steady-transactional/ folder (verified with plan_run).
+
+NEW  migrations/add_gcs_export_progress.sql            (SQL Server, idempotent)
+NEW  migrations/add_gcs_export_progress_postgres.sql   (PostgreSQL, idempotent)
+     gcs_export_events: + progress_done, progress_total, progress_detail,
+     heartbeat_at (all NULL); ck_gcs_export_status widened with
+     'running','interrupted'. PREREQ: add_gcs_export_events*.sql.
+     *** Run BEFORE restarting on the new code: the ORM now selects these
+     columns, so every export/status query fails until they exist. ***
+MOD  models/orm.py  GcsExportEventORM: the four columns + status comment.
+MOD  services/gcs_export.py
+     - ProgressSink: writes progress/heartbeat onto the event row(s) and
+       commits per object; for a batch it also drives the current child run's
+       own row. execute_plan() steps it per file (skipped/failed hosts advance
+       by their remaining objects so the bar always reaches 100%).
+     - export_run / export_batch take event= / progress= : the background path
+       finalizes a pre-written 'running' row instead of inserting at the end.
+       CLI callers pass neither -> unchanged behaviour.
+     - RunPlan.object_count, planned_object_count, batch_run_ids,
+       finalize_event, is_stalled (running + no heartbeat for 600 s),
+       active_export (duplicate guard), mark_interrupted, event_row,
+       progress fields in status-map + history.
+     - FIX (defect found 2026-08-17): baseline_exported used
+       dry_run.is_(False) -> "IS 0", a T-SQL syntax error; now == False.
+     - FIX found while testing: on SQL Server the status-map scan deadlocked
+       (error 1205) with the background thread's progress commits. Read-only
+       event queries now go through _read_events() = WITH (NOLOCK) hint on
+       mssql only (ignored on PostgreSQL, which never blocks readers).
+     - coverage_rows(): every completed run + latest export + in_gcp, with
+       agent / agent set / version(s) / verdict (bulk-loaded link tables).
+NEW  services/gcs_export_jobs.py  start_export(): writes the 'running' event
+     with the planned object count, starts a daemon thread with its own
+     session, returns the event id. Crash -> row(s) finalized 'failed'.
+MOD  api/export.py  execute=true now returns {status:'running', event_id} at
+     once (409 if the same run/batch is already running, not stalled).
+     NEW GET /api/export/events/{id} for polling. Dry runs unchanged.
+MOD  app.py  startup _cleanup_orphaned_exports(): leftover 'running' ->
+     'interrupted' (threads do not survive a restart); registers gcs_data router.
+NEW  services/gcs_catalog.py  bucket listing -> host-level datasets from
+     _run_manifest.json (server exporter AND EUC collector formats; path
+     fallback when a manifest is missing), complete = manifest + marker,
+     5-min cached catalog, manifests cached by generation, size-capped disk
+     cache for downloaded files keyed by (object, generation).
+     Optional gcs_export.json keys: report_cache_dir (default
+     <tmp>/orch_gcs_report_cache), report_cache_max_mb (default 2048).
+NEW  services/gcs_report.py  charts / transactions / Excel from bucket copies,
+     reusing api/timeseries series functions and services/transaction_stats
+     (same maths as the Results page). DB only for agent patterns, CPU count,
+     current verdict, agent set -- all optional (EUC/unknown runs degrade).
+     Excel sheets: Datasets, System stats (base vs test, delta %), Agent
+     processes, Transactions (per op, pooled cycles, vs baseline),
+     Compare (avg) = one column per agent/version.
+NEW  api/gcs_data.py  /api/gcs-data: catalog, coverage (in_gcp from the
+     upload log AND in_bucket from the listing), dataset, processes, series,
+     transactions, export.xlsx. get_current_user (same as /api/export).
+NEW  templates/baseline_tests/gcp_data.html  + views.py GET /gcp-data + nav
+     link "GCP Data" (Testing section, visible to the user role).
+     Search: free text, baseline, agent, version, pass/fail, template, lab.
+     Tabs: "Data in GCP" (select -> Chart / Excel) and "Not in GCP" (red
+     marker; "Missing from bucket" = upload recorded but the bucket no longer
+     holds it -- e.g. two agent sets with the same main agent + version
+     overwrite each other, the 2026-08-17 defect, still NOT fixed).
+MOD  templates/baseline_tests/os_level_tests.html
+     - row button groups wrap (flex-wrap) instead of running off-screen;
+       Export is a labelled solid button.
+     - completed + never exported -> red "Not in GCP" chip; rows that cannot
+       be exported get no chip (was a grey "Not exported" on everything).
+     - Upload: dialog shows a live progress bar (objects done/total, current
+       host + file + size, elapsed, last update, stalled warning); can be
+       closed -- the row shows "Uploading n/m" and the page re-polls every 5 s
+       while anything runs; expanded rows stay expanded across re-renders.
+     - History shows running/interrupted with progress.
+
+Verified (local SQL Server + real app + directory-backed fake GCS, synthetic
+results tree 4 runs x 3 servers x 3 LPs x 2 cycles, 0.4 s upload delay):
+migration applied twice (idempotent); startup flipped a seeded 'running' row
+to 'interrupted'; baseline export 0->42 objects with per-file detail;
+duplicate start -> 409; batch export 0->168 with per-child counters, skipped
+baseline still reached 100%; no deadlock after the NOLOCK change; catalog,
+coverage (run 20 correctly "Missing from bucket" after run 21 overwrote it),
+series system/agent/process, transactions, Excel (5 sheets) and EUC-format
+datasets all OK. Playwright at 1100 px: all Export buttons on screen, upload
+progress + row chip + completion, GCP Data search/tabs/chart/transactions/
+Excel download, zero JS errors. pyflakes + py_compile clean.
+NOT verified against a real GCS bucket or on prod PostgreSQL.
+Not changed: setup/diagnose_gcs_export.py:133 has the same dry_run.is_(False)
+(harmless on PostgreSQL).
+
+================================================================================
+2026-10-23 (b)  GCS bucket path gains an agent-set level; overwrite warning in
+                the Export preview; version comparison on the GCP Data page
+================================================================================
+Requested by user after the "Missing from bucket" finding: two agent sets that
+share a main agent + version on the same host overwrote each other in the
+bucket (2026-08-17 defect #2). Decision: include the agent set in the path AND
+warn before any overwrite; versions must stay comparable. Retention unchanged
+(newest N versions per agent).
+
+MOD  services/gcs_export.py
+     - agent runs: server/<template>/<agent>/<version>/<agent set>/<host>/
+       (set = test_batch_child_runs.agent_set_name, path-sanitised; runs with
+       no set -> "_no_set" so the depth is constant). Baselines unchanged.
+     - manifest schema_version 1.1 + "agent_set": {"id","name"};
+       agent_set_for_run() helper.
+     - overwrite_check(): dry-run reads each target folder's
+       _run_manifest.json; level 'replace' (a different run is there) or
+       'same' (this run was uploaded before). export_run/export_batch take
+       preview_client=; result["overwrites"]. Bucket read failure -> warning,
+       preview still works.
+MOD  api/export.py  dry-run previews pass a GCS client (None when no bucket /
+     no credentials -> preview just lacks the check).
+MOD  templates/baseline_tests/os_level_tests.html  preview shows a yellow
+     banner "N folder(s) already hold another run's data" + per-host
+     "will REPLACE run #N (...)" notes; 'same' shown as a grey info line.
+MOD  services/gcs_catalog.py  reads the agent-set level from the path (6-part
+     agent paths) and from manifest "agent_set"; pre-1.1 5-part paths still
+     parse -> old and new data are listed and charted side by side.
+MOD  services/gcs_report.py
+     - enrich() no longer clears a manifest/path agent set when the run has
+       no batch link in this DB.
+     - agents_for(): run not in this DB -> fall back to the manifest's main
+       agent and its attribution patterns (labelled "main agent only").
+     - Excel: new sheet "Compare (delta vs base)" -- one column per
+       agent/version/set, change vs EACH dataset's own baseline (fair when
+       versions were tested on different OS baselines); "Compare (avg)" kept.
+MOD  templates/baseline_tests/gcp_data.html  new filters Agent set + Host;
+     "Compare versions" button = select every version of the chosen agent
+     (narrowed by set/host) and chart them together.
+MOD  setup/gcs_retention.py  docstring only (only the first four path parts
+     are used, so the new level is handled; deleting a version removes all of
+     its agent sets).
+MOD  docs/GCS_EXPORT_SERVER_DESIGN.md (sections 4, 5.1, 14.2 -> RESOLVED),
+     docs/COMMON_STORAGE_DECISIONS.md (layout table + 2026-10-23 amendment).
+     EUC collector layout deliberately unchanged (no agent-set concept).
+
+Existing bucket data stays at the old path. Runs overwritten before this
+change are still on the orchestrator's disk -- re-export them (they land in
+the new per-set folder); the GCP Data "Not in GCP" tab lists them as
+"Missing from bucket" until then.
+
+Verified (local SQL Server + real app + fake GCS): baseline + grouped test
+export -> Falcon_Only/ and Falcon___Tanium/ both kept, coverage shows every
+run in the bucket; manifest 1.1 carries agent_set; preview 'same' and planted
+foreign run -> 'replace' warning (API + Playwright screenshot); batch preview
+counts it; a fabricated pre-1.1 Falcon 7.19.0 dataset is listed, charted
+(system + agent via the fallback) and compared against 7.20.19507 in both
+Excel compare sheets; Agent set / Host filters and Compare versions in the
+browser; zero JS errors; pyflakes clean. NOT run against real GCS / prod.
+
+================================================================================
+2026-10-23 (c)  Tests page: filters per baseline + agent/version on each row
+================================================================================
+Requested by user: with many agent tests under a baseline you cannot tell
+which main agent / version each one is; need filters (main agent, version,
+pass/fail ...) below the baseline, and a way to show/hide failed tests or show
+only running ones.
+
+NEW  services/run_identity.py  agent_identity_map(session, runs) ->
+     {run_id: {agent, agent_set, batch_id, versions}}; bulk-loaded; version =
+     Phase-A install stamp, discovered probe as fallback (same order as the
+     bucket exporter). gcs_export.coverage_rows now uses it (no duplicate).
+MOD  api/baseline_test_runs.py  NEW GET /api/baseline-tests/agent-labels
+     (declared BEFORE /{run_id} so the literal path matches).
+     Also cleared 3 pre-existing pyflakes findings in this file: unused
+     imports SnapshotTreeNode + UserORM, unused `except ... as e`.
+MOD  templates/baseline_tests/os_level_tests.html
+     - top bar (all baselines): search (matches baseline OR any of its agent
+       tests / grouped tests), state (completed / running / failed), "Hide
+       failed baselines", count.
+     - per-baseline bar above its agent tests: search, Main agent, Version
+       (list follows the chosen agent), Agent set, state (running / completed
+       / failed / cancelled), verdict, "Not in GCP only", "Hide failed",
+       Reset, "showing X of Y". Grouped tests follow the state / hide-failed
+       filters and are kept when one of their child runs matches the agent /
+       version / set / verdict / GCP filters.
+     - each agent-test row shows verdict, "<agent> <version>" and agent set.
+     - filters remembered per browser (localStorage, try/catch); typing keeps
+       focus across the 5 s export-status re-render; a remembered value that
+       no longer exists is shown as "(no match)" instead of silently filtering.
+
+Verified: agent-labels against the local DB (runs 20-22 -> Falcon/Falcon/
+Defender + versions + sets), /api/baseline-tests/17 still served, coverage
+unchanged; Playwright on the real page incl. illustrative in-page rows
+(failed / executing / cancelled, two Pkware versions -- not saved): every
+filter, combinations, counts, focus retention, persistence across reload,
+zero JS errors. pyflakes clean.

@@ -9,17 +9,32 @@ resolution.
 Tracking: every EXECUTE attempt (success or failure) is recorded as a
 `GcsExportEventORM` row -- the append-only audit + error log the Data Export
 page reads. Dry runs return a preview and write nothing.
+
+Background exports (the web UI, see services/gcs_export_jobs.py) write their
+event row FIRST with status 'running' and pass a ProgressSink, which updates
+progress_done/total/detail + heartbeat_at per uploaded object and commits, so
+a polling UI can show live progress and spot a hang. The CLI passes no sink
+and keeps the old record-at-the-end behaviour.
 """
 from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"          # 1.1: agent-set path level + manifest "agent_set"
+# Path level used when an agent run has no agent set (old standalone runs), so
+# every agent path has the same depth.
+NO_AGENT_SET = "_no_set"
+
+RUNNING = "running"
+INTERRUPTED = "interrupted"
+# A running export with no progress write for this long is shown as stalled.
+# Generous because one large JTL is a single upload with no intermediate tick.
+STALL_AFTER_SEC = 600
 
 
 # ---------------------------------------------------------------------------
@@ -89,8 +104,19 @@ def resolve_version_for_server(session, run, server_id: int,
     return None, "unresolved"
 
 
+def agent_set_for_run(session, run_id: int) -> Optional[Dict[str, Any]]:
+    """{"id", "name"} of the agent set a run tested (grouped-test child), or None."""
+    from orchestrator.models.orm import TestBatchChildRunORM
+    link = (session.query(TestBatchChildRunORM)
+            .filter(TestBatchChildRunORM.baseline_test_run_id == run_id).first())
+    if link is None:
+        return None
+    return {"id": link.agent_set_id, "name": link.agent_set_name}
+
+
 def build_manifest(run, server, version: Optional[str], version_source: str,
-                   files: List[Tuple[Path, str]]) -> Dict[str, Any]:
+                   files: List[Tuple[Path, str]],
+                   agent_set: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "lab": "server",
@@ -112,6 +138,7 @@ def build_manifest(run, server, version: Optional[str], version_source: str,
             "name": run.main_agent.name if run.main_agent else None,
             "version": version, "version_source": version_source,
         },
+        "agent_set": agent_set,
         "files": [remote.rsplit("/", 1)[-1] for _, remote in files],
     }
 
@@ -132,6 +159,61 @@ class RunPlan:
     def byte_count(self) -> int:
         return sum(local.stat().st_size
                    for h in self.hosts.values() for local, _ in h["files"])
+
+    @property
+    def object_count(self) -> int:
+        """Objects an upload writes: every file + manifest + _EXPORT_COMPLETE per host."""
+        return sum(len(h["files"]) + 2 for h in self.hosts.values())
+
+
+# ---------------------------------------------------------------------------
+# live progress (background exports)
+# ---------------------------------------------------------------------------
+class ProgressSink:
+    """Writes live progress onto the export's event row(s) and commits, so
+    another session (the polling UI) sees it while the upload is still going.
+
+    `event` is the top-level row (the run, or the batch); for a batch,
+    begin_run() attaches the current child's row so it shows its own counter.
+    """
+
+    def __init__(self, session, event, total: int):
+        self.session = session
+        self.event = event
+        self.total = total
+        self.done = 0
+        self.run_event = None
+        self.run_total = 0
+        self.run_done = 0
+
+    def begin_run(self, run_event, run_total: int) -> None:
+        self.run_event, self.run_total, self.run_done = run_event, run_total, 0
+        self._write(None)
+
+    def end_run(self) -> None:
+        self.run_event = None
+
+    def note(self, detail: str) -> None:
+        """Record what is being uploaded right now (before a possibly slow upload)."""
+        self._write(detail)
+
+    def step(self, detail: Optional[str] = None, n: int = 1) -> None:
+        self.done += n
+        self.run_done += n
+        self._write(detail)
+
+    def _write(self, detail: Optional[str]) -> None:
+        now = datetime.utcnow()
+        rows = [(self.event, self.done, self.total)]
+        if self.run_event is not None:
+            rows.append((self.run_event, self.run_done, self.run_total))
+        for ev, done, total in rows:
+            ev.progress_done = done
+            ev.progress_total = total
+            if detail is not None:
+                ev.progress_detail = detail[:500]
+            ev.heartbeat_at = now
+        self.session.commit()
 
 
 def plan_run(session, run_id: int, results_dir: Path, prefix: str) -> RunPlan:
@@ -168,6 +250,11 @@ def plan_run(session, run_id: int, results_dir: Path, prefix: str) -> RunPlan:
                 f"<agent>/<version> path")
             return plan
         run_root_base = None
+    # Agent runs are filed per agent set too: two sets sharing a main agent +
+    # version (e.g. Falcon Only vs Falcon + Tanium) on the same host would
+    # otherwise write the same objects and silently overwrite each other.
+    agent_set = None if plan.is_baseline else agent_set_for_run(session, run.id)
+    set_dir = sanitize(agent_set["name"]) if agent_set else NO_AGENT_SET
 
     if (plan.run_dir / "stats").is_dir() and not any(plan.run_dir.glob("server_*")):
         plan.warnings.append(
@@ -200,13 +287,15 @@ def plan_run(session, run_id: int, results_dir: Path, prefix: str) -> RunPlan:
                     f"unresolved -- refusing this host (version is the dataset "
                     f"identity; 'unknown' would collide)")
                 continue
-            run_root = f"{root}/{sanitize(run.main_agent.name)}/{sanitize(version)}/{host}"
+            run_root = (f"{root}/{sanitize(run.main_agent.name)}/{sanitize(version)}/"
+                        f"{set_dir}/{host}")
 
         files = ([(p, f"{run_root}/stats/{p.name}") for p in stats_files]
                  + [(p, f"{run_root}/transactions/{p.name}") for p in jtl_files])
         plan.hosts[host] = {
             "run_root": run_root, "files": files,
-            "manifest": build_manifest(run, server, version, version_source, files),
+            "manifest": build_manifest(run, server, version, version_source, files,
+                                       agent_set=agent_set),
         }
     if not plan.hosts and not plan.errors:
         plan.errors.append(f"run {run_id}: nothing to export")
@@ -236,12 +325,14 @@ def _now_iso() -> str:
     return datetime.utcnow().isoformat() + "Z"
 
 
-def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
-                 ) -> Dict[str, Any]:
+def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool,
+                 progress: Optional[ProgressSink] = None) -> Dict[str, Any]:
     """Upload a planned run. Never raises for expected upload errors -- they
     are collected into host_errors so the caller can record them. A baseline
     that is already in the bucket (and not forced) is a SKIP, not an error:
-    the data is complete, so it must not drag the status to partial."""
+    the data is complete, so it must not drag the status to partial.
+    With a ProgressSink, every object counts one step (skipped/failed hosts
+    advance by their remaining objects so the bar still reaches 100%)."""
     bucket = client.bucket(bucket_name)
     uploaded = 0
     object_roots: List[str] = []
@@ -250,8 +341,12 @@ def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
 
     for host, hplan in plan.hosts.items():
         run_root = hplan["run_root"]
+        host_objects = len(hplan["files"]) + 2
+        host_done = 0
         try:
             if plan.is_baseline:
+                if progress:
+                    progress.note(f"run {plan.run_id} {host}: checking bucket for existing baseline")
                 existing = list(client.list_blobs(bucket_name, prefix=run_root + "/",
                                                   max_results=1))
                 if existing and not force:
@@ -259,21 +354,73 @@ def execute_plan(client, bucket_name: str, plan: RunPlan, force: bool
                         "run_id": plan.run_id, "host": host, "stage": "skip",
                         "message": "baseline already in bucket -- skipped "
                                    "(use force to replace)"})
+                    if progress:
+                        progress.step(f"run {plan.run_id} {host}: already in bucket, skipped",
+                                      n=host_objects)
                     continue
             for local, remote in hplan["files"]:
+                if progress:
+                    size_mb = local.stat().st_size / (1024 * 1024)
+                    progress.note(f"run {plan.run_id} {host}: uploading {local.name} "
+                                  f"({size_mb:.1f} MB)")
                 bucket.blob(remote).upload_from_filename(str(local))
                 uploaded += 1
+                host_done += 1
+                if progress:
+                    progress.step()
             bucket.blob(f"{run_root}/_run_manifest.json").upload_from_string(
                 json.dumps(hplan["manifest"], indent=2), content_type="application/json")
             bucket.blob(f"{run_root}/_EXPORT_COMPLETE").upload_from_string(
                 _now_iso(), content_type="text/plain")
             uploaded += 2
+            host_done += 2
+            if progress:
+                progress.step(f"run {plan.run_id} {host}: complete", n=2)
             object_roots.append(run_root)
         except Exception as exc:                                    # noqa: BLE001
             host_errors.append({"run_id": plan.run_id, "host": host,
                                 "stage": "upload", "message": f"{type(exc).__name__}: {exc}"})
+            if progress:
+                progress.step(f"run {plan.run_id} {host}: FAILED -- {type(exc).__name__}",
+                              n=host_objects - host_done)
     return {"uploaded": uploaded, "object_roots": object_roots,
             "host_errors": host_errors, "skips": skips, "bytes": plan.byte_count}
+
+
+def overwrite_check(client, bucket_name: str, plan: RunPlan) -> List[Dict[str, Any]]:
+    """Preview-time check: for every planned host folder that already holds a
+    dataset, say whose it is. level 'replace' = a DIFFERENT run is there and
+    this upload replaces it; 'same' = this run was uploaded before. Read-only:
+    one listing + one small manifest read per host."""
+    out: List[Dict[str, Any]] = []
+    for host, hp in plan.hosts.items():
+        name = f"{hp['run_root']}/_run_manifest.json"
+        found = list(client.list_blobs(bucket_name, prefix=name, max_results=1))
+        if not found or found[0].name != name:
+            continue
+        when = iso(getattr(found[0], "updated", None))
+        try:
+            m = json.loads(client.bucket(bucket_name).blob(name).download_as_bytes())
+        except Exception as exc:                                     # noqa: BLE001
+            out.append({"host": host, "level": "replace", "existing_run_id": None,
+                        "message": f"folder already holds data (manifest unreadable: "
+                                   f"{type(exc).__name__}) -- this upload replaces it"})
+            continue
+        prev = (m.get("run") or {})
+        prev_id = prev.get("id")
+        if prev_id == plan.run_id:
+            msg = (f"already uploaded{' ' + when if when else ''} -- "
+                   + ("skipped unless Force is ticked" if plan.is_baseline
+                      else "uploading again replaces it"))
+            out.append({"host": host, "level": "same", "existing_run_id": prev_id,
+                        "message": msg})
+        else:
+            aset = (m.get("agent_set") or {}).get("name")
+            out.append({"host": host, "level": "replace", "existing_run_id": prev_id,
+                        "message": f"will REPLACE run #{prev_id} ({prev.get('name') or '?'}"
+                                   f"{', ' + aset if aset else ''}) uploaded "
+                                   f"{when or '?'}"})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -317,18 +464,62 @@ def record_event(session, *, target_kind: str, status: str,
     return ev
 
 
+def finalize_event(ev, *, status: str, object_roots=None, files_uploaded: int = 0,
+                   byte_count: int = 0, error_message: Optional[str] = None,
+                   error_detail=None, covered_run_ids=None) -> None:
+    """Close out an event that was written up-front as 'running'."""
+    ev.status = status
+    ev.object_roots = object_roots or []
+    ev.files_uploaded = files_uploaded
+    ev.bytes = byte_count
+    ev.error_message = error_message
+    ev.error_detail = error_detail or []
+    if covered_run_ids is not None:
+        ev.covered_run_ids = covered_run_ids
+    ev.completed_at = datetime.utcnow()
+    ev.heartbeat_at = ev.completed_at
+
+
+def _record_or_finalize(session, event, **fields):
+    """Finalize a pre-written running `event`, or insert a new row (CLI path)."""
+    if event is None:
+        return record_event(session, **fields)
+    finalize_event(event, status=fields["status"],
+                   object_roots=fields.get("object_roots"),
+                   files_uploaded=fields.get("files_uploaded", 0),
+                   byte_count=fields.get("byte_count", 0),
+                   error_message=fields.get("error_message"),
+                   error_detail=fields.get("error_detail"),
+                   covered_run_ids=fields.get("covered_run_ids"))
+    session.flush()
+    return event
+
+
+def planned_object_count(session, run_ids: List[int], results_dir: Path,
+                         prefix: str) -> int:
+    """Total objects an execute of these runs would write (progress denominator)."""
+    return sum(plan_run(session, rid, results_dir, prefix).object_count
+               for rid in run_ids if rid)
+
+
 # ---------------------------------------------------------------------------
 # high-level export (used by API + CLI)
 # ---------------------------------------------------------------------------
 def export_run(session, run_id: int, *, kind: str, gcp: Dict[str, Any],
                bucket: str, prefix: str, results_dir: Path, gcp_config_path: Path,
                execute: bool, force: bool, triggered_by: Optional[str] = None,
-               record: bool = True) -> Dict[str, Any]:
+               record: bool = True, event=None,
+               progress: Optional[ProgressSink] = None,
+               preview_client=None) -> Dict[str, Any]:
     """Plan and (if execute) upload one baseline or individual run.
 
     kind: 'baseline' or 'individual' -- only affects the recorded event label.
-    Records a GcsExportEventORM when execute and record are both true.
-    Returns a summary dict (also used for the dry-run preview).
+    Records a GcsExportEventORM when execute and record are both true -- by
+    finalizing `event` when the caller already wrote it as 'running'
+    (background path), else by inserting a new row at the end (CLI path).
+    Returns a summary dict (also used for the dry-run preview). A dry run
+    given `preview_client` also reports what each upload would replace
+    (result["overwrites"], see overwrite_check).
     """
     started = datetime.utcnow()
     plan = plan_run(session, run_id, results_dir, prefix)
@@ -345,67 +536,104 @@ def export_run(session, run_id: int, *, kind: str, gcp: Dict[str, Any],
     }
 
     if not execute or not planned:
+        if execute and progress is not None and plan.object_count:
+            # Planned hosts are not uploaded when any host failed to plan
+            # (all-or-nothing); advance past them so the bar can finish.
+            progress.step(f"run {run_id}: not exported -- plan errors",
+                          n=plan.object_count)
         status = _status_from(execute, planned, [], False)
         error_detail = [{"run_id": run_id, "host": None, "stage": "plan", "message": e}
                         for e in plan.errors]
         result["status"] = status
+        if not execute and preview_client is not None and plan.hosts:
+            try:
+                result["overwrites"] = overwrite_check(preview_client, bucket, plan)
+            except Exception as exc:                                 # noqa: BLE001
+                result["warnings"] = list(result["warnings"]) + [
+                    f"could not check the bucket for existing data: "
+                    f"{type(exc).__name__}: {exc}"]
         if execute and record:      # a real attempt that failed to even plan
-            record_event(session, target_kind=kind, status=status,
-                         baseline_test_run_id=run_id, prefix=prefix, bucket=bucket,
-                         dry_run=False, forced=force,
-                         error_message="; ".join(plan.errors) or None,
-                         error_detail=error_detail, triggered_by=triggered_by,
-                         started_at=started)
+            _record_or_finalize(session, event, target_kind=kind, status=status,
+                                baseline_test_run_id=run_id, prefix=prefix, bucket=bucket,
+                                dry_run=False, forced=force,
+                                error_message="; ".join(plan.errors) or None,
+                                error_detail=error_detail, triggered_by=triggered_by,
+                                started_at=started)
         return result
 
     client = gcs_client(gcp, gcp_config_path)
-    up = execute_plan(client, bucket, plan, force)
+    up = execute_plan(client, bucket, plan, force, progress=progress)
     status = _status_from(True, True, up["host_errors"],
                           up["uploaded"] > 0 or bool(up["skips"]))
     result.update({"status": status, "files_uploaded": up["uploaded"],
                    "bytes": up["bytes"], "object_roots": up["object_roots"],
                    "host_errors": up["host_errors"], "skips": up["skips"]})
     if record:
-        record_event(session, target_kind=kind, status=status,
-                     baseline_test_run_id=run_id, bucket=bucket, prefix=prefix,
-                     object_roots=up["object_roots"], files_uploaded=up["uploaded"],
-                     byte_count=up["bytes"], dry_run=False, forced=force,
-                     error_message=_summarize(up["host_errors"]),
-                     error_detail=up["host_errors"] + up["skips"],
-                     triggered_by=triggered_by, started_at=started)
+        _record_or_finalize(session, event, target_kind=kind, status=status,
+                            baseline_test_run_id=run_id, bucket=bucket, prefix=prefix,
+                            object_roots=up["object_roots"], files_uploaded=up["uploaded"],
+                            byte_count=up["bytes"], dry_run=False, forced=force,
+                            error_message=_summarize(up["host_errors"]),
+                            error_detail=up["host_errors"] + up["skips"],
+                            triggered_by=triggered_by, started_at=started)
     return result
+
+
+def batch_run_ids(session, batch_id: int) -> List[int]:
+    """[parent baseline, child runs in execution order] of a grouped test."""
+    from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
+    batch = session.get(TestBatchORM, batch_id)
+    if batch is None:
+        return []
+    children = (session.query(TestBatchChildRunORM)
+                .filter(TestBatchChildRunORM.batch_id == batch_id)
+                .order_by(TestBatchChildRunORM.execution_order).all())
+    return [batch.os_parent_test_id] + [c.baseline_test_run_id for c in children]
 
 
 def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
                  prefix: str, results_dir: Path, gcp_config_path: Path,
-                 execute: bool, force: bool, triggered_by: Optional[str] = None
-                 ) -> Dict[str, Any]:
+                 execute: bool, force: bool, triggered_by: Optional[str] = None,
+                 event=None, progress: Optional[ProgressSink] = None,
+                 preview_client=None) -> Dict[str, Any]:
     """Export a grouped test: the shared parent baseline + every child run.
 
     Writes a per-run event for the baseline and each child, plus one summarising
-    'batch' event. Returns a summary dict.
+    'batch' event. With a ProgressSink (background path) each per-run event is
+    written as 'running' when that run starts and `event` is the pre-written
+    batch row. Returns a summary dict.
     """
-    from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
+    from orchestrator.models.orm import TestBatchORM
     started = datetime.utcnow()
     batch = session.get(TestBatchORM, batch_id)
     if batch is None:
+        if execute and event is not None:
+            finalize_event(event, status="failed",
+                           error_message=f"batch {batch_id} not found")
         return {"batch_id": batch_id, "status": "failed",
                 "errors": [f"batch {batch_id} not found"], "sub": []}
 
     sub: List[Dict[str, Any]] = []
-    # shared parent baseline first
-    sub.append(export_run(session, batch.os_parent_test_id, kind="baseline",
-                          gcp=gcp, bucket=bucket, prefix=prefix, results_dir=results_dir,
-                          gcp_config_path=gcp_config_path, execute=execute, force=force,
-                          triggered_by=triggered_by))
-    children = (session.query(TestBatchChildRunORM)
-                .filter(TestBatchChildRunORM.batch_id == batch_id)
-                .order_by(TestBatchChildRunORM.execution_order).all())
-    for c in children:
-        sub.append(export_run(session, c.baseline_test_run_id, kind="individual",
+    run_ids = batch_run_ids(session, batch_id)
+    for i, rid in enumerate(run_ids):
+        kind = "baseline" if i == 0 else "individual"   # shared parent baseline first
+        run_event = None
+        if execute and progress is not None:
+            run_event = record_event(session, target_kind=kind, status=RUNNING,
+                                     baseline_test_run_id=rid, batch_id=batch_id,
+                                     bucket=bucket, prefix=prefix, forced=force,
+                                     triggered_by=triggered_by,
+                                     started_at=datetime.utcnow())
+            progress.begin_run(run_event, planned_object_count(
+                session, [rid], results_dir, prefix))
+        sub.append(export_run(session, rid, kind=kind,
                               gcp=gcp, bucket=bucket, prefix=prefix, results_dir=results_dir,
                               gcp_config_path=gcp_config_path, execute=execute, force=force,
-                              triggered_by=triggered_by))
+                              triggered_by=triggered_by, event=run_event, progress=progress,
+                              preview_client=preview_client))
+        if progress is not None:
+            progress.end_run()
+            session.commit()
 
     n_fail = sum(1 for s in sub if s.get("status") in ("failed", "partial"))
     n_ok = sum(1 for s in sub if s.get("status") == "success")
@@ -428,14 +656,15 @@ def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
     roots = [r for s in sub for r in s.get("object_roots", [])]
 
     if execute:
-        record_event(session, target_kind="batch", status=status, batch_id=batch_id,
-                     baseline_test_run_id=batch.os_parent_test_id, bucket=bucket,
-                     prefix=prefix, object_roots=roots, files_uploaded=files,
-                     byte_count=byte_count, dry_run=False, forced=force,
-                     error_message=(f"{n_fail} of {len(sub)} datasets failed"
-                                    if n_fail else None),
-                     error_detail=error_detail, covered_run_ids=covered,
-                     triggered_by=triggered_by, started_at=started)
+        _record_or_finalize(session, event, target_kind="batch", status=status,
+                            batch_id=batch_id,
+                            baseline_test_run_id=batch.os_parent_test_id, bucket=bucket,
+                            prefix=prefix, object_roots=roots, files_uploaded=files,
+                            byte_count=byte_count, dry_run=False, forced=force,
+                            error_message=(f"{n_fail} of {len(sub)} datasets failed"
+                                           if n_fail else None),
+                            error_detail=error_detail, covered_run_ids=covered,
+                            triggered_by=triggered_by, started_at=started)
     return {"batch_id": batch_id, "status": status, "sub": sub,
             "files_uploaded": files, "bytes": byte_count, "covered_run_ids": covered}
 
@@ -450,14 +679,73 @@ def _summarize(host_errors: List[Dict[str, Any]]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # validation + gating (Tests page + CLI)
 # ---------------------------------------------------------------------------
+def _read_events(session):
+    """Query for READ-ONLY lookups of gcs_export_events (status chips, history,
+    coverage). On SQL Server a plain locking read of this table deadlocks with
+    a background export committing its progress rows (seen: error 1205 on the
+    status-map scan), so reads skip shared locks there -- a status display may
+    see a progress value one tick early, which is harmless. PostgreSQL readers
+    never block writers; the hint is ignored on other dialects."""
+    from orchestrator.models.orm import GcsExportEventORM
+    return (session.query(GcsExportEventORM)
+            .with_hint(GcsExportEventORM, "WITH (NOLOCK)", "mssql"))
+
+
 def baseline_exported(session, run_id: int) -> bool:
     """True once the run has a successful real (non-dry) export recorded."""
     from orchestrator.models.orm import GcsExportEventORM
-    return (session.query(GcsExportEventORM)
+    # `== False`, not `.is_(False)`: IS 0 is a T-SQL syntax error on SQL Server.
+    return (_read_events(session)
             .filter(GcsExportEventORM.baseline_test_run_id == run_id,
                     GcsExportEventORM.status == "success",
-                    GcsExportEventORM.dry_run.is_(False))
+                    GcsExportEventORM.dry_run == False)             # noqa: E712
             .first()) is not None
+
+
+def is_stalled(ev) -> bool:
+    """A running export whose last progress write is older than STALL_AFTER_SEC."""
+    if ev.status != RUNNING:
+        return False
+    last = ev.heartbeat_at or ev.started_at or ev.completed_at
+    return last is not None and datetime.utcnow() - last > timedelta(seconds=STALL_AFTER_SEC)
+
+
+def active_export(session, *, run_id: Optional[int] = None,
+                  batch_id: Optional[int] = None):
+    """The live (running, not stalled) export of this run or batch, or None.
+    Used to refuse a second concurrent upload of the same dataset."""
+    from orchestrator.models.orm import GcsExportEventORM
+    q = _read_events(session).filter(GcsExportEventORM.status == RUNNING)
+    if batch_id is not None:
+        q = q.filter(GcsExportEventORM.batch_id == batch_id,
+                     GcsExportEventORM.target_kind == "batch")
+    else:
+        q = q.filter(GcsExportEventORM.baseline_test_run_id == run_id,
+                     GcsExportEventORM.target_kind != "batch")
+    for ev in q.all():
+        if not is_stalled(ev):
+            return ev
+    return None
+
+
+def mark_interrupted(session, reason: str) -> int:
+    """Startup: no export thread survives a restart, so flip leftover
+    'running' rows to 'interrupted'. Returns how many were flipped."""
+    from orchestrator.models.orm import GcsExportEventORM
+    rows = (session.query(GcsExportEventORM)
+            .filter(GcsExportEventORM.status == RUNNING).all())
+    for ev in rows:
+        ev.status = INTERRUPTED
+        ev.error_message = reason
+        ev.completed_at = datetime.utcnow()
+    return len(rows)
+
+
+def progress_fields(ev) -> Dict[str, Any]:
+    return {"progress_done": ev.progress_done, "progress_total": ev.progress_total,
+            "progress_detail": ev.progress_detail,
+            "heartbeat_at": iso(ev.heartbeat_at), "started_at": iso(ev.started_at),
+            "stalled": is_stalled(ev)}
 
 
 def validate_run(session, client, run_id: int, bucket_name: str,
@@ -498,13 +786,18 @@ def event_rows(session, run_id: Optional[int] = None,
                batch_id: Optional[int] = None, limit: int = 15) -> List[Dict[str, Any]]:
     """Recent export events, serialized for the UI history modal."""
     from orchestrator.models.orm import GcsExportEventORM
-    q = session.query(GcsExportEventORM)
+    q = _read_events(session)
     if run_id is not None:
         q = q.filter(GcsExportEventORM.baseline_test_run_id == run_id)
     if batch_id is not None:
         q = q.filter(GcsExportEventORM.batch_id == batch_id)
     rows = q.order_by(GcsExportEventORM.completed_at.desc()).limit(limit).all()
-    return [{
+    return [event_row(ev) for ev in rows]
+
+
+def event_row(ev) -> Dict[str, Any]:
+    """One event serialized for the UI (history modal + progress polling)."""
+    return {
         "id": ev.id, "target_kind": ev.target_kind, "status": ev.status,
         "run_id": ev.baseline_test_run_id, "batch_id": ev.batch_id,
         "files_uploaded": ev.files_uploaded, "bytes": ev.bytes,
@@ -513,7 +806,8 @@ def event_rows(session, run_id: Optional[int] = None,
         "object_roots": ev.object_roots or [],
         "covered_run_ids": ev.covered_run_ids or [],
         "triggered_by": ev.triggered_by, "completed_at": iso(ev.completed_at),
-    } for ev in rows]
+        **progress_fields(ev),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +816,8 @@ def event_rows(session, run_id: Optional[int] = None,
 def _event_summary(ev) -> Dict[str, Any]:
     return {"status": ev.status, "exported_at": iso(ev.completed_at),
             "files": ev.files_uploaded, "bytes": ev.bytes,
-            "dry_run": ev.dry_run, "error_message": ev.error_message}
+            "dry_run": ev.dry_run, "error_message": ev.error_message,
+            "event_id": ev.id, **progress_fields(ev)}
 
 
 def latest_events(session) -> Tuple[Dict[int, Any], Dict[int, Any]]:
@@ -530,7 +825,7 @@ def latest_events(session) -> Tuple[Dict[int, Any], Dict[int, Any]]:
     from orchestrator.models.orm import GcsExportEventORM
     run_latest: Dict[int, Any] = {}
     batch_latest: Dict[int, Any] = {}
-    events = (session.query(GcsExportEventORM)
+    events = (_read_events(session)
               .order_by(GcsExportEventORM.completed_at.desc()).all())
     for ev in events:
         if ev.target_kind == "batch":
@@ -589,3 +884,69 @@ def build_overview_tree(session) -> List[Dict[str, Any]]:
             "export": run_latest.get(b.id),
         })
     return tree
+
+
+# ---------------------------------------------------------------------------
+# coverage: which completed runs are (not) in the bucket (GCP Data page)
+# ---------------------------------------------------------------------------
+def coverage_rows(session) -> List[Dict[str, Any]]:
+    """Every completed baseline-compare run with its latest export status and
+    whether it has EVER been exported successfully (`in_gcp`). Agent/version
+    come from the same sources the exporter uses for the bucket path, so a
+    row here and a dataset in the bucket carry the same identity.
+    Agent / set / version labels come from services/run_identity (shared with
+    the Tests page filters).
+    """
+    from orchestrator.models.orm import BaselineTestRunORM, GcsExportEventORM
+    from orchestrator.models.enums import BaselineTestState, BaselineTestType
+    from orchestrator.services.run_identity import agent_identity_map
+
+    runs = (session.query(BaselineTestRunORM)
+            .filter(BaselineTestRunORM.state == BaselineTestState.completed)
+            .order_by(BaselineTestRunORM.id.desc()).all())
+    run_latest, _ = latest_events(session)
+    last_success: Dict[int, Any] = {}
+    for ev in (_read_events(session)
+               .filter(GcsExportEventORM.status == "success",
+                       GcsExportEventORM.target_kind != "batch",
+                       GcsExportEventORM.dry_run == False)          # noqa: E712
+               .order_by(GcsExportEventORM.completed_at.desc()).all()):
+        rid = ev.baseline_test_run_id
+        if rid is not None and rid not in last_success:
+            last_success[rid] = ev.completed_at
+
+    ident = agent_identity_map(session, runs)
+    names = {r.id: r.name for r in runs}
+
+    rows: List[Dict[str, Any]] = []
+    for run in runs:
+        is_baseline = run.test_type == BaselineTestType.new_baseline
+        who = ident[run.id]
+        hosts = [t.target.hostname if t.target else f"#{t.target_id}"
+                 for t in sorted(run.targets, key=lambda t: t.target_id)]
+        base_id = run.id if is_baseline else run.parent_run_id
+        rows.append({
+            "run_id": run.id, "name": run.name,
+            "kind": "baseline" if is_baseline else "agent",
+            "test_type": run.test_type.value,
+            "baseline_run_id": base_id,
+            "baseline_name": names.get(base_id) if base_id else None,
+            "template": run.scenario.template_type.value if run.scenario else None,
+            "agent": who["agent"], "agent_set": who["agent_set"],
+            "batch_id": who["batch_id"], "versions": who["versions"],
+            "verdict": run.verdict.value if run.verdict else None,
+            "hosts": hosts,
+            "completed_at": iso(run.completed_at),
+            "export": run_latest.get(run.id),
+            "in_gcp": run.id in last_success,
+            "last_exported_at": iso(last_success.get(run.id)),
+        })
+    if any(r["baseline_name"] is None and r["baseline_run_id"] for r in rows):
+        missing = {r["baseline_run_id"] for r in rows
+                   if r["baseline_name"] is None and r["baseline_run_id"]}
+        for b in (session.query(BaselineTestRunORM)
+                  .filter(BaselineTestRunORM.id.in_(missing)).all()):
+            for r in rows:
+                if r["baseline_run_id"] == b.id:
+                    r["baseline_name"] = b.name
+    return rows
