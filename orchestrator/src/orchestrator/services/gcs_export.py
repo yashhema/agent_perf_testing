@@ -579,16 +579,44 @@ def export_run(session, run_id: int, *, kind: str, gcp: Dict[str, Any],
     return result
 
 
-def batch_run_ids(session, batch_id: int) -> List[int]:
-    """[parent baseline, child runs in execution order] of a grouped test."""
-    from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
-    batch = session.get(TestBatchORM, batch_id)
-    if batch is None:
-        return []
+def not_exportable_reason(run) -> Optional[str]:
+    """Why a run must not go to GCP, or None when it may: only COMPLETED runs
+    whose verdict is not 'failed' are exported (failed tests stay out)."""
+    from orchestrator.models.enums import BaselineTestState
+    if run is None:
+        return "run not found"
+    if run.state != BaselineTestState.completed:
+        return f"state is {run.state.value}, not completed"
+    if run.verdict is not None and run.verdict.value == "failed":
+        return "verdict is failed"
+    return None
+
+
+def _batch_children(session, batch_id: int):
+    from orchestrator.models.orm import BaselineTestRunORM, TestBatchChildRunORM
     children = (session.query(TestBatchChildRunORM)
                 .filter(TestBatchChildRunORM.batch_id == batch_id)
                 .order_by(TestBatchChildRunORM.execution_order).all())
-    return [batch.os_parent_test_id] + [c.baseline_test_run_id for c in children]
+    return [(c.baseline_test_run_id,
+             not_exportable_reason(session.get(BaselineTestRunORM, c.baseline_test_run_id)))
+            for c in children]
+
+
+def batch_run_ids(session, batch_id: int) -> List[int]:
+    """[parent baseline, exportable child runs in execution order] of a grouped
+    test. Failed / not-completed children are left out (batch_skipped_runs)."""
+    from orchestrator.models.orm import TestBatchORM
+    batch = session.get(TestBatchORM, batch_id)
+    if batch is None:
+        return []
+    return [batch.os_parent_test_id] + [rid for rid, why in _batch_children(session, batch_id)
+                                        if why is None]
+
+
+def batch_skipped_runs(session, batch_id: int) -> List[Dict[str, Any]]:
+    """Children of a grouped test that are NOT exported, with the reason."""
+    return [{"run_id": rid, "reason": why}
+            for rid, why in _batch_children(session, batch_id) if why is not None]
 
 
 def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
@@ -615,6 +643,7 @@ def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
 
     sub: List[Dict[str, Any]] = []
     run_ids = batch_run_ids(session, batch_id)
+    skipped = batch_skipped_runs(session, batch_id)
     for i, rid in enumerate(run_ids):
         kind = "baseline" if i == 0 else "individual"   # shared parent baseline first
         run_event = None
@@ -648,6 +677,8 @@ def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
 
     error_detail = [e for s in sub for e in s.get("host_errors", [])]
     error_detail += [e for s in sub for e in s.get("skips", [])]
+    error_detail += [{"run_id": s["run_id"], "host": None, "stage": "skip",
+                      "message": f"not exported: {s['reason']}"} for s in skipped]
     error_detail += [{"run_id": s["run_id"], "host": None, "stage": "plan", "message": m}
                      for s in sub for m in s.get("errors", [])]
     covered = [s["run_id"] for s in sub]
@@ -665,7 +696,7 @@ def export_batch(session, batch_id: int, *, gcp: Dict[str, Any], bucket: str,
                                            if n_fail else None),
                             error_detail=error_detail, covered_run_ids=covered,
                             triggered_by=triggered_by, started_at=started)
-    return {"batch_id": batch_id, "status": status, "sub": sub,
+    return {"batch_id": batch_id, "status": status, "sub": sub, "skipped": skipped,
             "files_uploaded": files, "bytes": byte_count, "covered_run_ids": covered}
 
 

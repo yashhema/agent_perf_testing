@@ -3419,3 +3419,35 @@ zero JS errors. pyflakes clean.
   test keep their own buttons; Test #N stays a link to its Results page.
   Verified in the real app as appuser: 0 buttons on grouped child rows,
   1 Export on the grouped-test line, 1 on the baseline; no JS errors.
+
+2026-10-25 (f) — Failed tests are never exported; GCP page sees new exports
+  at once (user-reported)
+  Bug 1: a grouped-test export uploaded EVERY child run, failed ones too
+    (batch_run_ids had no state/verdict check), and the UI offered Export on
+    failed tests.
+  services/gcs_export.py: not_exportable_reason(run) -> only state
+    completed AND verdict != failed may go to GCP. batch_run_ids() now
+    returns [baseline] + exportable children only; batch_skipped_runs()
+    lists the rest; export_batch() records them as 'skip' detail
+    ("not exported: verdict is failed") and returns "skipped".
+  api/export.py: individual/baseline export (dry-run and execute) -> 400
+    "run N is not exported to GCP: <reason>"; batch export -> 400 when it
+    has no exportable test; validate(batch) uses batch_run_ids (failed
+    children are not expected in the bucket).
+  static/js/gcs_export.js: export preview lists "Not exported: run N
+    (reason)".
+  os_level_tests.html: Export only on completed, non-failed tests; grouped
+    test Export (and its Not-in-GCP chip) only when it has such a test.
+  gcp_data.html: no Export on failed tests; grouped-test line shows
+    "nothing to export: its tests failed" instead of the buttons.
+  Bug 2: "Server data in GCP" showed only the baseline after a grouped test
+    was exported: the bucket listing is cached server-side for
+    CATALOG_TTL_SEC (300 s) and an export did not clear it.
+  services/gcs_catalog.py: invalidate(); services/gcs_export_jobs.py calls
+    it when an export finishes (success or failure).
+  Verified (local DB, run 22 temporarily set to verdict=failed, restored):
+  API 400 for #22, batch dry-run sub [17,20,21] skipped [22], validate
+  [17,20,21]; Tests page/GCP page hide #22 Export, keep grouped Export; all
+  three failed -> no grouped Export + API 400; preview shows "Not exported:
+  run 22". Cache: listing cached without #20, re-export #20, next load
+  without refresh shows its 3 hosts. pyflakes + node --check clean.

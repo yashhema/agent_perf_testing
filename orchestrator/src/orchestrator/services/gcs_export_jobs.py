@@ -103,3 +103,5 @@ def _worker(event_id: int, kind: str, target_id: int, force: bool,
             session.rollback()
     finally:
         session.close()
+        from orchestrator.services import gcs_catalog
+        gcs_catalog.invalidate()            # GCP Data page shows the new data at once

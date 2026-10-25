@@ -587,6 +587,8 @@ function setDataCollapsed(which, on) {
 // its verdict is not failed; anything else is "not tracked" -- never counted
 // or flagged as missing (it can still be exported).
 function _expectRun(r) { return r.baseline_followed !== false && r.verdict !== 'failed'; }
+// Failed tests are never exported (the server refuses them too).
+function _exportable(r) { return r.verdict !== 'failed'; }
 function _untrackedWhy(r) { return r.verdict === 'failed' ? 'failed verdict' : 'baseline not followed'; }
 
 function covStatus(r) {
@@ -597,7 +599,7 @@ function covStatus(r) {
                       : ['missing', `<span class="badge bg-primary">Uploading${p}</span>`];
   }
   if (!_expectRun(r) && !(r.in_gcp && r.in_bucket !== false))
-    return ['skip', `<span class="badge bg-light text-dark border" title="Not expected in GCP (${_untrackedWhy(r)}) -- not counted as missing; it can still be exported">Not tracked (${_untrackedWhy(r)})</span>`];
+    return ['skip', `<span class="badge bg-light text-dark border" title="Not expected in GCP (${_untrackedWhy(r)}) -- not counted as missing${_exportable(r) ? '; it can still be exported' : '; failed tests are not exported'}">Not tracked (${_untrackedWhy(r)})</span>`];
   if (r.in_gcp && r.in_bucket === false)
     return ['missing', '<span class="badge pill-missing" title="An upload succeeded, but the bucket no longer holds this run (overwritten by another run of the same agent + version, or deleted)"><i class="bi bi-exclamation-octagon me-1"></i>Missing from bucket</span>'];
   if (r.in_gcp) return ['ok', '<span class="badge bg-success"><i class="bi bi-cloud-check me-1"></i>In GCP</span>'];
@@ -707,7 +709,7 @@ function runLine(run, idx, gated, withButtons = true) {
     ${who} ${verdictBadge(run.verdict)}
     <span class="d-inline-flex flex-wrap gap-1">${s.chips.map(c => c[1]).join('')}</span>
     <small class="text-muted">${run.completed_at ? 'completed ' + fmtDate(run.completed_at) : ''}</small>
-    ${withButtons ? expBtns('individual', run.run_id, gated) : ''}
+    ${withButtons && _exportable(run) ? expBtns('individual', run.run_id, gated) : ''}
   </div>`;
 }
 
@@ -770,7 +772,7 @@ function renderBaselines() {
       body += `<div class="bl-group d-flex flex-wrap gap-2 align-items-center">
         <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a>
         &middot; ${followed ? `${full} of ${btExp.length} tracked fully in GCP` : 'not tracked'}</span>
-        ${expBtns('batch', bt.id, !baseExported)}
+        ${g.kids.some(r => r.batch_id === bt.id && _exportable(r)) ? expBtns('batch', bt.id, !baseExported) : '<small class="text-muted ms-auto">nothing to export: its tests failed</small>'}
       </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported, false)).join('');
     });
     if (singles.length) {

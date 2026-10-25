@@ -237,6 +237,14 @@ def get_catalog(client_factory, bucket: str, prefix: str,
     return cat
 
 
+def invalidate() -> None:
+    """Drop the cached listing so the next read sees the bucket as it is now
+    (called when an export finishes -- otherwise new data stays hidden for up
+    to CATALOG_TTL_SEC)."""
+    with _lock:
+        _catalog.clear()
+
+
 def find_dataset(catalog: Dict[str, Any], root: str) -> Optional[Dict[str, Any]]:
     return next((d for d in catalog["datasets"] if d["root"] == root), None)
 

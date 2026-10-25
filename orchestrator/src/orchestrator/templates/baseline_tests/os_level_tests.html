@@ -292,6 +292,11 @@ function _baseFollowed(baselineId) {
   const b = _osTests.find(x => x.id === baselineId);
   return !b || b.gcp_followed !== false;
 }
+// Failed tests are never exported (the server refuses them too).
+function _exportableRun(run) { return run.state === 'completed' && run.verdict !== 'failed'; }
+function _batchExportable(baselineId, batchId) {
+  return (_childMap[baselineId] || []).some(c => (_labels[c.id] || {}).batch_id === batchId && _exportableRun(c));
+}
 function _expectInGcp(run) {
   if (run.state !== 'completed' || run.verdict === 'failed') return false;
   return _baseFollowed(run.parent_run_id || run.id);
@@ -635,7 +640,7 @@ function renderChildList(id) {
       <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto">
         <a href="/baseline-tests/${c.id}/dashboard" class="btn btn-sm btn-outline-primary me-1"><i class="bi bi-speedometer2"></i></a>
         ${c.state === 'completed' ? `<a href="/baseline-tests/${c.id}/results" class="btn btn-sm btn-outline-secondary me-1"><i class="bi bi-bar-chart"></i></a>` : ''}
-        ${c.state === 'completed' ? exportBtns('individual', c.id, id) : ''}
+        ${_exportableRun(c) ? exportBtns('individual', c.id, id) : ''}
       </div>
     </div>`;
   }).join('');
@@ -650,13 +655,13 @@ function renderChildList(id) {
           <i class="bi bi-collection text-dark me-1"></i>
           <strong>${escHtml(b.name || 'Grouped Test #' + b.id)}</strong>
           <span class="badge bg-${bCls} ms-1">${b.status}</span>
-          ${exportChip(_exportStatus.batches[b.id], b.status === 'completed' && _baseFollowed(id))}
+          ${exportChip(_exportStatus.batches[b.id], b.status === 'completed' && _baseFollowed(id) && _batchExportable(id, b.id))}
           <small class="text-muted ms-2">${fmtDate(b.created_at)}</small>
           <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
         </div>
         <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto">
           <a href="/admin/test-batches/${b.id}" class="btn btn-sm btn-outline-dark me-1" title="View Grouped Test"><i class="bi bi-diagram-3"></i></a>
-          ${b.status === 'completed' ? exportBtns('batch', b.id, id) : ''}
+          ${b.status === 'completed' && _batchExportable(id, b.id) ? exportBtns('batch', b.id, id) : ''}
         </div>
       </div>`;
     }).join('');

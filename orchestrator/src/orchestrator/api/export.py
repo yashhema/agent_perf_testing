@@ -96,15 +96,13 @@ def validate_transfer(body: ValidateRequest,
                             detail="No GCS bucket configured.")
     run_ids = []
     if body.batch_id is not None:
-        from orchestrator.models.orm import TestBatchORM, TestBatchChildRunORM
+        from orchestrator.models.orm import TestBatchORM
         batch = session.get(TestBatchORM, body.batch_id)
         if batch is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f"batch {body.batch_id} not found")
-        children = (session.query(TestBatchChildRunORM)
-                    .filter(TestBatchChildRunORM.batch_id == body.batch_id)
-                    .order_by(TestBatchChildRunORM.execution_order).all())
-        run_ids = [batch.os_parent_test_id] + [c.baseline_test_run_id for c in children]
+        # failed / not-completed children are never exported, so not expected
+        run_ids = gcs_export.batch_run_ids(session, body.batch_id)
     elif body.run_id is not None:
         run_ids = [body.run_id]
     else:
@@ -184,7 +182,17 @@ def _preview_client(cfg):
         return None
 
 
+def _require_exportable(session, run_id):
+    """Only completed runs whose verdict is not failed go to GCP."""
+    from orchestrator.models.orm import BaselineTestRunORM
+    why = gcs_export.not_exportable_reason(session.get(BaselineTestRunORM, run_id))
+    if why:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"run {run_id} is not exported to GCP: {why}")
+
+
 def _run_export(session, run_id, kind, body, user):
+    _require_exportable(session, run_id)
     if body.execute:
         return _start_background(session, kind, run_id, body, user)
     cfg = _gcp_and_bucket()
@@ -236,6 +244,11 @@ def export_batch(batch_id: int, body: ExportRequest = ExportRequest(),
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f"batch {batch_id} not found")
         _require_parent_exported(session, batch.os_parent_test_id)
+    if len(gcs_export.batch_run_ids(session, batch_id)) <= 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"grouped test {batch_id} has no test to export "
+                                   f"(failed or not completed tests are not exported)")
+    if body.execute:
         return _start_background(session, "batch", batch_id, body, user)
     cfg = _gcp_and_bucket()
     _require_bucket(cfg, body.execute)

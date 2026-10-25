@@ -64,7 +64,8 @@ async function openExportModal(kind, id) {
   document.getElementById('gcs-modal-body').innerHTML =
     '<div class="mb-2 text-muted small">Dry-run preview &mdash; nothing uploaded yet.</div>'
     + (replacing ? `<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle-fill me-1"></i><strong>${replacing} folder(s) already hold another run's data</strong> and will be replaced by this upload (same template, main agent, version, agent set and server). See the yellow notes below.</div>` : '')
-    + subs.map(renderRunPreview).join('<hr class="my-2">');
+    + subs.map(renderRunPreview).join('<hr class="my-2">')
+    + ((prev.skipped || []).length ? `<div class="alert alert-secondary py-2 mt-2 mb-0 small"><i class="bi bi-slash-circle me-1"></i><strong>Not exported:</strong> ${prev.skipped.map(s => `run ${s.run_id} (${escHtml(s.reason)})`).join(', ')}</div>` : '');
   document.getElementById('gcs-modal-footer').innerHTML = planned ? `
     <div class="form-check me-auto">
       <input class="form-check-input" type="checkbox" id="gcs-force">
