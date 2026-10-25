@@ -39,8 +39,12 @@ AGENT_METRICS = ("cpu_percent", "memory_percent", "disk_read_rate_mbps",
 # ---------------------------------------------------------------------------
 def enrich(session, datasets: List[Dict[str, Any]]) -> None:
     """Overlay current DB facts onto server datasets: verdict (may have been
-    recomputed since export), agent set name, batch id, in_db flag."""
-    from orchestrator.models.orm import BaselineTestRunORM, TestBatchChildRunORM
+    recomputed since export), agent set name, batch (grouped test) id + name,
+    completion time, baseline name when its baseline is not in the bucket,
+    the baseline's GCP "followed" flag, in_db flag."""
+    from orchestrator.models.orm import (
+        BaselineTestRunORM, TestBatchChildRunORM, TestBatchORM,
+    )
     ids = {d["run_id"] for d in datasets
            if d.get("source") == "server" and isinstance(d.get("run_id"), int)}
     if not ids:
@@ -49,6 +53,13 @@ def enrich(session, datasets: List[Dict[str, Any]]) -> None:
             .filter(BaselineTestRunORM.id.in_(ids)).all()}
     links = {c.baseline_test_run_id: c for c in session.query(TestBatchChildRunORM)
              .filter(TestBatchChildRunORM.baseline_test_run_id.in_(ids)).all()}
+    batch_ids = {c.batch_id for c in links.values()}
+    batches = ({b.id: b.name for b in session.query(TestBatchORM)
+                .filter(TestBatchORM.id.in_(batch_ids)).all()} if batch_ids else {})
+    parent_ids = {r.parent_run_id for r in runs.values() if r.parent_run_id} - set(runs)
+    parents = ({r.id: r for r in session.query(BaselineTestRunORM)
+                .filter(BaselineTestRunORM.id.in_(parent_ids)).all()} if parent_ids else {})
+    parents.update(runs)
     for d in datasets:
         run = runs.get(d.get("run_id")) if d.get("source") == "server" else None
         d["in_db"] = run is not None
@@ -56,10 +67,17 @@ def enrich(session, datasets: List[Dict[str, Any]]) -> None:
             continue
         d["verdict_at_export"] = d.get("verdict")
         d["verdict"] = run.verdict.value if run.verdict else d.get("verdict")
+        d["run_name"] = d.get("run_name") or run.name
+        d["completed_at"] = run.completed_at.isoformat() if run.completed_at else None
+        base = parents.get(run.parent_run_id) if run.parent_run_id else run
+        if not d.get("baseline_name") and run.parent_run_id and base is not None:
+            d["baseline_name"] = base.name
+        d["baseline_followed"] = bool(base.gcp_followed) if base is not None else None
         link = links.get(run.id)
         if link is not None:
             d["agent_set"] = link.agent_set_name
         d["batch_id"] = link.batch_id if link else None
+        d["batch_name"] = batches.get(link.batch_id) if link else None
 
 
 def agents_for(session, ds: Dict[str, Any]) -> List[Dict[str, Any]]:

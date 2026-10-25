@@ -3278,3 +3278,80 @@ unchanged; Playwright on the real page incl. illustrative in-page rows
 (failed / executing / cancelled, two Pkware versions -- not saved): every
 filter, combinations, counts, focus retention, persistence across reload,
 zero JS errors. pyflakes clean.
+
+2026-10-25 — GCP Data page: rows grouped by test (user-approved)
+  Problem: the "Data in GCP" table showed one row per HOST dataset with no
+  test column -- you could not tell which test a row belonged to (run id was
+  only in a hover tooltip on the Exported date).
+  templates/baseline_tests/gcp_data.html
+    - Table regrouped: one heading row per test (keyed source|run_id; runs
+      with no run id stand alone) followed by indented host rows.
+    - Heading: "Test #N" linked to /baseline-tests/N/results (only when the
+      run is in this DB; else "not in DB" badge; EUC -> "EUC run N"), run
+      name, kind, agent + version(s), agent set, verdict (+ "was X"), then a
+      second line: Grouped test #id name (link /admin/test-batches/id),
+      "vs baseline #id name" (+ red icon if baseline not in bucket),
+      completed time, host count.
+    - Host row columns: Host, Version, Template, LPs/cycles, Files, Size,
+      Exported (13 -> 8 columns; agent/set/verdict moved to the heading).
+    - Heading checkbox selects/deselects every host of that test;
+      indeterminate when partly selected. toggleSel now re-renders so the
+      heading box stays in sync. Tab badge = number of tests (title shows
+      host-dataset count). Search also matches "#<run id>" and the grouped
+      test name. Charts/Excel/Compare versions unchanged (still per host).
+  services/gcs_report.py enrich()
+    - Adds batch_name (TestBatchORM.name), completed_at, run_name fallback
+      from DB, baseline_name fallback from DB (parent run) when the baseline
+      is not in the bucket. One extra query each for batches/parents.
+  Verified: pyflakes clean, node --check + jinja parse clean; real app on
+  local SQL Server + fake bucket (C:\tmp\gcpb), logged in as appuser:
+  4 tests / 12 host datasets grouped correctly (runs 20/21 interleaved in
+  catalog order still group right), header tick -> 3 selected, untick a
+  host -> indeterminate, search "#21" -> 1 test, no JS errors; appuser can
+  open /admin/test-batches/1 (page + API 200).
+
+2026-10-25 (b) — GCP Data page: "By baseline" tab, shared Followed flag,
+  Kind label fix, export dialogs shared (user-approved)
+  Asks: (1) per baseline, show what of it and its tests is in GCP (DB =
+  completed runs vs bucket); (2) let the team hide old baselines they no
+  longer follow up; (3) server rows showed no lab in Kind (only EUC did).
+  DB: baseline_test_runs.gcp_followed (BOOLEAN NOT NULL DEFAULT TRUE) --
+    models/orm.py + migrations/add_gcp_followed.sql (SQL Server) and
+    migrations/add_gcp_followed_postgres.sql (PROD = PostgreSQL). Additive,
+    idempotent; every existing baseline starts followed. MUST be run on prod
+    BEFORE restarting on this code (ORM selects the column).
+  api/gcs_data.py: PUT /api/gcs-data/baselines/{id}/follow {followed} --
+    new_baseline runs only (400 otherwise); any logged-in user (same as the
+    rest of the page); shared for everyone.
+  services/gcs_export.py coverage_rows(): + batch_name, targets
+    [{server_id, host}], baseline_followed (parent's flag for agent runs).
+  services/gcs_catalog.py: dataset `layout` = "old" for server agent data
+    written without the <agent set> folder (pre schema 1.1, may have been
+    overwritten), else "current".
+  services/gcs_report.py enrich(): + baseline_followed per dataset.
+  static/js/gcs_export.js (NEW): Export (dry-run -> Upload now -> live
+    progress) / Validate / History dialogs moved verbatim from
+    os_level_tests.html; modal created on demand; page hooks
+    window.gcsExportChanged() and window.gcsExportValidated(kind,id,res).
+    os_level_tests.html now loads it and defines the two hooks (behaviour
+    unchanged).
+  templates/baseline_tests/gcp_data.html:
+    - New first tab "By baseline": baseline -> grouped test -> test, newest
+      first; each host chip matched on run_id + server_id against the
+      bucket: in GCP / old layout / incomplete / missing / uploading
+      (bucket unreadable -> "?" from upload log). Per-baseline "N of M tests
+      fully in GCP", collapse/expand (remembered per browser), Followed
+      switch, Export/Validate/History on baseline, grouped test and test
+      rows (children gated until the baseline is in GCP). While an upload
+      runs, coverage re-polls every 5 s; when it ends the bucket is re-listed.
+    - New "Baselines: Followed only / All" filter (default Followed only,
+      remembered per browser) applied on all three tabs.
+    - Kind now always shows the lab badge (server / euc).
+  Verified: pyflakes clean; node --check + jinja parse clean. PostgreSQL:
+  throwaway PG18 cluster, schema from ORM minus the column, migration run
+  twice -> boolean NOT NULL default true, ORM filter OK. SQL Server local:
+  migration applied (twice). Real app as appuser with fake bucket (one host
+  moved to old layout, one deleted): chips correct, unfollow hides baseline
+  on all tabs and persists across reload (DB), re-follow restores,
+  collapse works, Export preview opens on both GCP and Tests pages, no JS
+  errors.

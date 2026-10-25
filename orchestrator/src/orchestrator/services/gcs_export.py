@@ -897,7 +897,9 @@ def coverage_rows(session) -> List[Dict[str, Any]]:
     Agent / set / version labels come from services/run_identity (shared with
     the Tests page filters).
     """
-    from orchestrator.models.orm import BaselineTestRunORM, GcsExportEventORM
+    from orchestrator.models.orm import (
+        BaselineTestRunORM, GcsExportEventORM, TestBatchORM,
+    )
     from orchestrator.models.enums import BaselineTestState, BaselineTestType
     from orchestrator.services.run_identity import agent_identity_map
 
@@ -917,13 +919,19 @@ def coverage_rows(session) -> List[Dict[str, Any]]:
 
     ident = agent_identity_map(session, runs)
     names = {r.id: r.name for r in runs}
+    followed = {r.id: bool(r.gcp_followed) for r in runs}
+    batch_ids = {w["batch_id"] for w in ident.values() if w.get("batch_id")}
+    batch_names = ({b.id: b.name for b in session.query(TestBatchORM)
+                    .filter(TestBatchORM.id.in_(batch_ids)).all()} if batch_ids else {})
 
     rows: List[Dict[str, Any]] = []
     for run in runs:
         is_baseline = run.test_type == BaselineTestType.new_baseline
         who = ident[run.id]
-        hosts = [t.target.hostname if t.target else f"#{t.target_id}"
-                 for t in sorted(run.targets, key=lambda t: t.target_id)]
+        targets = [{"server_id": t.target_id,
+                    "host": t.target.hostname if t.target else f"#{t.target_id}"}
+                   for t in sorted(run.targets, key=lambda t: t.target_id)]
+        hosts = [t["host"] for t in targets]
         base_id = run.id if is_baseline else run.parent_run_id
         rows.append({
             "run_id": run.id, "name": run.name,
@@ -934,8 +942,10 @@ def coverage_rows(session) -> List[Dict[str, Any]]:
             "template": run.scenario.template_type.value if run.scenario else None,
             "agent": who["agent"], "agent_set": who["agent_set"],
             "batch_id": who["batch_id"], "versions": who["versions"],
+            "batch_name": batch_names.get(who["batch_id"]),
             "verdict": run.verdict.value if run.verdict else None,
-            "hosts": hosts,
+            "hosts": hosts, "targets": targets,
+            "baseline_followed": followed.get(base_id),
             "completed_at": iso(run.completed_at),
             "export": run_latest.get(run.id),
             "in_gcp": run.id in last_success,
@@ -949,4 +959,5 @@ def coverage_rows(session) -> List[Dict[str, Any]]:
             for r in rows:
                 if r["baseline_run_id"] == b.id:
                     r["baseline_name"] = b.name
+                    r["baseline_followed"] = bool(b.gcp_followed)
     return rows

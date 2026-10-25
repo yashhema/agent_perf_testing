@@ -11,6 +11,19 @@
   tr.cov-ok td:first-child { border-left: 4px solid #198754; }
   .pill-missing { background: #dc3545; color: #fff; }
   .gcp-scroll { max-height: 520px; overflow: auto; }
+  #bl-tree .bl-base { border: 1px solid #dee2e6; border-radius: .375rem; margin-bottom: .5rem; background: #fff; }
+  #bl-tree .bl-base.unfollowed { opacity: .6; }
+  #bl-tree .bl-head { padding: .45rem .6rem; background: #f8f9fa; border-radius: .375rem .375rem 0 0; cursor: pointer; }
+  #bl-tree .bl-body { padding: .25rem .6rem .5rem 1.6rem; }
+  #bl-tree .bl-group { font-size: .8rem; font-weight: 600; color: #555; margin: .5rem 0 .15rem; }
+  #bl-tree .bl-run { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .3rem 0; border-bottom: 1px dashed #eee; font-size: .85rem; }
+  #bl-tree .bl-run:last-child { border-bottom: 0; }
+  .hchip { font-size: .72rem; font-weight: 500; border-radius: 1rem; padding: .1rem .5rem; white-space: nowrap; }
+  .hchip-ok { background: #d1e7dd; color: #0f5132; }
+  .hchip-warn { background: #fff3cd; color: #664d03; }
+  .hchip-bad { background: #f8d7da; color: #842029; }
+  .hchip-run { background: #cfe2ff; color: #084298; }
+  .hchip-unk { background: #e9ecef; color: #495057; }
 </style>
 
 <div class="alert alert-light border mb-3" style="font-size:.9rem">
@@ -68,6 +81,12 @@
         <label class="form-label small mb-0">Host</label>
         <select class="form-select" id="f-host" onchange="applyFilters()"></select>
       </div>
+      <div class="col-lg-2 col-md-4">
+        <label class="form-label small mb-0">Baselines</label>
+        <select class="form-select" id="f-follow" onchange="onFollowFilter()" title="Old baselines can be unfollowed on the By baseline tab">
+          <option value="followed">Followed only</option><option value="all">All (incl. not followed)</option>
+        </select>
+      </div>
       <div class="col-lg-1 col-md-4">
         <button class="btn btn-sm btn-outline-secondary w-100" onclick="clearFilters()">Clear</button>
       </div>
@@ -76,12 +95,30 @@
 </div>
 
 <ul class="nav nav-tabs" role="tablist">
-  <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-data" id="tabbtn-data">Data in GCP <span class="badge bg-secondary" id="cnt-data">0</span></button></li>
+  <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-bl" id="tabbtn-bl"><i class="bi bi-diagram-3 me-1"></i>By baseline <span class="badge bg-secondary" id="cnt-bl">0</span></button></li>
+  <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-data" id="tabbtn-data">Data in GCP <span class="badge bg-secondary" id="cnt-data">0</span></button></li>
   <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-cov" id="tabbtn-cov"><i class="bi bi-cloud-slash me-1 text-danger"></i>Not in GCP <span class="badge bg-danger" id="cnt-missing">0</span></button></li>
 </ul>
 <div class="tab-content border border-top-0 bg-white mb-3">
+  <!-- By baseline: what of each baseline (and its tests) is in GCP -->
+  <div class="tab-pane fade show active p-2" id="tab-bl">
+    <div class="d-flex flex-wrap gap-3 align-items-center mb-2 small">
+      <span class="text-muted">Completed runs from the database, checked host by host against the bucket:</span>
+      <span class="hchip hchip-ok">&#10004; in GCP</span>
+      <span class="hchip hchip-warn" title="Uploaded before agent sets were part of the bucket path -- another set with the same agent + version may have overwritten it. Re-export to move it to the current layout.">&#9888; old layout</span>
+      <span class="hchip hchip-warn">&#9888; incomplete</span>
+      <span class="hchip hchip-bad">&#10006; missing</span>
+      <span class="hchip hchip-run">&#8987; uploading</span>
+      <span class="ms-auto">
+        <button class="btn btn-sm btn-outline-secondary" onclick="setAllCollapsed(false)">Expand all</button>
+        <button class="btn btn-sm btn-outline-secondary" onclick="setAllCollapsed(true)">Collapse all</button>
+      </span>
+    </div>
+    <div id="bl-tree"><div class="text-muted text-center py-4">Loading&hellip;</div></div>
+  </div>
+
   <!-- Data in GCP -->
-  <div class="tab-pane fade show active p-2" id="tab-data">
+  <div class="tab-pane fade p-2" id="tab-data">
     <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
       <button class="btn btn-sm btn-primary" id="btn-chart" onclick="openReport()" disabled><i class="bi bi-graph-up me-1"></i>Chart selected</button>
       <button class="btn btn-sm btn-outline-primary" onclick="compareVersions()" title="Select every version of the chosen agent (narrow with Agent set / Host) and chart them together"><i class="bi bi-layers me-1"></i>Compare versions</button>
@@ -94,10 +131,9 @@
       <table class="table table-sm table-hover mb-0" id="gcp-table">
         <thead class="table-light sticky-top"><tr>
           <th><input type="checkbox" class="form-check-input" id="sel-all" onchange="selectAllVisible(this.checked)"></th>
-          <th>Baseline</th><th>Kind</th><th>Agent</th><th>Version</th><th>Agent set</th>
-          <th>Verdict</th><th>Host</th><th>Template</th><th>LPs / cycles</th><th>Files</th><th>Size</th><th>Exported</th>
+          <th>Test &rarr; host</th><th>Version</th><th>Template</th><th>LPs / cycles</th><th>Files</th><th>Size</th><th>Exported</th>
         </tr></thead>
-        <tbody id="gcp-body"><tr><td colspan="13" class="text-muted text-center py-4">Loading&hellip;</td></tr></tbody>
+        <tbody id="gcp-body"><tr><td colspan="8" class="text-muted text-center py-4">Loading&hellip;</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -167,6 +203,7 @@
 
 {% block scripts %}
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+<script src="/static/js/gcs_export.js?v=20261025a"></script>
 <script>
 const METRICS = [
   ['cpu_percent', 'CPU %', ['system', 'agent', 'process']],
@@ -178,6 +215,12 @@ const METRICS = [
   ['network_recv_rate_mbps', 'Network recv (MB/s)', ['system']],
 ];
 let _datasets = [], _visible = [], _coverage = [], _selected = new Set();
+let _bucketOk = false;     // catalog listed fine -> per-host bucket checks are real
+let _collapsed = new Set(); // baseline ids collapsed on the By baseline tab
+let _exportPoll = null;    // coverage refresh while an upload runs
+try {
+  _collapsed = new Set(JSON.parse(localStorage.getItem('gcpCollapsed') || '[]'));
+} catch (e) {}
 let _detail = {};          // root -> /dataset response (lazy)
 
 function fmtBytes(n) {
@@ -202,9 +245,11 @@ function uniq(arr) { return [...new Set(arr.filter(x => x !== null && x !== unde
 // ---------------------------------------------------------------- loading
 async function loadAll(refresh) {
   document.getElementById('gcp-error').textContent = '';
+  _bucketOk = false;
   try {
     const cat = await API.get('/api/gcs-data/catalog' + (refresh ? '?refresh=true' : ''));
     _datasets = cat.datasets;
+    _bucketOk = true;
     document.getElementById('gcp-bucket').textContent = `gs://${cat.bucket}/${cat.prefix}`;
     document.getElementById('gcp-built').textContent =
       `${cat.datasets.length} datasets, ${cat.object_count} objects · listed ${new Date(cat.built_at * 1000).toLocaleTimeString()}`;
@@ -213,8 +258,14 @@ async function loadAll(refresh) {
   } catch (e) {
     _datasets = [];
     document.getElementById('gcp-body').innerHTML =
-      `<tr><td colspan="13" class="text-danger py-3">Cannot read the bucket: ${escHtml(e.message)}</td></tr>`;
+      `<tr><td colspan="8" class="text-danger py-3">Cannot read the bucket: ${escHtml(e.message)}</td></tr>`;
   }
+  await loadCoverage();
+  buildFacets();
+  applyFilters();
+}
+
+async function loadCoverage() {
   try {
     const cov = await API.get('/api/gcs-data/coverage');
     _coverage = cov.runs;
@@ -225,8 +276,24 @@ async function loadAll(refresh) {
     document.getElementById('cov-body').innerHTML =
       `<tr><td colspan="11" class="text-danger py-3">${escHtml(e.message)}</td></tr>`;
   }
-  buildFacets();
-  applyFilters();
+  _scheduleExportPoll();
+}
+
+// Called by the shared export dialogs (static/js/gcs_export.js) after an
+// upload starts / ends. While anything uploads, re-read coverage every 5 s;
+// when the last upload finishes, re-list the bucket so the host chips update.
+window.gcsExportChanged = async function () { await loadCoverage(); applyFilters(); };
+function _anyRunning() { return _coverage.some(r => r.export && r.export.status === 'running'); }
+function _scheduleExportPoll() {
+  if (_anyRunning() && !_exportPoll) {
+    _exportPoll = setInterval(async () => {
+      await loadCoverage();
+      if (!_anyRunning()) { await loadAll(true); return; }
+      applyFilters();
+    }, 5000);
+  } else if (!_anyRunning() && _exportPoll) {
+    clearInterval(_exportPoll); _exportPoll = null;
+  }
 }
 
 function buildFacets() {
@@ -272,53 +339,109 @@ function matches(row) {
   if (v === '__none' ? !!row.verdict : (v && row.verdict !== v)) return false;
   if (f('f-template') && row.template !== f('f-template')) return false;
   if (f('f-lab') && row.lab !== f('f-lab')) return false;
+  if (f('f-follow') === 'followed' && row.followed === false) return false;
   return true;
+}
+
+function onFollowFilter() {
+  try { localStorage.setItem('gcpFollow', document.getElementById('f-follow').value); } catch (e) {}
+  applyFilters();
 }
 
 function applyFilters() {
   _visible = _datasets.filter(d => matches({
-    hay: [d.run_name, d.host, d.agent_set, d.run_id, d.agent, d.version, d.baseline_name, d.root].join(' '),
+    hay: [d.run_name, d.host, d.agent_set, d.run_id, '#' + d.run_id, d.agent, d.version, d.baseline_name, d.batch_name, d.root].join(' '),
     baseKey: d.baseline_id ? `${d.lab}|${d.template}|${d.baseline_id}` : '',
     agent: d.agent, versions: [d.version], verdict: d.verdict, template: d.template, lab: d.lab,
-    agent_set: d.agent_set, hosts: [d.host],
+    agent_set: d.agent_set, hosts: [d.host], followed: d.baseline_followed,
   }));
   renderData();
   renderCoverage();
+  renderBaselines();
 }
 
 // ---------------------------------------------------------------- data tab
+// The bucket holds one dataset per host; group them back into the test (run)
+// they came from. Datasets without a run id stand alone.
+function testKey(d) { return d.run_id !== null && d.run_id !== undefined ? `${d.source}|${d.run_id}` : `root|${d.root}`; }
+function groupVisible() {
+  const groups = new Map();
+  _visible.forEach(d => {
+    const k = testKey(d);
+    if (!groups.has(k)) groups.set(k, {key: k, first: d, rows: []});
+    groups.get(k).rows.push(d);
+  });
+  return [...groups.values()];
+}
+
+function testHeader(g) {
+  const d = g.first, n = g.rows.length;
+  const roots = g.rows.map(x => x.root);
+  const nSel = roots.filter(r => _selected.has(r)).length;
+  const kind = d.kind === 'baseline' ? '<span class="badge bg-dark">baseline</span>' : '<span class="badge bg-info text-dark">agent</span>';
+  const lab = d.lab ? ` <span class="badge bg-light text-dark border">${escHtml(d.lab)}</span>` : '';
+  const rid = d.run_id !== null && d.run_id !== undefined ? '#' + d.run_id : '';
+  let title;
+  if (d.source === 'server' && d.in_db)
+    title = `<a href="/baseline-tests/${d.run_id}/results" target="_blank" title="Open this test's Results page"><strong>Test ${escHtml(rid)}</strong></a>`;
+  else if (d.source === 'euc')
+    title = `<strong>EUC run ${escHtml(rid || '?')}</strong>`;
+  else
+    title = `<strong>Test ${escHtml(rid || '?')}</strong>${rid ? ' <span class="badge bg-warning text-dark" title="This run is not in this orchestrator\'s database (deleted, or exported from another orchestrator)">not in DB</span>' : ''}`;
+  const versions = uniq(g.rows.map(x => x.version));
+  const who = d.kind === 'agent'
+    ? ` &middot; ${escHtml(d.agent || '?')} ${versions.map(v => `<code>${escHtml(v)}</code>`).join(' ')}${d.agent_set ? ` &middot; set <em>${escHtml(d.agent_set)}</em>` : ''}`
+    : '';
+  const vNote = d.verdict_at_export && d.verdict_at_export !== d.verdict ? ` <small class="text-muted" title="verdict when exported">(was ${escHtml(d.verdict_at_export)})</small>` : '';
+  const ctx = [];
+  if (d.batch_id) ctx.push(`Grouped test <a href="/admin/test-batches/${d.batch_id}" target="_blank">#${d.batch_id}${d.batch_name ? ' ' + escHtml(d.batch_name) : ''}</a>`);
+  if (d.kind === 'agent') {
+    const base = d.baseline_name || (d.baseline_id ? 'Baseline ' + d.baseline_id : null);
+    ctx.push(base ? `vs baseline #${escHtml(d.baseline_id || '?')} ${escHtml(base)}` + (d.baseline_available ? '' : ' <i class="bi bi-exclamation-circle text-danger" title="Its baseline is not in the bucket -- no deltas"></i>') : 'baseline unknown');
+  }
+  if (d.completed_at) ctx.push(`completed ${fmtDate(d.completed_at)}`);
+  ctx.push(`${n} host${n === 1 ? '' : 's'}`);
+  return `<tr class="table-light gcp-test">
+    <td><input type="checkbox" class="form-check-input" ${nSel === n ? 'checked' : ''} data-indet="${nSel > 0 && nSel < n ? 1 : 0}" onchange="toggleGroup('${escHtml(g.key)}', this.checked)" title="Select every host of this test"></td>
+    <td colspan="7">${title} ${escHtml(d.run_name || '')} &nbsp;${kind}${lab}${who} &nbsp;${verdictBadge(d.verdict)}${vNote}
+      <div class="small text-muted">${ctx.join(' &middot; ')}</div></td>
+  </tr>`;
+}
+
+function hostRow(d) {
+  const lps = (d.load_profiles || []).length ? d.load_profiles.length + ' LP' : '-';
+  const warn = d.complete ? '' : ' <i class="bi bi-exclamation-triangle-fill text-warning" title="Incomplete upload: no completion marker or manifest"></i>';
+  return `<tr>
+    <td class="ps-4"><input type="checkbox" class="form-check-input" ${_selected.has(d.root) ? 'checked' : ''} onchange="toggleSel('${escHtml(d.root)}', this.checked)"></td>
+    <td class="ps-4"><i class="bi bi-hdd me-1 text-muted"></i>${escHtml(d.host || '-')}</td>
+    <td><code>${escHtml(d.version || '-')}</code></td>
+    <td><small>${escHtml(d.template || '-')}</small></td>
+    <td><small>${lps} &times; ${d.cycle_count || '?'}</small></td>
+    <td><small>${d.stats_count} stats / ${d.jtl_count} txn</small>${warn}</td>
+    <td><small>${fmtBytes(d.bytes)}</small></td>
+    <td><small title="${escHtml(d.root)}">${d.exported_at ? fmtDate(d.exported_at) : '-'}</small></td>
+  </tr>`;
+}
+
 function renderData() {
-  document.getElementById('cnt-data').textContent = _visible.length;
+  const groups = groupVisible();
+  document.getElementById('cnt-data').textContent = groups.length;
+  document.getElementById('cnt-data').title = `${groups.length} tests, ${_visible.length} host datasets`;
   const body = document.getElementById('gcp-body');
   if (!_visible.length) {
-    body.innerHTML = `<tr><td colspan="13" class="text-muted text-center py-4">${_datasets.length ? 'No dataset matches the search.' : 'Nothing in the bucket yet.'}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="8" class="text-muted text-center py-4">${_datasets.length ? 'No dataset matches the search.' : 'Nothing in the bucket yet.'}</td></tr>`;
     updateSel(); return;
   }
-  body.innerHTML = _visible.map(d => {
-    const kind = d.kind === 'baseline' ? '<span class="badge bg-dark">baseline</span>' : '<span class="badge bg-info text-dark">agent</span>';
-    const lps = (d.load_profiles || []).length ? d.load_profiles.length + ' LP' : '-';
-    const warn = d.complete ? '' : ' <i class="bi bi-exclamation-triangle-fill text-warning" title="Incomplete upload: no completion marker or manifest"></i>';
-    const vNote = d.verdict_at_export && d.verdict_at_export !== d.verdict ? ` <small class="text-muted" title="verdict when exported">(was ${escHtml(d.verdict_at_export)})</small>` : '';
-    return `<tr>
-      <td><input type="checkbox" class="form-check-input" ${_selected.has(d.root) ? 'checked' : ''} onchange="toggleSel('${escHtml(d.root)}', this.checked)"></td>
-      <td>${escHtml(d.baseline_name || (d.baseline_id ? 'Baseline ' + d.baseline_id : '-'))}${d.kind === 'agent' && !d.baseline_available ? ' <i class="bi bi-exclamation-circle text-danger" title="Its baseline is not in the bucket -- no deltas"></i>' : ''}</td>
-      <td>${kind}${d.lab !== 'server' ? ` <span class="badge bg-light text-dark border">${escHtml(d.lab)}</span>` : ''}</td>
-      <td>${escHtml(d.agent || '-')}</td>
-      <td><code>${escHtml(d.version || '-')}</code></td>
-      <td>${escHtml(d.agent_set || '-')}</td>
-      <td>${verdictBadge(d.verdict)}${vNote}</td>
-      <td>${escHtml(d.host || '-')}</td>
-      <td><small>${escHtml(d.template || '-')}</small></td>
-      <td><small>${lps} &times; ${d.cycle_count || '?'}</small></td>
-      <td><small>${d.stats_count} stats / ${d.jtl_count} txn</small>${warn}</td>
-      <td><small>${fmtBytes(d.bytes)}</small></td>
-      <td><small title="run ${escHtml(String(d.run_id || ''))} · ${escHtml(d.root)}">${d.exported_at ? fmtDate(d.exported_at) : '-'}</small></td>
-    </tr>`;
-  }).join('');
+  body.innerHTML = groups.map(g => testHeader(g) + g.rows.map(hostRow).join('')).join('');
+  body.querySelectorAll('input[data-indet="1"]').forEach(el => { el.indeterminate = true; });
   updateSel();
 }
 
-function toggleSel(root, on) { on ? _selected.add(root) : _selected.delete(root); updateSel(); }
+function toggleGroup(key, on) {
+  _visible.filter(d => testKey(d) === key).forEach(d => on ? _selected.add(d.root) : _selected.delete(d.root));
+  renderData();
+}
+function toggleSel(root, on) { on ? _selected.add(root) : _selected.delete(root); renderData(); }
 function selectAllVisible(on) { _visible.forEach(d => on ? _selected.add(d.root) : _selected.delete(d.root)); renderData(); }
 function selectNone() { _selected.clear(); renderData(); }
 function updateSel() {
@@ -346,12 +469,7 @@ function covStatus(r) {
 
 function renderCoverage() {
   const mode = document.getElementById('f-cov').value;
-  const rows = _coverage.filter(r => matches({
-    hay: [r.name, r.run_id, (r.hosts || []).join(' '), r.agent_set, r.agent, (r.versions || []).join(' '), r.baseline_name].join(' '),
-    baseKey: r.baseline_run_id ? `server|${r.template}|${r.baseline_run_id}` : '',
-    agent: r.agent, versions: r.versions, verdict: r.verdict, template: r.template, lab: 'server',
-    agent_set: r.agent_set, hosts: r.hosts,
-  })).map(r => ({r, st: covStatus(r)}));
+  const rows = _coverage.filter(r => matches(covNorm(r))).map(r => ({r, st: covStatus(r)}));
   const missing = rows.filter(x => x.st[0] === 'missing');
   document.getElementById('cnt-missing').textContent = missing.length;
   const shown = mode === 'all' ? rows : rows.filter(x => x.st[0] === mode);
@@ -373,6 +491,180 @@ function renderCoverage() {
     <td><small>${r.completed_at ? fmtDate(r.completed_at) : '-'}</small></td>
     <td><small>${r.last_exported_at ? fmtDate(r.last_exported_at) : '<span class="text-danger">never</span>'}</small></td>
   </tr>`).join('');
+}
+
+// ---------------------------------------------------------------- by-baseline tab
+// Completed runs (DB) grouped baseline -> grouped test -> test, each host
+// checked against the bucket listing (matched on run id + server id).
+function covNorm(r) {
+  return {
+    hay: [r.name, r.run_id, '#' + r.run_id, (r.hosts || []).join(' '), r.agent_set, r.agent, (r.versions || []).join(' '), r.baseline_name, r.batch_name].join(' '),
+    baseKey: r.baseline_run_id ? `server|${r.template}|${r.baseline_run_id}` : '',
+    agent: r.agent, versions: r.versions, verdict: r.verdict, template: r.template, lab: 'server',
+    agent_set: r.agent_set, hosts: r.hosts, followed: r.baseline_followed,
+  };
+}
+
+function _dsIndex() {
+  const m = new Map();
+  _datasets.forEach(d => {
+    if (d.source === 'server' && d.run_id !== null && d.run_id !== undefined && d.server_id !== null && d.server_id !== undefined)
+      m.set(`${d.run_id}|${d.server_id}`, d);
+  });
+  return m;
+}
+
+function hostChip(run, tg, idx) {
+  const d = idx.get(`${run.run_id}|${tg.server_id}`);
+  const ev = run.export;
+  const name = escHtml(tg.host);
+  if (ev && ev.status === 'running')
+    return ['run', `<span class="hchip hchip-run" title="${escHtml(ev.progress_detail || 'uploading')}">&#8987; ${name}</span>`];
+  if (d) {
+    if (!d.complete)
+      return ['warn', `<span class="hchip hchip-warn" title="Incomplete upload: no completion marker or manifest -- re-export">&#9888; ${name} (incomplete)</span>`];
+    if (d.layout === 'old')
+      return ['warn', `<span class="hchip hchip-warn" title="Old layout (no agent-set folder): another set with the same agent + version may have overwritten it -- re-export. ${escHtml(d.root)}">&#9888; ${name} (old layout)</span>`];
+    return ['ok', `<span class="hchip hchip-ok" title="In the bucket${d.exported_at ? ', exported ' + escHtml(fmtDate(d.exported_at)) : ''}: ${escHtml(d.root)}">&#10004; ${name}</span>`];
+  }
+  if (!_bucketOk)
+    return run.in_gcp
+      ? ['unk', `<span class="hchip hchip-unk" title="Bucket could not be read; the upload log says this run was uploaded">? ${name}</span>`]
+      : ['bad', `<span class="hchip hchip-bad" title="Never uploaded">&#10006; ${name}</span>`];
+  if (run.in_gcp)
+    return ['bad', `<span class="hchip hchip-bad" title="Not in the bucket although an upload succeeded (host skipped, deleted or overwritten) -- re-export">&#10006; ${name} (missing)</span>`];
+  const why = ev && !['dry_run', 'success'].includes(ev.status)
+    ? `Last attempt: ${ev.status}${ev.error_message ? ' -- ' + ev.error_message : ''}` : 'Never uploaded';
+  return ['bad', `<span class="hchip hchip-bad" title="${escHtml(why)}">&#10006; ${name}</span>`];
+}
+
+function expBtns(kind, id, gated) {
+  const stop = 'event.stopPropagation();';
+  const exp = gated
+    ? `<button class="btn btn-sm btn-outline-success py-0" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`
+    : `<button class="btn btn-sm btn-success py-0" onclick="${stop}openExportModal('${kind}', ${id})" title="Upload to GCS (shows a dry-run preview first)"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
+  return `<span class="btn-group ms-auto">${exp}`
+    + `<button class="btn btn-sm btn-outline-info py-0" onclick="${stop}openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
+    + `<button class="btn btn-sm btn-outline-secondary py-0" onclick="${stop}openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button></span>`;
+}
+
+function runSummary(run, idx) {
+  const chips = (run.targets || []).map(tg => hostChip(run, tg, idx));
+  const ok = chips.filter(c => c[0] === 'ok').length;
+  return {chips, ok, total: chips.length, full: chips.length > 0 && ok === chips.length};
+}
+
+function runLine(run, idx, gated) {
+  const s = runSummary(run, idx);
+  const who = run.kind === 'agent'
+    ? `${escHtml(run.agent || '?')} ${(run.versions || []).map(v => `<code>${escHtml(v)}</code>`).join(' ')}${run.agent_set ? ` &middot; <em>${escHtml(run.agent_set)}</em>` : ''}`
+    : '';
+  return `<div class="bl-run">
+    <a href="/baseline-tests/${run.run_id}/results" target="_blank"><strong>#${run.run_id}</strong></a> ${escHtml(run.name || '')}
+    ${who} ${verdictBadge(run.verdict)}
+    <span class="d-inline-flex flex-wrap gap-1">${s.chips.map(c => c[1]).join('')}</span>
+    <small class="text-muted">${run.completed_at ? 'completed ' + fmtDate(run.completed_at) : ''}</small>
+    ${expBtns('individual', run.run_id, gated)}
+  </div>`;
+}
+
+function renderBaselines() {
+  const idx = _dsIndex();
+  const groups = new Map();      // baseline id -> {base, kids}
+  _coverage.forEach(r => {
+    const bid = r.kind === 'baseline' ? r.run_id : r.baseline_run_id;
+    if (bid === null || bid === undefined) return;
+    if (!groups.has(bid)) groups.set(bid, {id: bid, base: null, kids: [], name: r.baseline_name, followed: r.baseline_followed});
+    const g = groups.get(bid);
+    if (r.kind === 'baseline') g.base = r; else g.kids.push(r);
+  });
+  const shown = [...groups.values()].sort((a, b) => b.id - a.id).map(g => {
+    const kids = g.kids.filter(r => matches(covNorm(r)));
+    const baseOk = g.base && matches(covNorm(g.base));
+    return (baseOk || kids.length) ? {...g, kidsShown: kids} : null;
+  }).filter(Boolean);
+  document.getElementById('cnt-bl').textContent = shown.length;
+  const tree = document.getElementById('bl-tree');
+  if (!shown.length) {
+    const hint = document.getElementById('f-follow').value === 'followed' ? ' (only followed baselines are shown -- switch Baselines to All)' : '';
+    tree.innerHTML = `<div class="text-muted text-center py-4">${_coverage.length ? 'No baseline matches the filters' + hint + '.' : 'No completed runs.'}</div>`;
+    return;
+  }
+  tree.innerHTML = shown.map(g => {
+    const b = g.base;
+    const baseExported = !!(b && b.in_gcp);
+    const bs = b ? runSummary(b, idx) : null;
+    const fullKids = g.kids.filter(r => runSummary(r, idx).full).length;
+    const collapsed = _collapsed.has(g.id);
+    const followed = g.followed !== false;
+    const head = `<div class="bl-head d-flex flex-wrap gap-2 align-items-center" onclick="toggleCollapse(${g.id}, event)">
+      <i class="bi bi-chevron-${collapsed ? 'right' : 'down'}"></i>
+      ${b ? `<a href="/baseline-tests/${g.id}/results" target="_blank"><strong>Baseline #${g.id}</strong></a>` : `<strong>Baseline #${g.id}</strong>`}
+      ${escHtml(g.name || '')}
+      ${b ? `<small class="text-muted">${escHtml(b.template || '')}${b.completed_at ? ' &middot; completed ' + fmtDate(b.completed_at) : ''}</small>` : '<span class="badge bg-secondary" title="This baseline did not complete -- it cannot be exported">not completed</span>'}
+      ${followed ? '' : '<span class="badge bg-light text-dark border">not followed</span>'}
+      ${bs ? `<span class="d-inline-flex flex-wrap gap-1">${bs.chips.map(c => c[1]).join('')}</span>` : ''}
+      <small class="text-muted">${fullKids} of ${g.kids.length} test${g.kids.length === 1 ? '' : 's'} fully in GCP</small>
+      <div class="form-check form-switch mb-0 ms-auto" title="Unfollow old baselines to hide them (and their tests) for everyone; switch Baselines to All to see them again">
+        <input class="form-check-input" type="checkbox" id="fol-${g.id}" ${followed ? 'checked' : ''} onchange="setFollowed(${g.id}, this.checked)">
+        <label class="form-check-label small" for="fol-${g.id}">Followed</label>
+      </div>
+      ${b ? expBtns('baseline', g.id, false).replace('ms-auto', '') : ''}
+    </div>`;
+    if (collapsed) return `<div class="bl-base${followed ? '' : ' unfollowed'}">${head}</div>`;
+    const batches = new Map(), singles = [];
+    g.kidsShown.forEach(r => {
+      if (r.batch_id) {
+        if (!batches.has(r.batch_id)) batches.set(r.batch_id, {id: r.batch_id, name: r.batch_name, runs: []});
+        batches.get(r.batch_id).runs.push(r);
+      } else singles.push(r);
+    });
+    let body = '';
+    [...batches.values()].sort((x, y) => y.id - x.id).forEach(bt => {
+      const full = bt.runs.filter(r => runSummary(r, idx).full).length;
+      body += `<div class="bl-group d-flex flex-wrap gap-2 align-items-center">
+        <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a>
+        &middot; ${full} of ${bt.runs.length} fully in GCP</span>
+        ${expBtns('batch', bt.id, !baseExported)}
+      </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported)).join('');
+    });
+    if (singles.length) {
+      body += '<div class="bl-group"><i class="bi bi-file-earmark me-1"></i>Tests not in a grouped test</div>'
+        + singles.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported)).join('');
+    }
+    if (!g.kids.length) body = '<div class="small text-muted py-1">No completed agent tests on this baseline yet.</div>';
+    else if (!g.kidsShown.length) body = '<div class="small text-muted py-1">No test of this baseline matches the filters.</div>';
+    return `<div class="bl-base${followed ? '' : ' unfollowed'}">${head}<div class="bl-body">${body}</div></div>`;
+  }).join('');
+}
+
+// Clicks on links, buttons and the Followed switch do not collapse the row.
+function toggleCollapse(id, ev) {
+  if (ev && ev.target.closest('button, a, input, label, .form-check')) return;
+  _collapsed.has(id) ? _collapsed.delete(id) : _collapsed.add(id);
+  try { localStorage.setItem('gcpCollapsed', JSON.stringify([..._collapsed])); } catch (e) {}
+  renderBaselines();
+}
+function setAllCollapsed(on) {
+  const ids = new Set(_coverage.map(r => r.kind === 'baseline' ? r.run_id : r.baseline_run_id).filter(x => x !== null && x !== undefined));
+  _collapsed = on ? ids : new Set();
+  try { localStorage.setItem('gcpCollapsed', JSON.stringify([..._collapsed])); } catch (e) {}
+  renderBaselines();
+}
+
+// Shared for everyone: stored on the baseline run (baseline_test_runs.gcp_followed).
+async function setFollowed(id, on) {
+  try {
+    await API.put(`/api/gcs-data/baselines/${id}/follow`, {followed: on});
+  } catch (e) {
+    showToast(e.message, 'danger');
+    renderBaselines();
+    return;
+  }
+  _coverage.forEach(r => { if ((r.kind === 'baseline' ? r.run_id : r.baseline_run_id) === id) r.baseline_followed = on; });
+  _datasets.forEach(d => { if (d.source === 'server' && String(d.baseline_id) === String(id)) d.baseline_followed = on; });
+  showToast(on ? `Baseline #${id} is followed again` : `Baseline #${id} unfollowed -- hidden unless Baselines = All`, 'info');
+  applyFilters();
 }
 
 // Pick an Agent (optionally Agent set / Host) and chart every version of it.
@@ -531,6 +823,12 @@ async function downloadXlsx() {
   finally { btn.innerHTML = old; updateSel(); }
 }
 
-document.addEventListener('DOMContentLoaded', () => loadAll(false));
+document.addEventListener('DOMContentLoaded', () => {
+  try {
+    const fv = localStorage.getItem('gcpFollow');
+    if (fv) document.getElementById('f-follow').value = fv;
+  } catch (e) {}
+  loadAll(false);
+});
 </script>
 {% endblock %}

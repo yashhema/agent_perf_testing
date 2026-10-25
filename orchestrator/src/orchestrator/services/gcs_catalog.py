@@ -64,6 +64,7 @@ def _split_root(root: str, prefix: str) -> Dict[str, Optional[str]]:
             out["kind"], out["agent"], out["version"] = "agent", parts[2], parts[3]
             if len(parts) >= 6 and parts[4] != "_no_set":   # <agent>/<version>/<set>/<host>
                 out["agent_set"] = parts[4]
+            out["has_set_dir"] = len(parts) >= 6
     return out
 
 
@@ -111,6 +112,10 @@ def _normalize(root: str, prefix: str, manifest: Optional[Dict[str, Any]]) -> Di
             ds["agent"] = m.get("main_agent_name") or ds["agent"]
             ds["version"] = m.get("main_agent_version") or ds["version"]
             ds["baseline_id"] = str(m.get("base_id")) if m.get("base_id") else None
+    # Server agent data written before schema 1.1 has no <agent set> level
+    # and may have been overwritten by another set -- re-export to move it.
+    ds["layout"] = ("old" if ds["source"] == "server" and ds["kind"] == "agent"
+                    and not ident.get("has_set_dir") else "current")
     if ds["lab"] and ds["template"] and ds["baseline_id"] and ds["host"]:
         ds["baseline_root"] = (f"{prefix.strip('/')}/{ds['lab']}/{ds['template']}/"
                                f"baseline/{ds['baseline_id']}/{ds['host']}")

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from orchestrator.api.export import _GCP_CONFIG_PATH, _gcp_and_bucket
@@ -129,6 +130,29 @@ def dataset(root: str, session: Session = Depends(get_session)):
     out["load_profile_names"] = {str(k): v for k, v in lpn.items()}
     out["agents"] = gcs_report.agents_for(session, ds)
     return out
+
+
+class FollowRequest(BaseModel):
+    followed: bool
+
+
+@router.put("/baselines/{run_id}/follow")
+def set_followed(run_id: int, body: FollowRequest,
+                 session: Session = Depends(get_session)):
+    """Mark a baseline as followed (shown by default) or not (old baseline,
+    hidden unless "All baselines"). Shared for every user of the page."""
+    from orchestrator.models.enums import BaselineTestType
+    from orchestrator.models.orm import BaselineTestRunORM
+    run = session.get(BaselineTestRunORM, run_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"run {run_id} not found")
+    if run.test_type != BaselineTestType.new_baseline:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"run {run_id} is not a baseline")
+    run.gcp_followed = body.followed
+    session.commit()
+    return {"run_id": run_id, "followed": run.gcp_followed}
 
 
 @router.get("/processes")

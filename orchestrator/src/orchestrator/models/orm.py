@@ -719,6 +719,9 @@ class BaselineTestRunORM(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
+    # GCP Data page: baselines the team still follows up (new_baseline runs
+    # only; unfollowed ones and their tests are hidden by default).
+    gcp_followed = Column(Boolean, nullable=False, default=True)
 
     # Relationships
     lab = relationship("LabORM")
