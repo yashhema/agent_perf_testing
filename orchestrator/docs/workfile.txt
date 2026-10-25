@@ -3355,3 +3355,58 @@ zero JS errors. pyflakes clean.
   on all tabs and persists across reload (DB), re-follow restores,
   collapse works, Export preview opens on both GCP and Tests pages, no JS
   errors.
+
+2026-10-25 (c) — GCP Data page: server and EUC data in separate tabs, both
+  as baseline trees (user-requested)
+  templates/baseline_tests/gcp_data.html only (no API/DB change):
+    - Tabs now: By baseline · Server data in GCP · EUC data (reference) ·
+      Not in GCP. Server views never show EUC datasets and vice versa
+      (isEuc = source 'euc' or lab != 'server').
+    - "Server data in GCP" = same tree as By baseline, built from the bucket:
+      baseline card (Followed switch, link to results when in DB, "baseline
+      not in bucket" warning) -> Baseline data hosts -> Grouped test ->
+      Test #N (results link / "not in DB") -> host rows (version, template,
+      LPs x cycles, files, size, exported, old-layout / incomplete marks).
+      Checkbox at every level (partial = indeterminate); collapse per card
+      (remembered per browser); Expand/Collapse all.
+    - "EUC data (reference)": EUC baseline -> Baseline data -> Agent runs ->
+      hosts; own search box; top filter bar applies to server tabs only.
+    - Lab filter removed; server facets (agent/template/set/host/version)
+      built from server datasets only.
+    - Selection never mixes sides: ticking one side clears the other; each
+      tab's Chart/Excel buttons and count cover only its own side.
+      Compare versions = server only. downloadXlsx(btn) uses the clicked
+      button.
+  Verified: node --check + jinja OK; real app as appuser with fake bucket
+  (+2 fake EUC datasets): server tree has no EUC rows, 3 tests / 11 hosts
+  grouped under baseline #17 + grouped test #1; test tick -> 3 selected and
+  card indeterminate; EUC tick clears server selection; EUC search works;
+  Agent filter changes server tab only; Chart from server selection opens;
+  no JS errors.
+
+2026-10-25 (d) — Followed switch on the Tests page; "missing" only for
+  followed baselines and non-failed verdicts (user-requested)
+  api/schemas.py: BaselineTestRunResponse + gcp_followed (bool, default
+    True) -- filled from the ORM, so GET /api/baseline-tests carries it.
+  templates/baseline_tests/os_level_tests.html:
+    - "Followed" switch on every COMPLETED baseline row (after Export /
+      Validate / History) -> PUT /api/gcs-data/baselines/{id}/follow;
+      "not followed" badge on the row.
+    - _expectInGcp(run): completed AND verdict != failed AND baseline
+      followed. Only then does a missing upload show the red "Not in GCP"
+      chip; same rule for the child filter "GCP: Not in GCP only". Grouped
+      test chip: completed AND baseline followed. Export buttons unchanged
+      (untracked runs can still be exported).
+  templates/baseline_tests/gcp_data.html:
+    - _expectRun(r): baseline followed AND verdict != failed.
+    - Not in GCP tab: untracked runs get a grey "Not tracked (failed
+      verdict | baseline not followed)" badge (status 'skip'); not counted
+      in the red badge, shown only under "All completed runs".
+    - By baseline: missing hosts of untracked runs show a grey "–" chip;
+      "N of M tracked tests fully in GCP" (+ "K not tracked (failed
+      verdict)"); unfollowed card reads "not followed · nothing flagged as
+      missing"; grouped-test line counts tracked tests only.
+  Verified: pyflakes, node --check, jinja OK. Real app as appuser: API
+  returns gcp_followed; Tests page switch unfollow -> red chip gone + badge,
+  persists across reload; failed verdict -> no red chip; GCP By baseline
+  counts/chips as above; no JS errors.

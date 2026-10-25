@@ -285,6 +285,33 @@ function _scheduleExportPoll() {
   }
 }
 
+// A completed run is EXPECTED in GCP (red "Not in GCP" when absent) only when
+// its baseline is followed and its verdict is not failed. Unfollowed
+// baselines and failed-verdict runs are still exportable, never flagged.
+function _baseFollowed(baselineId) {
+  const b = _osTests.find(x => x.id === baselineId);
+  return !b || b.gcp_followed !== false;
+}
+function _expectInGcp(run) {
+  if (run.state !== 'completed' || run.verdict === 'failed') return false;
+  return _baseFollowed(run.parent_run_id || run.id);
+}
+
+// Shared for everyone: stored on the baseline (baseline_test_runs.gcp_followed).
+async function setBaselineFollowed(id, on) {
+  try {
+    await API.put(`/api/gcs-data/baselines/${id}/follow`, { followed: on });
+  } catch (e) {
+    showToast(e.message, 'danger');
+    renderOsTests();
+    return;
+  }
+  const b = _osTests.find(x => x.id === id);
+  if (b) b.gcp_followed = on;
+  showToast(on ? 'Baseline followed: missing GCP uploads are flagged again' : 'Baseline unfollowed: its tests are no longer flagged as Not in GCP', 'info');
+  renderOsTests();
+}
+
 function _baselineExportedOk(runId) {
   const ev = _exportStatus.runs[runId];
   return !!ev && ev.status === 'success' && !ev.dry_run;
@@ -402,7 +429,8 @@ async function renderOsTests() {
           <span class="badge bg-${stateClass} ms-2">${t.state}</span>
           <span class="badge bg-info ms-1">${children.length} agent set test${children.length !== 1 ? 's' : ''}</span>
           ${batches.length > 0 ? `<span class="badge bg-dark ms-1">${batches.length} grouped test${batches.length !== 1 ? 's' : ''}</span>` : ''}
-          ${exportChip(_exportStatus.runs[t.id], t.state === 'completed')}
+          ${exportChip(_exportStatus.runs[t.id], _expectInGcp(t))}
+          ${t.gcp_followed === false ? '<span class="badge bg-light text-dark border ms-1" title="Not followed: missing GCP uploads are not flagged">not followed</span>' : ''}
           <br>
           <small class="text-muted ms-4">
             Servers: ${escHtml(serverNames)} | LPs: ${escHtml(lpNames)} | Cycles: ${t.cycle_count || '-'}
@@ -415,6 +443,9 @@ async function renderOsTests() {
           <a href="/baseline-tests/${t.id}/dashboard" class="btn btn-sm btn-outline-primary me-1" title="View Dashboard"><i class="bi bi-speedometer2"></i></a>
           ${t.state === 'completed' ? `<a href="/baseline-tests/${t.id}/results" class="btn btn-sm btn-outline-secondary me-1" title="View Results"><i class="bi bi-bar-chart"></i></a>` : ''}
           ${t.state === 'completed' ? exportBtns('baseline', t.id, null) : ''}
+          ${t.state === 'completed' ? `<div class="form-check form-switch mb-0 ms-2 align-self-center" title="Follow this baseline: its tests are expected in GCP and flagged when missing. Unfollow old baselines.">
+            <input class="form-check-input" type="checkbox" id="follow-${t.id}" ${t.gcp_followed !== false ? 'checked' : ''} onchange="setBaselineFollowed(${t.id}, this.checked)">
+            <label class="form-check-label small" for="follow-${t.id}">Followed</label></div>` : ''}
         </div>
       </div>
       <div id="children-${t.id}" style="display:${_expanded.has(t.id) ? '' : 'none'}; background:#f8f9fa">
@@ -465,7 +496,7 @@ function _childVisible(c, f) {
   if (f.verdict === '__none' ? !!c.verdict : (f.verdict && c.verdict !== f.verdict)) return false;
   if (f.gcp === 'missing') {
     const ev = _exportStatus.runs[c.id];
-    if (c.state !== 'completed' || (ev && ev.status === 'success')) return false;
+    if (!_expectInGcp(c) || (ev && ev.status === 'success')) return false;
   }
   const q = (f.q || '').trim().toLowerCase();
   if (q && !_childHay(c).includes(q)) return false;
@@ -598,7 +629,7 @@ function renderChildList(id) {
         <span class="badge bg-${cStateClass} ms-1">${c.state}</span>
         ${_verdictBadge(c.verdict)}
         ${who}${set}
-        ${exportChip(_exportStatus.runs[c.id], c.state === 'completed')}
+        ${exportChip(_exportStatus.runs[c.id], _expectInGcp(c))}
         <small class="text-muted ms-2">${fmtDate(c.created_at)}</small>
       </div>
       <div class="d-flex flex-wrap justify-content-end gap-1 ms-auto">
@@ -619,7 +650,7 @@ function renderChildList(id) {
           <i class="bi bi-collection text-dark me-1"></i>
           <strong>${escHtml(b.name || 'Grouped Test #' + b.id)}</strong>
           <span class="badge bg-${bCls} ms-1">${b.status}</span>
-          ${exportChip(_exportStatus.batches[b.id], b.status === 'completed')}
+          ${exportChip(_exportStatus.batches[b.id], b.status === 'completed' && _baseFollowed(id))}
           <small class="text-muted ms-2">${fmtDate(b.created_at)}</small>
           <small class="text-muted ms-2">servers: ${(b.server_ids || []).length} | agent sets: ${(b.agent_set_ids || []).length}</small>
         </div>

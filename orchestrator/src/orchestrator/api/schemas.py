@@ -1057,6 +1057,8 @@ class BaselineTestRunResponse(BaseModel):
     # the UI can show the Group/agent_set context without a separate fetch.
     agent_set_id: Optional[int] = None
     agent_set_name: Optional[str] = None
+    # GCP Data: baseline still followed up (new_baseline runs; see gcp_followed)
+    gcp_followed: bool = True
     created_at: datetime
     started_at: Optional[datetime]
     completed_at: Optional[datetime]
