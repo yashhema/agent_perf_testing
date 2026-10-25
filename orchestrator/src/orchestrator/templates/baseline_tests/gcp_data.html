@@ -695,7 +695,9 @@ function runSummary(run, idx) {
   return {chips, ok, total: chips.length, full: chips.length > 0 && ok === chips.length};
 }
 
-function runLine(run, idx, gated) {
+// Tests inside a grouped test carry no buttons of their own: Export /
+// Validate / History live on the grouped-test line (it exports them all).
+function runLine(run, idx, gated, withButtons = true) {
   const s = runSummary(run, idx);
   const who = run.kind === 'agent'
     ? `${escHtml(run.agent || '?')} ${(run.versions || []).map(v => `<code>${escHtml(v)}</code>`).join(' ')}${run.agent_set ? ` &middot; <em>${escHtml(run.agent_set)}</em>` : ''}`
@@ -705,7 +707,7 @@ function runLine(run, idx, gated) {
     ${who} ${verdictBadge(run.verdict)}
     <span class="d-inline-flex flex-wrap gap-1">${s.chips.map(c => c[1]).join('')}</span>
     <small class="text-muted">${run.completed_at ? 'completed ' + fmtDate(run.completed_at) : ''}</small>
-    ${expBtns('individual', run.run_id, gated)}
+    ${withButtons ? expBtns('individual', run.run_id, gated) : ''}
   </div>`;
 }
 
@@ -769,7 +771,7 @@ function renderBaselines() {
         <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a>
         &middot; ${followed ? `${full} of ${btExp.length} tracked fully in GCP` : 'not tracked'}</span>
         ${expBtns('batch', bt.id, !baseExported)}
-      </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported)).join('');
+      </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported, false)).join('');
     });
     if (singles.length) {
       body += '<div class="bl-group"><i class="bi bi-file-earmark me-1"></i>Tests not in a grouped test</div>'

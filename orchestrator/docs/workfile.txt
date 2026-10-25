@@ -3410,3 +3410,12 @@ zero JS errors. pyflakes clean.
   returns gcp_followed; Tests page switch unfollow -> red chip gone + badge,
   persists across reload; failed verdict -> no red chip; GCP By baseline
   counts/chips as above; no JS errors.
+
+2026-10-25 (e) — GCP Data By baseline: buttons only at grouped-test level
+  templates/baseline_tests/gcp_data.html: runLine(run, idx, gated,
+  withButtons=true); tests inside a grouped test are rendered with
+  withButtons=false, so Export / Validate / History appear once on the
+  grouped-test line (which exports all its tests). Tests not in a grouped
+  test keep their own buttons; Test #N stays a link to its Results page.
+  Verified in the real app as appuser: 0 buttons on grouped child rows,
+  1 Export on the grouped-test line, 1 on the baseline; no JS errors.
