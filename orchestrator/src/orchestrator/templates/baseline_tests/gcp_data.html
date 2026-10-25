@@ -18,8 +18,14 @@
   .gtree .bl-group { font-size: .8rem; font-weight: 600; color: #555; margin: .5rem 0 .15rem; }
   .gtree .bl-run { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .3rem 0; border-bottom: 1px dashed #eee; font-size: .85rem; }
   .gtree .bl-run:last-child { border-bottom: 0; }
-  .gtree .ds-test { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: .35rem 0 .15rem; border-top: 1px dashed #e5e5e5; font-size: .85rem; }
-  .gtree .ds-host { display: grid; grid-template-columns: 24px minmax(170px, 1.6fr) 1fr 1fr .8fr 1.1fr .7fr 1.3fr; gap: .5rem; align-items: center; font-size: .8rem; padding: .12rem 0 .12rem 1.6rem; color: #444; }
+  .gtree .ds-test { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding-top: .35rem; padding-bottom: .15rem; border-top: 1px dashed #e5e5e5; font-size: .85rem; }
+  /* Host column holds the checkbox and is indented per depth, so every other
+     column stays aligned with the header at any nesting level. */
+  .gtree .ds-host { display: grid; grid-template-columns: minmax(250px, 2.2fr) 1fr 1fr .8fr 1.1fr .7fr 1.3fr; gap: .5rem; align-items: center; font-size: .8rem; padding: .12rem 0; color: #444; }
+  .gtree .ds-host > span:first-child { display: flex; align-items: center; gap: .35rem; }
+  /* A grouped test and everything under it: one tinted block with a guide line. */
+  .gtree .grp-block { box-shadow: inset 3px 0 0 #9ec5fe; background: #f7faff; border-radius: 4px; margin: .35rem 0; padding: .1rem 0 .3rem; }
+  .gtree .grp-block > .bl-group { padding-left: .7rem; }
   .gtree .ds-host:hover { background: #f6f8fa; }
   .hchip { font-size: .72rem; font-weight: 500; border-radius: 1rem; padding: .1rem .5rem; white-space: nowrap; }
   .hchip-ok { background: #d1e7dd; color: #0f5132; }
@@ -129,8 +135,8 @@
       <button class="btn btn-sm btn-outline-secondary" onclick="setDataCollapsed('srv', false)">Expand all</button>
       <button class="btn btn-sm btn-outline-secondary" onclick="setDataCollapsed('srv', true)">Collapse all</button>
     </div>
-    <div class="gtree"><div class="ds-host fw-semibold text-uppercase text-muted mb-1" style="font-size:.72rem">
-      <span></span><span>Host</span><span>Version</span><span>Template</span><span>LPs &times; cycles</span><span>Files</span><span>Size</span><span>Exported</span>
+    <div class="gtree" style="padding:0 calc(.6rem + 1px) 0 calc(1.6rem + 1px)"><div class="ds-host fw-semibold text-uppercase text-muted mb-1" style="font-size:.72rem">
+      <span>Host</span><span>Version</span><span>Template</span><span>LPs &times; cycles</span><span>Files</span><span>Size</span><span>Exported</span>
     </div></div>
     <div id="gcp-tree" class="gtree"><div class="text-muted text-center py-4">Loading&hellip;</div></div>
   </div>
@@ -424,13 +430,13 @@ function _treeDone(el) {
   el.querySelectorAll('input[data-indet="1"]').forEach(x => { x.indeterminate = true; });
 }
 
-function dsHostRow(d) {
+const IND = 1.5;   // rem per tree level
+function dsHostRow(d, depth = 1) {
   const lps = (d.load_profiles || []).length ? d.load_profiles.length + ' LP' : '-';
   const warn = d.complete ? '' : ' <i class="bi bi-exclamation-triangle-fill text-warning" title="Incomplete upload: no completion marker or manifest"></i>';
   const old = d.layout === 'old' ? ' <span class="hchip hchip-warn" title="Old layout (no agent-set folder): may have been overwritten by another set with the same agent + version -- re-export">old layout</span>' : '';
   return `<div class="ds-host">
-    ${selBox([d.root], 'Select this host')}
-    <span><i class="bi bi-hdd me-1 text-muted"></i>${escHtml(d.host || '-')}${old}</span>
+    <span style="padding-left:${depth * IND}rem">${selBox([d.root], 'Select this host')}<i class="bi bi-hdd text-muted"></i>${escHtml(d.host || '-')}${old}</span>
     <span><code>${escHtml(d.version || '-')}</code></span>
     <span>${escHtml(d.template || '-')}</span>
     <span>${lps} &times; ${d.cycle_count || '?'}</span>
@@ -440,7 +446,7 @@ function dsHostRow(d) {
   </div>`;
 }
 
-function dsTestLine(first, rows) {
+function dsTestLine(first, rows, depth = 1) {
   const d = first;
   const rid = d.run_id !== null && d.run_id !== undefined ? '#' + d.run_id : '';
   let title;
@@ -455,11 +461,11 @@ function dsTestLine(first, rows) {
     ? `${escHtml(d.agent || '?')} ${versions.map(v => `<code>${escHtml(v)}</code>`).join(' ')}${d.agent_set ? ` &middot; <em>${escHtml(d.agent_set)}</em>` : ''}`
     : '';
   const vNote = d.verdict_at_export && d.verdict_at_export !== d.verdict ? ` <small class="text-muted" title="verdict when exported">(was ${escHtml(d.verdict_at_export)})</small>` : '';
-  return `<div class="ds-test">
-    ${selBox(rows.map(x => x.root), 'Select every host of this test')}
+  return `<div class="ds-test" style="padding-left:${depth * IND}rem">
+    ${depth > 1 ? '<i class="bi bi-arrow-return-right text-muted"></i>' : ''}${selBox(rows.map(x => x.root), 'Select every host of this test')}
     ${title} ${escHtml(d.run_name || '')} ${who} ${verdictBadge(d.verdict)}${vNote}
     <small class="text-muted">${d.completed_at ? 'completed ' + fmtDate(d.completed_at) + ' &middot; ' : ''}${rows.length} host${rows.length === 1 ? '' : 's'}</small>
-  </div>` + rows.map(dsHostRow).join('');
+  </div>` + rows.map(r => dsHostRow(r, depth + 1)).join('');
 }
 
 // rows -> [{key, baseline_id, template, lab, name, followed, base:[...], tests:Map}]
@@ -512,7 +518,7 @@ function baselineCard(g, opt) {
   let body = '';
   if (g.base.length) {
     body += `<div class="bl-group d-flex gap-2 align-items-center">${selBox(g.base.map(d => d.root), 'Select the baseline data')}<span><i class="bi bi-hdd-stack me-1"></i>Baseline data</span></div>`
-      + g.base.map(dsHostRow).join('');
+      + g.base.map(d => dsHostRow(d, 1)).join('');
   }
   const batches = new Map(), singles = [];
   [...g.tests.values()].forEach(t => {
@@ -524,14 +530,14 @@ function baselineCard(g, opt) {
   });
   const byRun = (x, y) => (Number(x.first.run_id) || 0) - (Number(y.first.run_id) || 0);
   [...batches.values()].sort((x, y) => y.id - x.id).forEach(bt => {
-    body += `<div class="bl-group d-flex flex-wrap gap-2 align-items-center">
+    body += `<div class="grp-block"><div class="bl-group d-flex flex-wrap gap-2 align-items-center">
       ${selBox(bt.tests.flatMap(t => t.rows.map(d => d.root)), 'Select every test of this grouped test')}
       <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a> &middot; ${bt.tests.length} test${bt.tests.length === 1 ? '' : 's'}</span>
-    </div>` + bt.tests.sort(byRun).map(t => dsTestLine(t.first, t.rows)).join('');
+    </div>` + bt.tests.sort(byRun).map(t => dsTestLine(t.first, t.rows, 2)).join('') + '</div>';
   });
   if (singles.length) {
     body += `<div class="bl-group"><i class="bi bi-file-earmark me-1"></i>${opt.euc ? 'Agent runs' : 'Tests not in a grouped test'}</div>`
-      + singles.sort(byRun).map(t => dsTestLine(t.first, t.rows)).join('');
+      + singles.sort(byRun).map(t => dsTestLine(t.first, t.rows, 1)).join('');
   }
   return `<div class="bl-base${followed ? '' : ' unfollowed'}">${head}<div class="bl-body">${body || '<div class="small text-muted py-1">No data.</div>'}</div></div>`;
 }
@@ -724,13 +730,13 @@ function runSummary(run, idx) {
 
 // Tests inside a grouped test carry no buttons of their own: Export /
 // Validate / History live on the grouped-test line (it exports them all).
-function runLine(run, idx, gated, withButtons = true) {
+function runLine(run, idx, gated, withButtons = true, inGroup = false) {
   const s = runSummary(run, idx);
   const who = run.kind === 'agent'
     ? `${escHtml(run.agent || '?')} ${(run.versions || []).map(v => `<code>${escHtml(v)}</code>`).join(' ')}${run.agent_set ? ` &middot; <em>${escHtml(run.agent_set)}</em>` : ''}`
     : '';
-  return `<div class="bl-run">
-    <a href="/baseline-tests/${run.run_id}/results" target="_blank"><strong>#${run.run_id}</strong></a> ${escHtml(run.name || '')}
+  return `<div class="bl-run"${inGroup ? ` style="padding-left:${IND + .7}rem"` : ''}>
+    ${inGroup ? '<i class="bi bi-arrow-return-right text-muted"></i>' : ''}<a href="/baseline-tests/${run.run_id}/results" target="_blank"><strong>#${run.run_id}</strong></a> ${escHtml(run.name || '')}
     ${who} ${verdictBadge(run.verdict)}
     <span class="d-inline-flex flex-wrap gap-1">${s.chips.map(c => c[1]).join('')}</span>
     <small class="text-muted">${run.completed_at ? 'completed ' + fmtDate(run.completed_at) : ''}</small>
@@ -794,7 +800,7 @@ function renderBaselines() {
     [...batches.values()].sort((x, y) => y.id - x.id).forEach(bt => {
       const btExp = bt.runs.filter(_expectRun);
       const full = btExp.filter(r => runSummary(r, idx).full).length;
-      body += `<div class="bl-group d-flex flex-wrap gap-2 align-items-center">
+      body += `<div class="grp-block"><div class="bl-group d-flex flex-wrap gap-2 align-items-center">
         <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a>
         &middot; ${followed ? `${full} of ${btExp.length} tracked fully in GCP` : 'not tracked'}</span>
         ${(() => {
@@ -803,7 +809,7 @@ function renderBaselines() {
           const st = exportState(exp, idx);
           return stateChip(st) + expBtns('batch', bt.id, !baseExported, st === 'done');
         })()}
-      </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported, false)).join('');
+      </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported, false, true)).join('') + '</div>';
     });
     if (singles.length) {
       body += '<div class="bl-group"><i class="bi bi-file-earmark me-1"></i>Tests not in a grouped test</div>'

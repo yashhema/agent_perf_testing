@@ -3471,3 +3471,22 @@ zero JS errors. pyflakes clean.
   Export -> batch export -> "Exported" + Re-export (after the _dsIndex fix);
   baseline "Exported" + Re-export; Tests page compare-set1 and the grouped
   test show "Exported" chip + Re-export; no JS errors.
+
+2026-10-25 (h) — Grouped tests visibly contain their tests (user-requested)
+  gcp_data.html:
+    - Server data in GCP: a grouped test and its tests are one tinted block
+      with a blue guide line (.grp-block); test lines indented (depth 2, with
+      a return arrow), their hosts one level deeper. The checkbox now sits
+      inside the Host column, which is indented per depth (IND = 1.5rem), so
+      Version/Template/... stay aligned with the header at every depth; the
+      header row is padded to match the card body.
+    - By baseline: same block + indent for tests of a grouped test.
+  os_level_tests.html renderChildList(): instead of two flat lists (agent
+    tests, then grouped tests) each grouped test row is followed by ITS
+    tests, indented inside a tinted block with a guide line and a test-count
+    badge; tests not in a grouped test follow under their own heading.
+    Tests inside a grouped test keep Dashboard/Results; Export/Validate/
+    History stay on the grouped-test row (same rule as the GCP page).
+  Verified in the real app as appuser (screenshots), Version column x equal
+  for header and nested host rows, grouped checkbox still selects all its
+  hosts, Tests page order = grouped test then compare-set1..3; no JS errors.
