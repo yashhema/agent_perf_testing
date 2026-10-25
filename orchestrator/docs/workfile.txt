@@ -3451,3 +3451,23 @@ zero JS errors. pyflakes clean.
   three failed -> no grouped Export + API 400; preview shows "Not exported:
   run 22". Cache: listing cached without #20, re-export #20, next load
   without refresh shows its 3 hosts. pyflakes + node --check clean.
+
+2026-10-25 (g) — Show when something is already exported (user-reported:
+  "no indication it's exported, Export button still shown")
+  gcp_data.html:
+    - exportState(runs) from the bucket, host by host: done / running /
+      partial / none -> chip "Exported" / "Uploading" / "Partly in GCP" /
+      "Not exported" on the baseline header, the grouped-test line and
+      standalone test rows. When done, the solid Export button becomes an
+      outlined "Re-export" (same dialog).
+    - _dsIndex(): when a (run, server) has two copies in the bucket (a
+      re-export left the old-layout copy behind) the current + complete one
+      wins -- before, the stale copy made a fully re-exported grouped test
+      read "Partly in GCP".
+  os_level_tests.html exportBtns(): "Re-export" (outlined) instead of
+  "Export" when the latest real upload of that run / grouped test
+  succeeded.
+  Verified in the real app as appuser: grouped test "Partly in GCP" +
+  Export -> batch export -> "Exported" + Re-export (after the _dsIndex fix);
+  baseline "Exported" + Re-export; Tests page compare-set1 and the grouped
+  test show "Exported" chip + Re-export; no JS errors.

@@ -646,11 +646,15 @@ function covNorm(r) {
   };
 }
 
+// One dataset per (run, server). When the bucket holds two copies (a re-export
+// left the old-layout copy behind), the current, complete one wins.
 function _dsIndex() {
   const m = new Map();
+  const rank = d => (d.complete ? 2 : 0) + (d.layout === 'old' ? 0 : 1);
   _datasets.forEach(d => {
-    if (d.source === 'server' && d.run_id !== null && d.run_id !== undefined && d.server_id !== null && d.server_id !== undefined)
-      m.set(`${d.run_id}|${d.server_id}`, d);
+    if (d.source !== 'server' || d.run_id === null || d.run_id === undefined || d.server_id === null || d.server_id === undefined) return;
+    const k = `${d.run_id}|${d.server_id}`, cur = m.get(k);
+    if (!cur || rank(d) > rank(cur)) m.set(k, d);
   });
   return m;
 }
@@ -681,11 +685,32 @@ function hostChip(run, tg, idx) {
   return ['bad', `<span class="hchip hchip-bad" title="${escHtml(why)}">&#10006; ${name}</span>`];
 }
 
-function expBtns(kind, id, gated) {
+// Export state of a set of runs, judged host by host from the bucket:
+// 'done' = every host of every run in GCP, 'running', 'partial', 'none'.
+function exportState(runs, idx) {
+  if (!runs.length) return 'none';
+  if (runs.some(r => r.export && r.export.status === 'running')) return 'running';
+  const sums = runs.map(r => runSummary(r, idx));
+  if (sums.every(s => s.full)) return 'done';
+  return sums.some(s => s.ok > 0) ? 'partial' : 'none';
+}
+function stateChip(st) {
+  return {
+    done: '<span class="badge bg-success"><i class="bi bi-cloud-check me-1"></i>Exported</span>',
+    running: '<span class="badge bg-primary"><i class="bi bi-arrow-repeat me-1"></i>Uploading</span>',
+    partial: '<span class="badge bg-warning text-dark" title="Some hosts or tests are not in the bucket yet"><i class="bi bi-cloud-arrow-up me-1"></i>Partly in GCP</span>',
+    none: '<span class="badge bg-danger"><i class="bi bi-cloud-slash me-1"></i>Not exported</span>',
+  }[st] || '';
+}
+
+// done = already fully in GCP: the button turns into a quiet "Re-export".
+function expBtns(kind, id, gated, done = false) {
   const stop = 'event.stopPropagation();';
   const exp = gated
     ? `<button class="btn btn-sm btn-outline-success py-0" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`
-    : `<button class="btn btn-sm btn-success py-0" onclick="${stop}openExportModal('${kind}', ${id})" title="Upload to GCS (shows a dry-run preview first)"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
+    : done
+      ? `<button class="btn btn-sm btn-outline-secondary py-0" onclick="${stop}openExportModal('${kind}', ${id})" title="Already fully in GCP -- upload again (replaces it)"><i class="bi bi-arrow-repeat me-1"></i>Re-export</button>`
+      : `<button class="btn btn-sm btn-success py-0" onclick="${stop}openExportModal('${kind}', ${id})" title="Upload to GCS (shows a dry-run preview first)"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
   return `<span class="btn-group ms-auto">${exp}`
     + `<button class="btn btn-sm btn-outline-info py-0" onclick="${stop}openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
     + `<button class="btn btn-sm btn-outline-secondary py-0" onclick="${stop}openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button></span>`;
@@ -709,7 +734,7 @@ function runLine(run, idx, gated, withButtons = true) {
     ${who} ${verdictBadge(run.verdict)}
     <span class="d-inline-flex flex-wrap gap-1">${s.chips.map(c => c[1]).join('')}</span>
     <small class="text-muted">${run.completed_at ? 'completed ' + fmtDate(run.completed_at) : ''}</small>
-    ${withButtons && _exportable(run) ? expBtns('individual', run.run_id, gated) : ''}
+    ${withButtons && _exportable(run) ? stateChip(exportState([run], idx)) + expBtns('individual', run.run_id, gated, exportState([run], idx) === 'done') : ''}
   </div>`;
 }
 
@@ -755,7 +780,7 @@ function renderBaselines() {
         <input class="form-check-input" type="checkbox" id="fol-${g.id}" ${followed ? 'checked' : ''} onchange="setFollowed(${g.id}, this.checked)">
         <label class="form-check-label small" for="fol-${g.id}">Followed</label>
       </div>
-      ${b ? expBtns('baseline', g.id, false).replace('ms-auto', '') : ''}
+      ${b ? stateChip(exportState([b], idx)) + expBtns('baseline', g.id, false, exportState([b], idx) === 'done').replace('ms-auto', '') : ''}
     </div>`;
     if (collapsed) return `<div class="bl-base${followed ? '' : ' unfollowed'}">${head}</div>`;
     const batches = new Map(), singles = [];
@@ -772,7 +797,12 @@ function renderBaselines() {
       body += `<div class="bl-group d-flex flex-wrap gap-2 align-items-center">
         <span><i class="bi bi-collection me-1"></i>Grouped test <a href="/admin/test-batches/${bt.id}" target="_blank">#${bt.id}${bt.name ? ' ' + escHtml(bt.name) : ''}</a>
         &middot; ${followed ? `${full} of ${btExp.length} tracked fully in GCP` : 'not tracked'}</span>
-        ${g.kids.some(r => r.batch_id === bt.id && _exportable(r)) ? expBtns('batch', bt.id, !baseExported) : '<small class="text-muted ms-auto">nothing to export: its tests failed</small>'}
+        ${(() => {
+          const exp = g.kids.filter(r => r.batch_id === bt.id && _exportable(r));
+          if (!exp.length) return '<small class="text-muted ms-auto">nothing to export: its tests failed</small>';
+          const st = exportState(exp, idx);
+          return stateChip(st) + expBtns('batch', bt.id, !baseExported, st === 'done');
+        })()}
       </div>` + bt.runs.sort((x, y) => x.run_id - y.run_id).map(r => runLine(r, idx, !baseExported, false)).join('');
     });
     if (singles.length) {

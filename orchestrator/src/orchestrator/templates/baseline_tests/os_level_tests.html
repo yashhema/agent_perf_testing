@@ -326,9 +326,13 @@ function _baselineExportedOk(runId) {
 // Children and batches are gated: the parent baseline must be exported first.
 function exportBtns(kind, id, parentRunId) {
   const gated = kind !== 'baseline' && !_baselineExportedOk(parentRunId);
+  const ev = kind === 'batch' ? _exportStatus.batches[id] : _exportStatus.runs[id];
+  const done = !!ev && ev.status === 'success' && !ev.dry_run;    // already uploaded
   const exp = gated
     ? `<button class="btn btn-sm btn-outline-success" disabled title="Export the baseline first"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`
-    : `<button class="btn btn-sm btn-success" onclick="openExportModal('${kind}', ${id})" title="Export to GCS storage"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
+    : done
+      ? `<button class="btn btn-sm btn-outline-secondary" onclick="openExportModal('${kind}', ${id})" title="Already exported -- upload again (replaces it)"><i class="bi bi-arrow-repeat me-1"></i>Re-export</button>`
+      : `<button class="btn btn-sm btn-success" onclick="openExportModal('${kind}', ${id})" title="Export to GCS storage"><i class="bi bi-cloud-arrow-up me-1"></i>Export</button>`;
   return exp
     + `<button class="btn btn-sm btn-outline-info" onclick="openValidateModal('${kind}', ${id})" title="Validate transfer against the bucket"><i class="bi bi-patch-check"></i></button>`
     + `<button class="btn btn-sm btn-outline-secondary" onclick="openHistoryModal('${kind}', ${id})" title="Export history"><i class="bi bi-clock-history"></i></button>`;
