@@ -114,6 +114,9 @@
   <div class="card-body" id="primary-version-body"></div>
 </div>
 
+<!-- Submit errors (precheck) -->
+<div id="submit-errors"></div>
+
 <!-- Actions -->
 <div class="d-flex justify-content-between align-items-center gap-3 mb-5 mt-3">
   <div class="form-check">
@@ -142,6 +145,34 @@ let _agents = [];
 let _installers = [];
 let _loadProfiles = [];
 let _serverSnapshotName = {};
+let _activeBatches = [];
+
+// Mirror services/test_batch_precheck._NON_TERMINAL_BATCH_STATUSES: a grouped
+// test in any of these states still owns its servers (precheck Rule 3).
+const ACTIVE_BATCH_STATUSES = new Set(['pending', 'generating_snapshots', 'creating_tests', 'ready', 'running']);
+// Of those, the ones where nothing is actually executing (safe to cancel).
+const IDLE_BATCH_STATUSES = new Set(['pending', 'ready']);
+
+async function loadActiveBatches() {
+  try {
+    const all = await API.get('/api/admin/test-batches');
+    _activeBatches = (all || []).filter(b => ACTIVE_BATCH_STATUSES.has(b.status));
+  } catch (e) {
+    _activeBatches = [];   // best-effort; precheck still enforces server-side
+  }
+}
+
+function batchesHoldingServer(serverId) {
+  return _activeBatches.filter(b => (b.server_ids || []).includes(serverId));
+}
+
+function batchLinkHtml(batchId, status) {
+  const b = _activeBatches.find(x => x.id === batchId);
+  const label = b && b.name ? `#${batchId} ${escHtml(b.name)}` : `Grouped Test #${batchId}`;
+  const cls = IDLE_BATCH_STATUSES.has(status) ? 'warning text-dark' : 'primary';
+  return `<a href="/admin/test-batches/${batchId}" target="_blank">${label}</a>
+          <span class="badge bg-${cls} ms-1">${escHtml(status)}</span>`;
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
   try {
@@ -185,6 +216,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }));
     renderSnapshotSummary();
 
+    await loadActiveBatches();
     renderServers();
     renderAgentSets();
     renderLoadProfiles();
@@ -210,20 +242,42 @@ function renderServers() {
     body.innerHTML = '<div class="text-muted small">No target servers in this lab.</div>';
     return;
   }
-  body.innerHTML = _servers.map(s => {
+  // Keep the operator's selection across re-renders.
+  const checked = new Set(getSelectedServerIds());
+  const heldCount = _servers.filter(s => batchesHoldingServer(s.id).length).length;
+  const banner = heldCount ? `
+    <div class="alert alert-warning py-2 small mb-2">
+      <i class="bi bi-exclamation-triangle me-1"></i>
+      ${heldCount} server${heldCount === 1 ? ' is' : 's are'} held by an unfinished grouped test and will be
+      rejected on submit. A grouped test keeps its servers until it is <strong>completed</strong>,
+      <strong>failed</strong> or <strong>cancelled</strong>, even while it is only <code>ready</code> or <code>pending</code>
+      (nothing executing). Open it and <strong>Cancel</strong> it if it is a leftover.
+      <a href="#" class="ms-1" onclick="refreshActiveBatches(); return false;"><i class="bi bi-arrow-clockwise"></i> Refresh</a>
+    </div>` : '';
+  body.innerHTML = banner + _servers.map(s => {
     const osStr = `${s.os_vendor_family || '?'}/${s.os_major_ver || '?'}`;
     const snapName = _serverSnapshotName[s.id] || '<i class="text-warning">unresolved</i>';
+    const holders = batchesHoldingServer(s.id);
+    const heldHtml = holders.length
+      ? `<div class="small ms-4 text-danger"><i class="bi bi-lock-fill me-1"></i>in use by ${holders.map(b => batchLinkHtml(b.id, b.status)).join(', ')}</div>`
+      : '';
     return `
     <div class="form-check">
       <input class="form-check-input server-cb" type="checkbox" id="srv-${s.id}" value="${s.id}"
-             onchange="updateInstallerSummary()">
+             ${checked.has(s.id) ? 'checked' : ''} onchange="updateInstallerSummary()">
       <label class="form-check-label" for="srv-${s.id}">
         <strong>${escHtml(s.hostname)}</strong>
         <small class="text-muted ms-2"><code>${escHtml(osStr)}</code> · ${escHtml(s.ip_address || '')}</small>
         <div class="small text-muted ms-4">root snapshot: <code>${snapName.startsWith('<i') ? snapName : escHtml(snapName)}</code></div>
+        ${heldHtml}
       </label>
     </div>`;
   }).join('');
+}
+
+async function refreshActiveBatches() {
+  await loadActiveBatches();
+  renderServers();
 }
 
 function renderSnapshotSummary() {
@@ -418,14 +472,50 @@ async function submitBatch() {
 
   const btn = document.getElementById('btn-submit');
   btn.disabled = true;
+  renderSubmitErrors(null);
   try {
     const r = await API.post('/api/admin/test-batches', body);
     showToast('Grouped Test #' + r.id + ' submitted');
     window.location.href = '/admin/test-batches/' + r.id;
   } catch (e) {
     btn.disabled = false;
-    showToast(e.message, 'danger');
+    const errs = e.body && e.body.detail && Array.isArray(e.body.detail.errors) ? e.body.detail.errors : null;
+    if (errs) {
+      if (errs.some(x => x.code === 'server_in_active_batch')) await refreshActiveBatches();
+      renderSubmitErrors(errs);
+      showToast('Grouped Test rejected by precheck — see details above the Submit button', 'danger');
+    } else {
+      showToast(e.message, 'danger');
+    }
   }
+}
+
+// Render precheck errors ({code, message, details}) as a panel; the
+// server_in_active_batch case lists each blocking grouped test with a link.
+function renderSubmitErrors(errs) {
+  const el = document.getElementById('submit-errors');
+  if (!errs || !errs.length) { el.innerHTML = ''; return; }
+  const hostOf = id => { const s = _servers.find(x => x.id === id); return s ? s.hostname : ('server #' + id); };
+  const items = errs.map(err => {
+    if (err.code === 'server_in_active_batch') {
+      const conflicts = (err.details && err.details.conflicts) || [];
+      const rows = conflicts.map(c => {
+        const hosts = (c.overlapping_server_ids || []).map(id => `<code>${escHtml(hostOf(id))}</code>`).join(', ');
+        const hint = IDLE_BATCH_STATUSES.has(c.batch_status)
+          ? 'nothing is executing; open it and <strong>Cancel</strong> if it is a leftover'
+          : 'it is actively working; wait for it to finish, or cancel it <em>and</em> its child tests';
+        return `<li>${batchLinkHtml(c.batch_id, c.batch_status)} holds ${hosts} <span class="text-muted">(${hint})</span></li>`;
+      }).join('');
+      return `<li><strong>${escHtml(err.message)}</strong><ul class="mb-0">${rows}</ul></li>`;
+    }
+    return `<li>${escHtml(err.message || err.code || JSON.stringify(err))}</li>`;
+  }).join('');
+  el.innerHTML = `
+    <div class="alert alert-danger small mb-2">
+      <div class="mb-1"><i class="bi bi-x-octagon me-1"></i><strong>Cannot submit, the precheck failed:</strong></div>
+      <ul class="mb-0">${items}</ul>
+    </div>`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 // =========================================================================

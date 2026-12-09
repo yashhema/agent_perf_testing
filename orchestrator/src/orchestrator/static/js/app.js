@@ -24,7 +24,10 @@ const API = {
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ detail: resp.statusText }));
       console.error('API error', method, path, resp.status, err);
-      throw new Error(formatApiError(err));
+      const e = new Error(formatApiError(err));
+      e.status = resp.status;
+      e.body = err;   // raw error body, for pages that render structured details
+      throw e;
     }
     return resp.json();
   },

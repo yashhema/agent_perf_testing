@@ -3490,3 +3490,35 @@ zero JS errors. pyflakes clean.
   Verified in the real app as appuser (screenshots), Version column x equal
   for header and nested host rows, grouped checkbox still selects all its
   hosts, Tests page order = grouped test then compare-set1..3; no JS errors.
+
+2026-12-09 — Grouped-test form: show which grouped test holds a server (user-requested)
+  Problem: submit rejected with "N active batch(es) already own one or more
+  of the selected servers" (precheck Rule 3, services/test_batch_precheck.py)
+  but the UI never said WHICH grouped test. A batch keeps its servers while
+  pending / generating_snapshots / creating_tests / ready / running -- so a
+  leftover "ready" batch (nothing executing) silently blocks servers.
+  static/js/app.js API.request(): the thrown Error now also carries
+    e.status and e.body (raw error JSON). Message unchanged -> all existing
+    callers unaffected.
+  templates/admin/test_batch_form.html:
+    (B) loads GET /api/admin/test-batches, keeps the non-terminal ones
+        (ACTIVE_BATCH_STATUSES mirrors _NON_TERMINAL_BATCH_STATUSES) and marks
+        each server "in use by #<id> <name> [status]" with a link to the
+        grouped test, plus a warning banner + Refresh link. Checkboxes are
+        NOT disabled (precheck stays the authority). renderServers() now
+        preserves checked boxes across re-renders.
+    (A) on a precheck 400, renders ALL precheck errors in a panel above the
+        Submit button (#submit-errors) instead of one squashed toast; for
+        server_in_active_batch each conflict lists the grouped test (link +
+        status badge), the held hostnames and a hint (ready/pending = nothing
+        executing, cancel if leftover; otherwise wait or cancel it and its
+        child tests). Active-batch list refreshed on that error.
+  No backend / schema change.
+  Verified in the real app (uvicorn + Playwright, local SQL Server) as
+  appuser and admin, parent OS baseline #17: with local batch #1 temporarily
+  set to 'ready' -> 3 servers marked + banner; submit -> panel lists
+  "#1 rhel9-grouped-test-Q2-2026 [ready] holds lab-rhel9-target-01"; selection
+  kept; no JS errors. Batch #1 restored to 'completed' -> no markers/banner.
+  Local-DB note: local SQL Server lacked agent_installers.agent_startup
+  (add_agent_startup.sql) which 500'd /api/admin/agent-installers and the
+  precheck; applied the migration's SQL Server section locally (nullable).
