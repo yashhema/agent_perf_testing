@@ -203,6 +203,19 @@ $collector = {
                 Get-Content $p -Tail 40 -ErrorAction SilentlyContinue | Out-Rep
             } else { "$lf not present" | Out-Rep }
         }
+        # Rotated logs from earlier starts, JVM GC logs, per-sample stats journal
+        foreach ($pat in @('emulator_prev_*.log', 'emulator_err_prev_*.log', 'gc_*.log*')) {
+            Get-ChildItem $emuDir -Filter $pat -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+                ForEach-Object { Copy-Item $_.FullName $logDir -ErrorAction SilentlyContinue; "copied $($_.Name) ($([math]::Round($_.Length/1KB)) KB, $($_.LastWriteTime))" | Out-Rep }
+        }
+        $journals = Get-ChildItem (Join-Path $emuDir 'stats') -Filter '*_samples.jsonl' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 3
+        foreach ($jf in $journals) {
+            Copy-Item $jf.FullName $logDir -ErrorAction SilentlyContinue
+            "--- stats journal $($jf.Name) (last write $($jf.LastWriteTime)) - last 3 lines ---" | Out-Rep
+            Get-Content $jf.FullName -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Substring(0, [math]::Min(300, $_.Length)) } | Out-Rep
+        }
         # hs_err crash files
         Get-ChildItem $emuDir -Filter 'hs_err_pid*.log' -ErrorAction SilentlyContinue | ForEach-Object {
             "JVM CRASH FILE: $($_.FullName) ($($_.LastWriteTime))" | Out-Rep

@@ -69,6 +69,7 @@ public class TestManagerService {
         result.put("success", true);
         result.put("message", "Test stopped and stats saved");
         result.put("stats_file", statsFile);
+        result.put("samples_journal", statsCollector.getJournalPath());
         result.put("total_samples", totalSamples);
         return result;
     }

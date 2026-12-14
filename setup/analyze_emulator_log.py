@@ -46,6 +46,14 @@ DEFAULT_PATTERN = r"2147221168|Win32_LogicalDiskToPartition"
 LOG_NAMES = ("emulator.log", "emulator_err.log")
 
 
+def is_wanted(name: str) -> bool:
+    """emulator.log, emulator_err.log, rotated emulator_*prev_*.log, JVM
+    gc_*.log(.N) and the per-sample stats journal *_samples.jsonl."""
+    return ((name.startswith("emulator") and ".log" in name)
+            or (name.startswith("gc_") and ".log" in name)
+            or name.endswith("_samples.jsonl"))
+
+
 # ------------------------------------------------------------ discovery ---
 def iter_logs(paths: List[Path]) -> Iterable[Tuple[str, bytes]]:
     """Yield (label, bytes) for every emulator*.log found in the given
@@ -53,14 +61,14 @@ def iter_logs(paths: List[Path]) -> Iterable[Tuple[str, bytes]]:
     for p in paths:
         if p.is_dir():
             for f in sorted(p.rglob("*")):
-                if f.is_file() and (f.name in LOG_NAMES or f.suffix == ".zip"
+                if f.is_file() and (is_wanted(f.name) or f.suffix == ".zip"
                                     or f.name.endswith(".tar.gz")):
                     yield from iter_logs([f])
         elif p.suffix == ".zip":
             try:
                 with zipfile.ZipFile(p) as z:
                     for n in z.namelist():
-                        if Path(n).name in LOG_NAMES:
+                        if is_wanted(Path(n).name):
                             yield f"{p}!{n}", z.read(n)
             except zipfile.BadZipFile:
                 print(f"WARNING: bad zip {p}")
@@ -68,7 +76,7 @@ def iter_logs(paths: List[Path]) -> Iterable[Tuple[str, bytes]]:
             try:
                 with tarfile.open(p) as t:
                     for m in t.getmembers():
-                        if m.isfile() and Path(m.name).name in LOG_NAMES:
+                        if m.isfile() and is_wanted(Path(m.name).name):
                             yield f"{p}!{m.name}", t.extractfile(m).read()
             except tarfile.TarError:
                 print(f"WARNING: bad tar {p}")
@@ -97,6 +105,41 @@ def signature(line: str) -> str:
     s = line.split(" : ", 1)[1] if " : " in line else line
     s = re.sub(r"\d+", "#", s)
     return s.strip()[:160]
+
+
+# ------------------------------------------------------------- journals ---
+def analyze_journal(label: str, text: str) -> None:
+    """Per-sample stats journal: when did samples stop, and what did the last
+    minutes look like (system + monitored agent processes)?"""
+    import json
+    print("\n" + "=" * 100)
+    print(f"{label}  (stats journal)")
+    rows, metas = [], []
+    for ln in text.splitlines():
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        (metas if "_meta" in o else rows).append(o)
+    for m in metas:
+        print(f"  meta: {m}")
+    if not rows:
+        print("  no samples")
+        return
+    print(f"  {len(rows)} samples, first {rows[0].get('timestamp')}  last {rows[-1].get('timestamp')}")
+    if not any(m.get("_meta") == "collection_stopped" for m in metas):
+        print("  NO 'collection_stopped' marker -> collection never stopped cleanly "
+              "(JVM hung/killed or box froze); the last sample is the last moment it was alive")
+    print("  last 10 samples:  timestamp | cpu% | mem% | availMB | diskW MB/s | top agent procs (cpu%/rssMB)")
+    for r in rows[-10:]:
+        procs = sorted(r.get("process_stats") or [], key=lambda p: -(p.get("cpu_percent") or 0))[:3]
+        ptxt = ", ".join(f"{p.get('name')} {p.get('cpu_percent')}/{p.get('memory_rss_mb')}" for p in procs)
+        print(f"    {r.get('timestamp')} | {r.get('cpu_percent')} | {r.get('memory_percent')} | "
+              f"{r.get('memory_available_mb')} | {r.get('disk_write_rate_mbps')} | {ptxt}")
+    mins = [r.get("memory_available_mb") for r in rows if isinstance(r.get("memory_available_mb"), (int, float))]
+    cpus = [r.get("cpu_percent") for r in rows if isinstance(r.get("cpu_percent"), (int, float))]
+    if mins:
+        print(f"  min available memory over the run: {min(mins)} MB; peak CPU {max(cpus) if cpus else '?'}%")
 
 
 # ------------------------------------------------------------- analysis ---
@@ -258,7 +301,10 @@ def main() -> int:
     if paths:
         for label, data in iter_logs(paths):
             found += 1
-            analyze(label, decode(data), pat, args.bucket_min, freeze)
+            if label.endswith("_samples.jsonl"):
+                analyze_journal(label, decode(data))
+            else:
+                analyze(label, decode(data), pat, args.bucket_min, freeze)
     if not found:
         print(f"No emulator.log / emulator_err.log found under {[str(x) for x in paths] or '(nothing)'}")
 

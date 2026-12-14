@@ -7,7 +7,11 @@ import oshi.hardware.*;
 import oshi.software.os.OSProcess;
 import oshi.software.os.OperatingSystem;
 
+import java.io.BufferedWriter;
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -52,6 +56,13 @@ public class StatsCollectorService {
     // Previous OSProcess snapshots for per-process CPU calculation (keyed by PID)
     private final ConcurrentHashMap<Integer, OSProcess> prevProcessSnapshots = new ConcurrentHashMap<>();
 
+    // Per-sample on-disk journal (JSON Lines), flushed after every sample, so the
+    // samples survive a JVM hang / box freeze / failed stop. The in-memory deque
+    // and the stop-time stats file are unchanged; this is purely additive.
+    private final Object journalLock = new Object();
+    private BufferedWriter journalWriter;
+    private volatile String journalPath;
+
     // Iteration timing
     private final List<Double> iterationTimes = Collections.synchronizedList(new ArrayList<>());
 
@@ -82,6 +93,8 @@ public class StatsCollectorService {
         initDiskNetCounters();
         prevSampleTime = Instant.now();
 
+        openJournal();
+
         isCollecting.set(true);
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "stats-collector");
@@ -98,6 +111,7 @@ public class StatsCollectorService {
             scheduler.shutdownNow();
             scheduler = null;
         }
+        closeJournal();
         // Save to file
         return saveStatsToFile();
     }
@@ -170,6 +184,7 @@ public class StatsCollectorService {
             sample.put("process_stats", processStats);
 
             samples.addLast(sample);
+            appendJournal(sample);
 
             // Trim if over limit
             int maxSamples = configService.getMaxMemorySamples();
@@ -300,6 +315,89 @@ public class StatsCollectorService {
         return objectMapper.readValue(json, Map.class);
     }
 
+    // ---------------------------------------------------------------- journal ---
+
+    private String statsBaseName() {
+        String safeRunId = currentTestRunId != null ? currentTestRunId.replaceAll("[^a-zA-Z0-9_-]", "_") : "unknown";
+        String safeScenario = currentScenarioId != null ? currentScenarioId.replaceAll("[^a-zA-Z0-9_-]", "_") : "test";
+        return safeRunId + "_" + safeScenario + "_" + currentMode;
+    }
+
+    /** Open {stats_dir}/{run}_{scenario}_{mode}_samples.jsonl (appending: a
+     *  restarted collection for the same run keeps the earlier samples). Never
+     *  throws: a journal problem must not stop stats collection. */
+    private void openJournal() {
+        synchronized (journalLock) {
+            closeJournalQuietly();
+            try {
+                Path dir = Paths.get(configService.getStatsOutputDir());
+                Files.createDirectories(dir);
+                Path file = dir.resolve(statsBaseName() + "_samples.jsonl");
+                journalWriter = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                journalPath = file.toAbsolutePath().toString();
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("_meta", "collection_started");
+                meta.put("timestamp", formatTimestamp(collectionStartTime));
+                meta.put("test_id", currentTestId);
+                meta.put("test_run_id", currentTestRunId);
+                meta.put("scenario_id", currentScenarioId);
+                meta.put("mode", currentMode);
+                meta.put("collect_interval_sec", collectIntervalSec);
+                meta.put("jvm_max_heap_mb", Runtime.getRuntime().maxMemory() / (1024 * 1024));
+                writeJournalLine(meta);
+            } catch (Exception e) {
+                System.err.println("[stats-journal] open failed: " + e);
+                journalWriter = null;
+                journalPath = null;
+            }
+        }
+    }
+
+    private void appendJournal(Map<String, Object> sample) {
+        synchronized (journalLock) {
+            if (journalWriter == null) return;
+            try {
+                writeJournalLine(sample);
+            } catch (Exception e) {
+                System.err.println("[stats-journal] write failed, journal disabled: " + e);
+                closeJournalQuietly();
+            }
+        }
+    }
+
+    /** Caller holds journalLock. One compact JSON object per line, flushed. */
+    private void writeJournalLine(Map<String, Object> obj) throws IOException {
+        journalWriter.write(objectMapper.writeValueAsString(obj));
+        journalWriter.newLine();
+        journalWriter.flush();
+    }
+
+    private void closeJournal() {
+        synchronized (journalLock) {
+            if (journalWriter != null) {
+                try {
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    meta.put("_meta", "collection_stopped");
+                    meta.put("timestamp", formatTimestamp(Instant.now()));
+                    meta.put("total_samples", samples.size());
+                    writeJournalLine(meta);
+                } catch (Exception ignored) {
+                }
+            }
+            closeJournalQuietly();
+        }
+    }
+
+    private void closeJournalQuietly() {
+        if (journalWriter != null) {
+            try { journalWriter.close(); } catch (Exception ignored) {}
+            journalWriter = null;
+        }
+    }
+
+    public String getJournalPath() { return journalPath; }
+
     private String saveStatsToFile() {
         try {
             Instant endTime = Instant.now();
@@ -327,9 +425,7 @@ public class StatsCollectorService {
 
             String outputDir = configService.getStatsOutputDir();
             Files.createDirectories(Paths.get(outputDir));
-            String safeRunId = currentTestRunId != null ? currentTestRunId.replaceAll("[^a-zA-Z0-9_-]", "_") : "unknown";
-            String safeScenario = currentScenarioId != null ? currentScenarioId.replaceAll("[^a-zA-Z0-9_-]", "_") : "test";
-            String fileName = safeRunId + "_" + safeScenario + "_" + currentMode + "_stats.json";
+            String fileName = statsBaseName() + "_stats.json";
             Path filePath = Paths.get(outputDir, fileName);
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(filePath.toFile(), statsData);
 

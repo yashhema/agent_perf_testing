@@ -48,7 +48,6 @@ from orchestrator.models.orm import (
     BaselineTestRunORM,
     BaselineTestRunTargetORM,
     CalibrationResultORM,
-    ComparisonResultORM,
     LabORM,
     LoadProfileORM,
     ScenarioORM,
@@ -1291,7 +1290,7 @@ class BaselineOrchestrator:
                     logger.info("Verifying emulator on loadgen %s (port %d)...", loadgen.hostname, emu_port)
 
                     # Check if emulator process is running
-                    proc_check = loadgen_exec.execute(f"pgrep -f '[e]mulator.jar' -c 2>/dev/null || echo 0")
+                    proc_check = loadgen_exec.execute("pgrep -f '[e]mulator.jar' -c 2>/dev/null || echo 0")
                     proc_count = proc_check.stdout.strip().split('\n')[-1].strip()
                     logger.info("Emulator process count on %s: %s", loadgen.hostname, proc_count)
 
@@ -1701,7 +1700,6 @@ class BaselineOrchestrator:
             else:
                 calibration_engine = CalibrationEngine(cal_config)
             try:
-                target_cred = self._credentials.get_server_credential(server_id, server_os_family)
                 loadgen_cred = self._credentials.get_server_credential(loadgen_id, loadgen_os_family)
                 loadgen_exec = create_executor(
                     os_family=loadgen_os_family,
@@ -2534,7 +2532,12 @@ class BaselineOrchestrator:
 
         total_wait = eff_ramp_up + eff_duration
         logger.info("Waiting %ds (ramp_up=%d + duration=%d)", total_wait, eff_ramp_up, eff_duration)
-        time.sleep(total_wait)
+        # Same total wait as the former time.sleep(total_wait), but each target's
+        # emulator is probed every _MONITOR_INTERVAL_SEC and the result recorded
+        # (results/<run>/server_<id>/monitor/), so a hang is timestamped and the
+        # last good sample survives even if the box freezes. Never raises.
+        self._wait_with_monitor(test_run, target_resources, current_lp, current_cycle,
+                                total_wait, emulator_port)
 
         if live_action_handle is not None:
             live_action_handle.join()  # hold completion until all cycles done
@@ -3065,6 +3068,166 @@ class BaselineOrchestrator:
                     "Deployed stored JMX data for profile '%s' from snapshot '%s'",
                     lp.name, compare_snapshot.name,
                 )
+
+    # ------------------------------------------------------------------
+    # During-run monitor (Phase C)
+    # ------------------------------------------------------------------
+    _MONITOR_INTERVAL_SEC = 60
+    _MONITOR_HTTP_TIMEOUT_SEC = 10
+    _MONITOR_TCP_TIMEOUT_SEC = 5
+    _MONITOR_LOG_EVERY = 10          # INFO heartbeat line every N healthy polls
+
+    @staticmethod
+    def _tcp_probe(host: str, port: int, timeout: float) -> str:
+        import socket
+        try:
+            socket.create_connection((host, port), timeout=timeout).close()
+            return "ok"
+        except ConnectionRefusedError:
+            return "refused"
+        except (socket.timeout, TimeoutError):
+            return "timeout"
+        except OSError as e:
+            return f"error:{e.__class__.__name__}"
+
+    @staticmethod
+    def _monitor_verdict(rec: dict) -> str:
+        """Plain-English read of a failed probe."""
+        t_emu, t_mgmt = rec.get("tcp_emulator"), rec.get("tcp_mgmt")
+        if t_emu == "ok":
+            return "emulator port accepts TCP but HTTP does not answer -> JVM hung (OS alive)"
+        if t_mgmt == "ok":
+            return f"emulator port {t_emu}, remote-mgmt port ok -> emulator process down/stuck, OS alive"
+        return f"emulator port {t_emu}, remote-mgmt port {t_mgmt} -> whole box unresponsive / unreachable"
+
+    def _monitor_poll(self, tr: dict, client: 'EmulatorClient', emulator_port: int) -> dict:
+        server = tr["server"]
+        rec = {"ts": datetime.now().isoformat(timespec="seconds")}
+        t0 = time.monotonic()
+        try:
+            client.health_check()
+            rec["health"] = "ok"
+        except Exception as e:
+            rec["health"] = type(e).__name__
+        rec["health_ms"] = int((time.monotonic() - t0) * 1000)
+
+        if rec["health"] == "ok":
+            try:
+                recent = client.get_recent_stats(count=1)
+                rec["total_samples"] = recent.get("total_samples")
+                rec["is_collecting"] = recent.get("is_collecting")
+                samples = recent.get("samples") or []
+                if samples:
+                    smp = samples[-1]
+                    rec["sample"] = {k: smp.get(k) for k in (
+                        "timestamp", "cpu_percent", "memory_percent", "memory_used_mb",
+                        "memory_available_mb", "disk_read_rate_mbps", "disk_write_rate_mbps",
+                        "network_sent_rate_mbps", "network_recv_rate_mbps")}
+                    rec["process_stats"] = smp.get("process_stats")
+            except Exception as e:
+                rec["stats_error"] = type(e).__name__
+        else:
+            mgmt_port = 5985 if server.os_family and server.os_family.value == "windows" else 22
+            rec["tcp_emulator"] = self._tcp_probe(server.ip_address, emulator_port,
+                                                  self._MONITOR_TCP_TIMEOUT_SEC)
+            rec["tcp_mgmt"] = self._tcp_probe(server.ip_address, mgmt_port,
+                                              self._MONITOR_TCP_TIMEOUT_SEC)
+            rec["verdict"] = self._monitor_verdict(rec)
+        return rec
+
+    def _wait_with_monitor(self, test_run, target_resources: list, current_lp, current_cycle: int,
+                           total_wait: float, emulator_port: int) -> None:
+        """Wait exactly like time.sleep(total_wait) (deadline-based, so probe
+        time is not added), probing every target's emulator every
+        _MONITOR_INTERVAL_SEC. Read-only towards the targets (GET /health and
+        GET /api/v1/stats/recent?count=1). Writes one JSON line per probe to
+        results/<run>/server_<id>/monitor/lp<lp>_cycle<n>_monitor.jsonl and logs
+        state changes (UNRESPONSIVE / recovered) with a TCP-level verdict.
+        Never raises; any monitor problem degrades to a plain wait."""
+        deadline = time.monotonic() + total_wait
+        mon = {}
+        try:
+            for tr in target_resources:
+                server = tr["server"]
+                mdir = (Path(self._config.results_dir) / str(test_run.id)
+                        / f"server_{server.id}" / "monitor")
+                mdir.mkdir(parents=True, exist_ok=True)
+                mon[server.id] = {
+                    "tr": tr,
+                    "file": mdir / f"lp{current_lp.id}_cycle{current_cycle}_monitor.jsonl",
+                    "client": EmulatorClient(host=server.ip_address, port=emulator_port,
+                                             timeout_sec=self._MONITOR_HTTP_TIMEOUT_SEC),
+                    "polls": 0, "fails": 0, "ok_streak": 0,
+                    "down_since": None, "first_fail": None, "last_ok": None,
+                }
+        except Exception as e:
+            logger.warning("Run monitor setup failed (non-fatal, plain wait): %s", e)
+            for m in mon.values():
+                try:
+                    m["client"].close()
+                except Exception:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            return
+
+        logger.info("Run monitor: probing %d emulator(s) every %ds during the %ds wait (LP='%s' cycle=%d)",
+                    len(mon), self._MONITOR_INTERVAL_SEC, int(total_wait), current_lp.name, current_cycle)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(self._MONITOR_INTERVAL_SEC, remaining))
+                # Skip a probe that could overrun the deadline on a hung target
+                if deadline - time.monotonic() < 2 * self._MONITOR_HTTP_TIMEOUT_SEC:
+                    continue
+                for m in mon.values():
+                    host = m["tr"]["server"].hostname
+                    try:
+                        rec = self._monitor_poll(m["tr"], m["client"], emulator_port)
+                    except Exception as e:
+                        rec = {"ts": datetime.now().isoformat(timespec="seconds"),
+                               "health": "monitor_error", "error": repr(e)}
+                    m["polls"] += 1
+                    try:
+                        with open(m["file"], "a", encoding="utf-8") as f:
+                            f.write(json.dumps(rec, default=str) + "\n")
+                    except Exception:
+                        pass
+                    if rec.get("health") == "ok":
+                        if m["down_since"]:
+                            logger.warning("Run monitor: %s emulator RECOVERED at %s (was unresponsive since %s)",
+                                           host, rec["ts"], m["down_since"])
+                            m["down_since"] = None
+                        m["last_ok"] = rec["ts"]
+                        m["ok_streak"] += 1
+                        if m["ok_streak"] % self._MONITOR_LOG_EVERY == 1:
+                            smp = rec.get("sample") or {}
+                            logger.info("Run monitor: %s ok (health %dms) cpu=%s%% mem=%s%% avail=%sMB samples=%s",
+                                        host, rec["health_ms"], smp.get("cpu_percent"),
+                                        smp.get("memory_percent"), smp.get("memory_available_mb"),
+                                        rec.get("total_samples"))
+                    else:
+                        m["fails"] += 1
+                        m["ok_streak"] = 0
+                        if not m["first_fail"]:
+                            m["first_fail"] = rec["ts"]
+                        if not m["down_since"]:
+                            m["down_since"] = rec["ts"]
+                            logger.warning("Run monitor: %s emulator UNRESPONSIVE at %s (health=%s after %sms; "
+                                           "last ok %s): %s", host, rec["ts"], rec.get("health"),
+                                           rec.get("health_ms"), m["last_ok"], rec.get("verdict", ""))
+        finally:
+            for m in mon.values():
+                try:
+                    m["client"].close()
+                except Exception:
+                    pass
+                logger.info("Run monitor summary: %s polls=%d failed=%d first_fail=%s last_ok=%s%s -> %s",
+                            m["tr"]["server"].hostname, m["polls"], m["fails"], m["first_fail"],
+                            m["last_ok"], " STILL DOWN" if m["down_since"] else "", m["file"])
 
     # ------------------------------------------------------------------
     # Pool helpers

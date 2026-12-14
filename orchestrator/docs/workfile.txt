@@ -3588,3 +3588,61 @@ zero JS errors. pyflakes clean.
   Optional --events-run-id/--events-host: WinRM read of WMI-Activity 5612/
   5858, Resource-Exhaustion 2004, 6008/41/1074/6005/6006 in --since..--until.
   pyflakes clean; tested on a synthetic zip + events PS run locally.
+
+==============================================================================
+2026-12-14  Hang-forensics: make the next freeze leave evidence (approved "go")
+==============================================================================
+  Context: run 107 froze both Windows targets; emulator stats lived only in
+  JVM memory (saved at stop, which timed out), emulator.log was truncated by
+  the next start, LogsController looked in C:\emulator (deployed: D:\emulator)
+  and the orchestrator slept blind for 3660s. Nothing survived to explain it.
+
+  1. emulator_java StatsCollectorService: per-sample JSON Lines journal
+     {stats_dir}/{run}_{scenario}_{mode}_samples.jsonl, flushed every sample,
+     opened in startCollection (APPEND, _meta collection_started incl.
+     jvm_max_heap_mb), closed in stopCollection (_meta collection_stopped).
+     Purely additive: in-memory deque, stop-time _stats.json, get_all_stats
+     unchanged. Journal errors never stop collection (journal just disables).
+     TestManagerService stop response adds "samples_journal" (path).
+     statsBaseName() shared with saveStatsToFile (same file naming).
+  2. start.ps1 / start.sh: -Xlog:gc*,safepoint:file=gc_%t.log:time,uptime,
+     level,tags:filecount=5,filesize=20m (per start). Heap dump on OOM only if
+     the emulator drive has heap + 5 GB free (never fill the test disk).
+     (.bat needs %%t.) Verified: the generated .bat runs, JVM writes
+     gc_<ts>.log, default GC = G1.
+  4. start.ps1 / start.sh: before launching, rename non-empty emulator.log /
+     emulator_err.log to emulator[_err]_prev_<lastwrite>.log (keep 10; gc logs
+     keep 30). LogsController: scans the process working dir (= D:\emulator /
+     /data/emulator, set by the start scripts' cd) + EMULATOR_LOG_DIR, plus
+     emulator*.log in the parent dir and legacy C:\emulator|/opt/emulator;
+     includes gc_*.log* and rotated logs; newest 40; staged copy then tar.
+  5. baseline_orchestrator Phase C: time.sleep(total_wait) ->
+     _wait_with_monitor(): same deadline-based total wait; every 60s per
+     target GET /health + GET /api/v1/stats/recent?count=1 (10s timeout),
+     one JSON line per probe to results/<run>/server_<id>/monitor/
+     lp<lp>_cycle<n>_monitor.jsonl; WARNING on UNRESPONSIVE (with TCP probe
+     of emulator port + 5985/22 -> "JVM hung (OS alive)" / "emulator down,
+     OS alive" / "whole box unreachable") and on RECOVERED; INFO heartbeat
+     every 10 healthy probes; summary per target at the end. Never raises,
+     skips a probe that could overrun the deadline. Does not change pass/fail.
+     (baseline_execution.py:743 has the same sleep but is not this path.)
+  Also fixed 3 pre-existing pyflakes warnings in baseline_orchestrator.py
+  (unused ComparisonResultORM import, placeholder-less f-string, unused
+  target_cred lookup) - behaviour-neutral.
+  Helpers: diagnose_emulator_hang.ps1 copies rotated/gc logs + journals and
+  prints the journal tail; analyze_emulator_log.py reads gc/rotated logs and
+  summarises *_samples.jsonl (no collection_stopped marker = died mid-run).
+
+  Verification: mvn compile+package with JDK 17 (Temurin 17.0.21) OK; real
+  emulator run locally: start_test -> journal grows 1 line/s -> stop returns
+  samples_journal + writes stopped marker -> /api/v1/logs/download tar holds
+  emulator.log, emulator_err.log, emulator_prev_*.log, gc_*.log. Monitor
+  exercised against a fake emulator that hangs then recovers: exact 14s wait,
+  UNRESPONSIVE + verdict, RECOVERED, summary, JSONL. pyflakes clean.
+  NOT run on a real target / full orchestrator run.
+
+  DEPLOY: orchestrator restart (monitor) + rebuild the Java emulator package:
+  rm artifacts/packages/emulator-java-{linux.tar.gz,windows.tar.gz,windows.zip}
+  then setup/build_artifacts.sh (needs mvn + JDK 17 on that box; WITHOUT mvn
+  it silently re-packages the old jar in emulator_java/target/). The package
+  is redeployed to targets every cycle, so no snapshot retake is needed.

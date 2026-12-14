@@ -62,9 +62,31 @@ else
     echo "System RAM: ${TOTAL_RAM_MB} MB, JVM heap: ${HEAP_MB} MB (reserving ${RESERVE_MB} MB for OS)"
 fi
 
+# Keep the previous start's log (">" below truncates it); newest 10 kept.
+LOG_DIR=$(dirname "$LOG_FILE")
+if [ -s "$LOG_FILE" ]; then
+    TS=$(date -r "$LOG_FILE" +%Y%m%d_%H%M%S 2>/dev/null || date +%Y%m%d_%H%M%S)
+    mv -f "$LOG_FILE" "$LOG_DIR/emulator_prev_${TS}.log" 2>/dev/null || true
+fi
+ls -1t "$LOG_DIR"/emulator_prev_*.log 2>/dev/null | tail -n +11 | xargs -r rm -f
+ls -1t "$EMULATOR_DIR"/gc_*.log* 2>/dev/null | tail -n +31 | xargs -r rm -f
+
+# JVM diagnostics: GC + safepoint log per start (%t = start time), and a heap
+# dump on OOM only if the disk can hold a heap-sized dump + 5 GB.
+JVM_DIAG="-Xlog:gc*,safepoint:file=$EMULATOR_DIR/gc_%t.log:time,uptime,level,tags:filecount=5,filesize=20m"
+FREE_MB=$(df -Pm "$EMULATOR_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+NEED_MB=$(( ${HEAP_MB:-${1:-4096}} + 5120 ))
+if [ -n "$FREE_MB" ] && [ "$FREE_MB" -gt "$NEED_MB" ] 2>/dev/null; then
+    mkdir -p "$EMULATOR_DIR/dumps"
+    JVM_DIAG="$JVM_DIAG -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=$EMULATOR_DIR/dumps"
+    echo "JVM diagnostics: GC log + heap dump on OOM (free ${FREE_MB} MB)"
+else
+    echo "JVM diagnostics: GC log only (free ${FREE_MB:-?} MB, need ${NEED_MB} MB for a dump)"
+fi
+
 # Start the emulator
 echo "Starting Java emulator (log: $LOG_FILE)..."
-nohup $JAVA_CMD $HEAP_ARG -jar "$EMULATOR_DIR/emulator.jar" \
+nohup $JAVA_CMD $HEAP_ARG $JVM_DIAG -jar "$EMULATOR_DIR/emulator.jar" \
     --server.port=8080 \
     > "$LOG_FILE" 2>&1 &
 
