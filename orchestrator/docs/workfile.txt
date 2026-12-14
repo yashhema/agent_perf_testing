@@ -3576,3 +3576,15 @@ zero JS errors. pyflakes clean.
   vm.runtime.host.name (account can read the VM, not its ESXi host). Every
   summary field now read independently via _safe(); a denied one shows
   "<denied: <privilege>: ...>" and the rest still prints.
+
+2026-12-14  setup/analyze_emulator_log.py  (NEW, read-only)
+  Run 107 saved no emulator logs (failed before Phase D download), so this
+  analyzes the copies the diag scripts already pulled (zips under
+  ./emulator_hang_diag, ./vm_reset_diag; also plain .log/.tar.gz/folders):
+  first/last lines, log span vs freeze mark (default 11:34), count + first/
+  last + per-N-min histogram of a pattern (default the OSHI WMI COM error
+  -2147221168 = 0x80040150 REGDB_E_READREGDB on Win32_LogicalDiskToPartition),
+  "from the start vs started later" call, top WARN/ERROR signatures, OOM lines.
+  Optional --events-run-id/--events-host: WinRM read of WMI-Activity 5612/
+  5858, Resource-Exhaustion 2004, 6008/41/1074/6005/6006 in --since..--until.
+  pyflakes clean; tested on a synthetic zip + events PS run locally.
