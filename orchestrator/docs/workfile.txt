@@ -3522,3 +3522,34 @@ zero JS errors. pyflakes clean.
   Local-DB note: local SQL Server lacked agent_installers.agent_startup
   (add_agent_startup.sql) which 500'd /api/admin/agent-installers and the
   precheck; applied the migration's SQL Server section locally (nullable).
+
+==============================================================================
+2026-12-14  setup/diagnose_emulator_hang.ps1  (NEW, read-only diagnostic)
+==============================================================================
+  Trigger: baseline run 107 failed "timed out" in Phase D -- httpx.ReadTimeout
+  on EmulatorClient.stop_test (baseline_orchestrator.py _do_execution), then
+  destroy_pool timed out on BOTH targets; /health still times out hours later.
+  Hypothesis (unconfirmed): JVM heap = RAM-2GB (start.ps1) + pool pinned at
+  50% of heap leaves ~2GB for OS + CrowdStrike/Tanium/CTE -> JVM paged out /
+  hung.
+  Script collects (changes nothing, never kills java): java procs, port-8080
+  owner + CloseWait count, LOCAL 127.0.0.1 health (hung JVM vs blocked
+  traffic), RAM/commit/pagefile/Pages/sec, top memory users, -Xmx from
+  run_emulator.bat, emulator.log/emulator_err.log OOM/Exception scan + tails
+  (copied), hs_err files, optional jcmd thread dump + heap_info (60s guard),
+  firewall rules + 12h System/Application errors + low-memory events, a
+  heuristic VERDICT, zipped to C:\Windows\Temp\emulator_hang_<host>_<ts>.zip.
+  Run on target (RDP) or remotely: -ComputerName a,b -Credential (...).
+  No orchestrator/emulator source change. Tested locally (Windows PS 5.1):
+  parses, runs end to end, zip produced.
+
+2026-12-14  setup/run_emulator_hang_diag.py  (NEW, orchestrator-side wrapper)
+  The orchestrator is Linux, so the .ps1's Invoke-Command mode can't be used
+  from it. This wrapper runs on the orchestrator (py311env) and reuses the
+  orchestrator's own WinRMExecutor (pywinrm/NTLM) + CredentialsStore lookup:
+  targets from --run-id / --servers / --host -> probe /health from the
+  orchestrator -> upload diagnose_emulator_hang.ps1 to C:\Windows\Temp ->
+  run it (default limit 600s) -> save report.txt + print VERDICT -> download
+  the zip (<= --max-zip-mb, default 50). --dry-run = resolve + creds + health
+  only. DB read-only; targets read-only. pyflakes clean; dry-run verified
+  against local DB (run 22 / Windows target); live WinRM path not run here.
