@@ -68,6 +68,13 @@ PERF_COUNTERS = [
 ]
 
 
+def fault_str(e) -> str:
+    """vSphere faults carry the missing privilege in .privilegeId."""
+    priv = getattr(e, "privilegeId", None)
+    msg = getattr(e, "msg", None) or str(e)
+    return f"{type(e).__name__}: {msg}" + (f" [missing privilege: {priv}]" if priv else "")
+
+
 def active_runs_using(session: Session, server_id: int):
     rows = (session.query(BaselineTestRunORM)
             .join(BaselineTestRunTargetORM,
@@ -101,6 +108,18 @@ def vm_summary(vm) -> dict:
             "uptime_sec": qs.uptimeSeconds,
         },
     }
+
+
+def self_print_summary(summ: dict, host_dir: Path) -> None:
+    (host_dir / "vsphere_vm_summary.json").write_text(json.dumps(summ, indent=2, default=str))
+    q = summ["quick"]
+    print(f"  VM '{summ['vm_name']}' on {summ['esxi_host']}: {summ['memory_mb']} MB RAM, "
+          f"{summ['num_cpu']} vCPU, power={summ['power_state']}")
+    print(f"  Tools={summ['tools_running_status']}  heartbeat={summ['guest_heartbeat']}  "
+          f"boot={summ['boot_time']}")
+    print(f"  now: CPU {q['overall_cpu_usage_mhz']} MHz, guest mem active {q['guest_memory_usage_mb']} MB, "
+          f"host mem {q['host_memory_usage_mb']} MB, ballooned {q['ballooned_mb']} MB, "
+          f"swapped {q['swapped_mb']} MB")
 
 
 def perf_history(content, vm, hours: float, out_csv: Path) -> str:
@@ -199,6 +218,8 @@ def main() -> int:
     p.add_argument("--host")
     p.add_argument("--hours", type=float, default=6, help="perf/event history window (default 6)")
     p.add_argument("--reset", action="store_true", help="HARD RESET the VM(s) after collecting vSphere stats")
+    p.add_argument("--collect-only", action="store_true",
+                   help="VM already reset by someone else: skip vSphere/reset, just collect logs via WinRM")
     p.add_argument("--yes", action="store_true", help="don't prompt before reset")
     p.add_argument("--force", action="store_true", help="reset even if a non-terminal run uses the server")
     p.add_argument("--boot-timeout", type=int, default=900, help="seconds to wait for WinRM after reset")
@@ -224,8 +245,13 @@ def main() -> int:
         if not servers:
             return 1
 
+        if args.collect_only:
+            reset_done = list(servers)
+            servers_phase1 = []
+        else:
+            servers_phase1 = servers
         # ---------------- phase 1: vSphere evidence ----------------
-        for s in servers:
+        for s in servers_phase1:
             host_dir = out_root / s.hostname
             host_dir.mkdir(parents=True, exist_ok=True)
             print(f"\n######## {s.hostname} (id={s.id}, {s.ip_address}) ########")
@@ -235,30 +261,37 @@ def main() -> int:
                 print(f"  SKIP: lab hypervisor is {lab.hypervisor_type.value}, not vsphere")
                 continue
             if lab.id not in providers:
-                providers[lab.id] = create_hypervisor_provider(
-                    "vsphere", lab.hypervisor_manager_url, lab.hypervisor_manager_port,
-                    credentials.get_hypervisor_credential("vsphere"))
+                try:
+                    providers[lab.id] = create_hypervisor_provider(
+                        "vsphere", lab.hypervisor_manager_url, lab.hypervisor_manager_port,
+                        credentials.get_hypervisor_credential("vsphere"))
+                except Exception as e:
+                    print(f"  FAIL: vSphere connect: {fault_str(e)}")
+                    continue
             prov = providers[lab.id]
             try:
                 vm = prov._find_vm(s.server_infra_ref)
             except Exception as e:
-                print(f"  FAIL: VM lookup ({s.server_infra_ref}): {e}")
+                print(f"  FAIL: VM lookup ({s.server_infra_ref}): {fault_str(e)}")
                 continue
-            summ = vm_summary(vm)
-            (host_dir / "vsphere_vm_summary.json").write_text(json.dumps(summ, indent=2, default=str))
-            q = summ["quick"]
-            print(f"  VM '{summ['vm_name']}' on {summ['esxi_host']}: {summ['memory_mb']} MB RAM, "
-                  f"{summ['num_cpu']} vCPU, power={summ['power_state']}")
-            print(f"  Tools={summ['tools_running_status']}  heartbeat={summ['guest_heartbeat']}  "
-                  f"boot={summ['boot_time']}")
-            print(f"  now: CPU {q['overall_cpu_usage_mhz']} MHz, guest mem active {q['guest_memory_usage_mb']} MB, "
-                  f"host mem {q['host_memory_usage_mb']} MB, ballooned {q['ballooned_mb']} MB, "
-                  f"swapped {q['swapped_mb']} MB")
-            notes = perf_history(prov._content, vm, args.hours, host_dir / "vsphere_perf.csv")
+            try:
+                summ = vm_summary(vm)
+            except Exception as e:
+                print(f"  vm summary FAILED: {fault_str(e)}")
+                summ = None
+            if summ is not None:
+                self_print_summary(summ, host_dir)
+            try:
+                notes = perf_history(prov._content, vm, args.hours, host_dir / "vsphere_perf.csv")
+            except Exception as e:
+                notes = f"perf history FAILED: {fault_str(e)}"
             print("  " + notes.replace("\n", "\n  "))
-            events = vm_events(prov._content, vm, args.hours)
+            try:
+                events = vm_events(prov._content, vm, args.hours)
+            except Exception as e:
+                events = [f"events FAILED: {fault_str(e)}"]
             (host_dir / "vsphere_events.txt").write_text("\n".join(events) + "\n", encoding="utf-8")
-            print(f"  {len(events)} vCenter events saved; last 5:")
+            print(f"  {len(events)} vCenter event line(s) saved; last 5:")
             for e in events[-5:]:
                 print(f"    {e}")
 
@@ -281,7 +314,17 @@ def main() -> int:
                 print("  reset issued OK")
                 reset_done.append(s)
             except Exception as e:
-                print(f"  FAIL: reset: {e}")
+                print(f"  ResetVM_Task FAILED: {fault_str(e)}")
+                # Same path the orchestrator itself uses (provider.hard_reset):
+                # PowerOff + PowerOn, i.e. Interact.PowerOff/PowerOn privileges.
+                print("  falling back to power-off + power-on (orchestrator's hard_reset path)...")
+                try:
+                    prov.hard_reset(s.server_infra_ref)
+                    print("  power-cycle OK")
+                    reset_done.append(s)
+                except Exception as e2:
+                    print(f"  power-cycle FAILED: {fault_str(e2)}")
+                    print("  -> ask the vSphere admin to reset the VM, then run with --collect-only")
 
         # ---------------- phase 3: post-boot log collection ----------------
         if reset_done:

@@ -3565,3 +3565,10 @@ zero JS errors. pyflakes clean.
   run_emulator_hang_diag.run_one to collect on-disk emulator + event logs.
   No DB writes, no snapshot changes. pyflakes clean; run locally (proxmox
   lab -> vSphere path skipped); vSphere path not run here.
+  2026-12-14 follow-up (prod reported "vim.fault.NoPermission"): every vSphere
+  step (connect, VM lookup, summary, perf, events) now caught separately and
+  printed with the missing privilege (fault.privilegeId), so one denied call
+  no longer aborts the rest. ResetVM_Task denied -> falls back to
+  provider.hard_reset (PowerOff+PowerOn, the path the orchestrator already
+  uses). New --collect-only: VM reset by someone else -> skip vSphere, wait
+  for WinRM, collect logs.
