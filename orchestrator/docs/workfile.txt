@@ -3553,3 +3553,15 @@ zero JS errors. pyflakes clean.
   the zip (<= --max-zip-mb, default 50). --dry-run = resolve + creds + health
   only. DB read-only; targets read-only. pyflakes clean; dry-run verified
   against local DB (run 22 / Windows target); live WinRM path not run here.
+
+2026-12-14  setup/vm_reset_and_collect.py  (NEW)
+  Targets of run 107 unreachable even over RDP. Phase 1 (read-only): per VM
+  via the lab's vSphere creds -> memory/vCPU/Tools/heartbeat/quickStats
+  (balloon, swapped), perf history CSV (20s last 1h + 5min for --hours:
+  cpu/mem usage/active/consumed/vmmemctl/swapped, disk/net), last 50 vCenter
+  events. Phase 2 only with --reset: ResetVM_Task, prompts unless --yes,
+  refuses if a non-terminal baseline run uses the server (--force). Phase 3:
+  waits for WinRM then runs diagnose_emulator_hang.ps1 via
+  run_emulator_hang_diag.run_one to collect on-disk emulator + event logs.
+  No DB writes, no snapshot changes. pyflakes clean; run locally (proxmox
+  lab -> vSphere path skipped); vSphere path not run here.
