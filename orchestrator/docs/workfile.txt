@@ -3572,3 +3572,7 @@ zero JS errors. pyflakes clean.
   provider.hard_reset (PowerOff+PowerOn, the path the orchestrator already
   uses). New --collect-only: VM reset by someone else -> skip vSphere, wait
   for WinRM, collect logs.
+  2026-12-14 follow-up 2: prod NoPermission at vm_summary line 85 =
+  vm.runtime.host.name (account can read the VM, not its ESXi host). Every
+  summary field now read independently via _safe(); a denied one shows
+  "<denied: <privilege>: ...>" and the rest still prints.

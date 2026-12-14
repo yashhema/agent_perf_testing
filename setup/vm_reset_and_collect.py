@@ -84,28 +84,39 @@ def active_runs_using(session: Session, server_id: int):
 
 
 # ---------------------------------------------------------------- vSphere ---
+def _safe(fn):
+    """Read one vSphere property; a denied/missing one becomes a marker
+    instead of aborting the whole summary (e.g. the account may read the VM
+    but not its ESXi host -> NoPermission on vm.runtime.host.name)."""
+    try:
+        return fn()
+    except Exception as e:
+        priv = getattr(e, "privilegeId", None)
+        return f"<denied{': ' + priv if priv else ''}: {type(e).__name__}>"
+
+
 def vm_summary(vm) -> dict:
-    qs = vm.summary.quickStats
-    g = vm.guest
+    qs = _safe(lambda: vm.summary.quickStats)
+    q = (lambda attr: _safe(lambda: getattr(qs, attr))) if not isinstance(qs, str) else (lambda attr: qs)
     return {
-        "vm_name": vm.name,
-        "esxi_host": vm.runtime.host.name if vm.runtime.host else None,
-        "power_state": str(vm.runtime.powerState),
-        "boot_time": str(vm.runtime.bootTime),
-        "memory_mb": vm.config.hardware.memoryMB,
-        "num_cpu": vm.config.hardware.numCPU,
-        "tools_running_status": getattr(g, "toolsRunningStatus", None),
-        "guest_heartbeat": str(vm.guestHeartbeatStatus),
-        "overall_status": str(vm.overallStatus),
+        "vm_name": _safe(lambda: vm.name),
+        "esxi_host": _safe(lambda: vm.runtime.host.name if vm.runtime.host else None),
+        "power_state": _safe(lambda: str(vm.runtime.powerState)),
+        "boot_time": _safe(lambda: str(vm.runtime.bootTime)),
+        "memory_mb": _safe(lambda: vm.config.hardware.memoryMB),
+        "num_cpu": _safe(lambda: vm.config.hardware.numCPU),
+        "tools_running_status": _safe(lambda: vm.guest.toolsRunningStatus),
+        "guest_heartbeat": _safe(lambda: str(vm.guestHeartbeatStatus)),
+        "overall_status": _safe(lambda: str(vm.overallStatus)),
         "quick": {
-            "overall_cpu_usage_mhz": qs.overallCpuUsage,
-            "guest_memory_usage_mb": qs.guestMemoryUsage,
-            "host_memory_usage_mb": qs.hostMemoryUsage,
-            "ballooned_mb": qs.balloonedMemory,
-            "swapped_mb": qs.swappedMemory,
-            "compressed_kb": qs.compressedMemory,
-            "consumed_overhead_mb": qs.consumedOverheadMemory,
-            "uptime_sec": qs.uptimeSeconds,
+            "overall_cpu_usage_mhz": q("overallCpuUsage"),
+            "guest_memory_usage_mb": q("guestMemoryUsage"),
+            "host_memory_usage_mb": q("hostMemoryUsage"),
+            "ballooned_mb": q("balloonedMemory"),
+            "swapped_mb": q("swappedMemory"),
+            "compressed_kb": q("compressedMemory"),
+            "consumed_overhead_mb": q("consumedOverheadMemory"),
+            "uptime_sec": q("uptimeSeconds"),
         },
     }
 
